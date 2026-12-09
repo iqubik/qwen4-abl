@@ -1,0 +1,29 @@
+﻿# Generated project-transfer exports (diff.zip and timestamped source ZIPs) in the project root
+/diff.zip
+/source_*.zip
+
+# Local secrets
+api-key.txt
+data/secrets/*
+!data/secrets/.gitkeep
+
+# Runtime state and logs
+*.pid
+data/state/*
+!data/state/.gitkeep
+# Explicitly keep the rolling log pointer out of Git and transfer archives.
+/data/state/latest-log.txt
+data/logs/*
+!data/logs/.gitkeep
+data/benchmarks/*
+!data/benchmarks/.gitkeep
+
+# Dev1 generated host configuration, plans, corpora and run evidence
+data/dev1/*
+!data/dev1/.gitkeep
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/

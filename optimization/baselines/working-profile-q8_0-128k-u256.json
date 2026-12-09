@@ -1,0 +1,67 @@
+{
+  "profile_id": "q8_0-q8_0-128k-b512-u256-t6",
+  "profile_kind": "operator_selected_working_profile",
+  "selected_on": "2026-12-09",
+  "selection_basis": "User decision after reviewing final-128k screen and candidate long-tools result.",
+  "profile": {
+    "context_size": 131072,
+    "batch_size": 512,
+    "ubatch_size": 256,
+    "threads": 6,
+    "threads_batch": 0,
+    "cache_type_k": "q8_0",
+    "cache_type_v": "q8_0",
+    "parallel": 1,
+    "fit_target": 1024,
+    "flash_attention": "on",
+    "mtp": 0,
+    "moe_cache": 0,
+    "cpu_moe": null,
+    "load_mode": "mmap",
+    "lazy_mode": "on"
+  },
+  "screening_evidence": {
+    "run": "final-128k/screen",
+    "case_role": "q8-u256",
+    "case_status": "PASS",
+    "prompt_tokens": 122923,
+    "total_seconds": 930.566152799991,
+    "cold_seconds": 805.1935824000102,
+    "warm_seconds": 113.02682559999812,
+    "tool_seconds": 12.34574479998264,
+    "prefill_tokens_per_second": 153.30027214873286,
+    "decode_tokens_per_second": 17.826503295377204,
+    "long_decode_seconds": 87.51939819999097,
+    "minimum_free_ram_gib": 6.472236633300781,
+    "minimum_free_vram_mib": 701.0,
+    "saving_vs_q8_u128_percent": 28.352718790975306,
+    "quality": "PASS"
+  },
+  "long_tools_evidence": {
+    "run": "final-128k/confirm/cases/candidate-long-tools/attempt-0001",
+    "status": "PASS",
+    "elapsed_seconds": 769.7972971000127,
+    "workload_wall_seconds": 746.4340153000085,
+    "minimum_free_ram_gib": 7.478069305419922,
+    "minimum_free_vram_mib": 528.0,
+    "public_tests": "5/5",
+    "hidden_tests": "1000/1000",
+    "final_json": true,
+    "tested_final_revision": true
+  },
+  "automated_pair_gate": {
+    "status": "KEEP_REFERENCE",
+    "gate_passed": false,
+    "production_approved": false,
+    "reason": "The Q8/U128 reference control failed the final JSON-only output gate; candidate Q8/U256 passed its own long-tools case. Pairwise comparison therefore did not pass.",
+    "candidate_rejected": false
+  },
+  "limitations": [
+    "One bounded synthetic/fixture workload, not a statistical equivalence study.",
+    "No global optimum claim.",
+    "Actual OpenCode CLI verify/chat and sustained real workload/restart remain separate checks.",
+    "This record documents an explicit operator-selected working profile, not an automated production approval."
+  ],
+  "source_archive": "final-128k.zip",
+  "historical_reference_preserved": "baseline-q8_0-128k.json"
+}

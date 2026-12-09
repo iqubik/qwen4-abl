@@ -1,0 +1,60 @@
+{
+  "model_alias": "qwen4-abliterated-ud-iq4-xs",
+  "backend_build_mapping": "upstream-equivalent b12973",
+  "backend_commit": "59b7165",
+  "hardware": {
+    "cpu": "AMD Ryzen 5 5600X",
+    "ram_gb": 32,
+    "gpu": "NVIDIA GeForce GTX 1080 Ti",
+    "gpu_vram_mib": 11264
+  },
+  "cache_type_k": "q8_0",
+  "cache_type_v": "q8_0",
+  "temperature": 0,
+  "thinking_enabled": false,
+  "max_tokens": 192,
+  "batch_size": 512,
+  "ubatch_size": 128,
+  "threads": 6,
+  "threads_batch": "backend default",
+  "parallel": 1,
+  "fit_mode": "on",
+  "fit_target_mib": 1024,
+  "load_mode": "mmap",
+  "lazy_mode": "on",
+  "flash_attention": "on",
+  "mtp": "off",
+  "contexts": [
+    {
+      "context_size": 131072,
+      "prompt_lines": 3600,
+      "prompt_sha256": "8f89421bf5f42e16236bd5e49e3b88aeea93acc001610ead00b36eafb6444cb3",
+      "prompt_tokens": 109421,
+      "prompt_ms": 910526.808,
+      "prefill_tokens_per_sec": 120.173287638116,
+      "completion_tokens": 192,
+      "decode_ms": 11234.482,
+      "decode_tokens_per_sec": 17.0012288951106,
+      "wall_seconds_approx": 921.76129,
+      "memory_final_snapshot": {
+        "free_ram_gb": 6.38,
+        "server_working_set_gb": 18.39,
+        "server_private_memory_gb": 10.67,
+        "commit_gb": 24.28,
+        "pages_per_sec": 0,
+        "pagefile_current_mb": 565,
+        "gpu_used_mib": 10437,
+        "gpu_free_mib": 670
+      },
+      "memory_baseline_kind": "single final snapshot only; no historical telemetry series",
+      "source": "User-provided completed PowerShell test and CaptureLatest output, 2026-12-09"
+    }
+  ],
+  "cache_types_tested_in_matrix": [
+    "q8_0",
+    "q5_0",
+    "q4_0"
+  ],
+  "matrix_context_policy": "fixed 131072 for every inference profile",
+  "prompt_note": "same exact 3600-line synthetic performance prompt for all speed comparisons"
+}

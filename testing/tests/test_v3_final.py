@@ -1,0 +1,93 @@
+import contextlib, io, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+from v3_core import Profile, CONTEXT, validate_plan, read_json
+from v3_final import final_plan, final_screen_report, confirm_plan, final_decision, warm_ok, TARGET, run_final, bundle_final
+from v3_host import Host, Unsupported, command
+from v3_workloads import mtp_log_counts
+
+
+def history():
+    p=Profile(); q=p.change(k='q4_0',v='q4_0',ubatch=256)
+    items=[('baseline-q8q8-128k-existing',p),('q4q4-128k-b512-u256-t6',q),('q4q8-128k-b512-u128-t6',p.change(k='q4_0')),('q4q4-128k-mtp3',q.change(ubatch=128,mtp=3))]
+    return {'historical_state':'finished','context':CONTEXT,'source':'matrix.zip','source_sha256':'test-only',
+            'rows':[{'id':i,'profile':p.as_dict(),'reasons':[],'evidence':{'status':'verified_cold_response'}} for i,p in items]}
+
+
+def result(c,seconds=100):
+    warm=c['workload']=='final-warm'; probe=c['workload']=='probe'; n=5 if warm else 1
+    steps=[{'valid':True,'request_sha256':'req','template_sha256':'tmpl','token_ids_sha256':'tokens','prompt_tokens':TARGET if warm else (30 if probe else 110000),
+            'cache_tokens':0,'output_tokens':20,'ttft_seconds':1.,'prefill_tps':120.,'decode_tps':17.,'finish_reason':'stop'} for _ in range(n)]
+    if warm:
+        for s in steps[1:]: s.update(cache_tokens=122990,common_prefix_tokens=123000)
+        steps[-1].update(output_tokens=1536,finish_reason='length')
+        q=[{'passed':True,'correct':i,'total':i} for i in (3,2,2,3)]
+    else: q={'passed':True,'hidden':{'total':1000,'passed':1000},'public':{'total':5,'passed':5},'tested_final_revision':True}
+    payload={'passed':True,'quality':q,'steps':steps,'wall_seconds':seconds,'corpus_sha256':c['workload']+str(c['seed']),
+             'cold_seconds':seconds*.8,'warm_seconds':seconds*.2,'cache_reuse_90pct':True,
+             'long_decode':{'comparable':True,'output_tokens':1536,'decode_tps':17.,'seconds':10.},'mtp_evidence':{'verified':True}}
+    return {'case':c,'status':'PASS','memory':{'memory_safe':True,'min_ram_gib':6,'min_vram_mib':800},'log_evidence':{'no_reported_hard_error':True},'workload_result':payload}
+
+
+class FinalTests(unittest.TestCase):
+    def fixtures(self):
+        p=final_plan(history()); results=[result(c,70 if c['id'].startswith('champion-') else 100) for c in p['cases']]
+        return p,results
+    def test_exact_candidates_no_old_cold(self):
+        p=final_plan(history(),3); validate_plan(p); self.assertEqual(len(p['cases']),10)
+        self.assertEqual(set(c['workload'] for c in p['cases']),{'probe','final-warm'})
+        self.assertEqual(p['evidence']['profiles']['q8-u256']['ubatch'],256)
+        self.assertEqual(p['evidence']['profiles']['mtp']['mtp'],3)
+        self.assertTrue(p['evidence']['allow_mtp3']); self.assertFalse(final_plan(history())['evidence']['allow_mtp3'])
+    def test_requires_verified_v2(self):
+        h=history(); h['rows'][1]['evidence']['status']='missing_raw_response'
+        with self.assertRaises(ValueError): final_plan(h)
+        h=history(); h['historical_state']='partial_not_final'
+        with self.assertRaises(ValueError): final_plan(h)
+    def test_select_then_confirm(self):
+        p,rs=self.fixtures(); sr=final_screen_report(p,rs); self.assertEqual(sr['next_candidate']['role'],'champion')
+        cp=confirm_plan(p,sr); self.assertEqual(len(cp['cases']),2)
+        rr=[result(c,100 if i==0 else 75) for i,c in enumerate(cp['cases'])]
+        out=final_decision(sr,rr,provenance_equal=True)
+        self.assertTrue(out['gate_passed']); self.assertFalse(out['production_approved'])
+        self.assertEqual(out['recommended_profile']['k'],'q4_0')
+        self.assertFalse(final_decision(sr,rr,provenance_equal=False)['gate_passed'])
+        rr[1]['workload_result']['quality']['hidden']['passed']=999
+        self.assertFalse(final_decision(sr,rr,provenance_equal=True)['gate_passed'])
+    def test_reference_control_failure_is_inconclusive(self):
+        p,rs=self.fixtures(); sr=final_screen_report(p,rs); cp=confirm_plan(p,sr)
+        rr=[result(c,100 if i==0 else 75) for i,c in enumerate(cp['cases'])]
+        rr[0]['status']='QUALITY_FAIL'; rr[0]['workload_result']['quality']['passed']=False
+        out=final_decision(sr,rr,provenance_equal=True)
+        self.assertEqual(out['status'],'KEEP_REFERENCE'); self.assertEqual(out['comparison_status'],'REFERENCE_CONTROL_FAILED')
+        self.assertFalse(out['candidate_rejected']); self.assertFalse(out['gate_passed'])
+        self.assertFalse(out['observed_confirmation_not_necessarily_comparable']['comparable_for_acceptance'])
+    def test_no_candidate_on_cache_or_wrong_corpus(self):
+        p,rs=self.fixtures(); w=next(r for r in rs if r['case']['id']=='champion-near-warm')
+        w['workload_result']['steps'][4]['cache_tokens']=100; self.assertFalse(warm_ok(w)); self.assertIsNone(final_screen_report(p,rs)['next_candidate'])
+        p,rs=self.fixtures(); w=next(r for r in rs if r['case']['id']=='champion-near-warm'); w['workload_result']['corpus_sha256']='other'
+        self.assertIsNone(final_screen_report(p,rs)['next_candidate'])
+    def test_no_acceptance_when_incomplete_or_reference_fails(self):
+        p,rs=self.fixtures(); self.assertIsNone(final_screen_report(p,rs[:-1])['next_candidate'])
+        rs[0]['status']='QUALITY_FAIL'; sr=final_screen_report(p,rs); self.assertFalse(sr['reference_valid'])
+        self.assertEqual(final_decision(sr)['status'],'NO_RECOMMENDATION')
+    def test_mtp3_only_explicit_same_backend(self):
+        h=Host('server','one','two','vendor','root'); p=Profile(mtp=3); helptext=' '.join(['--model','--alias','--host','--port','--no-webui','--jinja','--no-context-shift','--fit-ctx','--api-key-file','--verbose','--metrics',*p.flags()])
+        with self.assertRaises(Unsupported): command(h,p,helptext,'key')
+        self.assertIn('draft-mtp',command(h,p,helptext,'key',allow_mtp3=True))
+        with self.assertRaises(Unsupported): command(h,Profile(mtp=2),helptext,'key',allow_mtp3=True)
+    def test_mtp_log_actual_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'server.log'; p.write_text('16.29.975.898 I slot print_timing: id  0 | task 0 | draft acceptance = 0.53670 (  117 accepted /   218 generated), mean len =  2.60\nother statistics #acc tokens = 117\n')
+            self.assertEqual(mtp_log_counts(p),{'draft':218,'accepted':117})
+    def test_full_orchestration_and_bundle(self):
+        p,rs=self.fixtures(); sr=final_screen_report(p,rs); cp=confirm_plan(p,sr); rr=[result(c,100 if i==0 else 75) for i,c in enumerate(cp['cases'])]
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/'final'; host=Host('server','one','two','vendor',d)
+            def fake_run(pl,h,path,**kw):
+                path.mkdir(); return {'status':'FINISHED'}
+            def fake_read(path): return (p if path.name=='screen' else cp,{}, {'provenance_sha256':'same'}, rs if path.name=='screen' else rr)
+            with patch('v3_final.run_plan',side_effect=fake_run),patch('v3_final.read_run',side_effect=fake_read),contextlib.redirect_stdout(io.StringIO()):
+                out=run_final(p,host,root,allow_non_windows=True)
+            self.assertTrue(out['gate_passed']); self.assertEqual(read_json(root/'final-state.json')['status'],'FINISHED')
+            self.assertTrue(bundle_final(root,Path(d)/'bundle.zip').is_file())

@@ -1,0 +1,1162 @@
+﻿[CmdletBinding()]
+param(
+    [string]$Filter = '',
+    [switch]$ListOnly,
+    [switch]$SelfTest
+)
+
+# Qwen4 local lab dispatcher. PowerShell 5.1 compatible; no external modules.
+$ErrorActionPreference = 'Stop'
+$script:Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$script:Version = '1.2.4'
+$script:Advanced = $false
+
+try {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+} catch {}
+
+function Write-Header {
+    Clear-Host
+    Write-Host ''
+    Write-Host '  QWEN4 LOCAL LAB' -ForegroundColor Cyan
+    Write-Host '  Управление сервером, тестами и инструментами' -ForegroundColor DarkGray
+    Write-Host ('  Launcher {0} | {1}' -f $script:Version, $script:Root) -ForegroundColor DarkGray
+    Write-Host ('  {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -ForegroundColor DarkGray
+    Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
+}
+
+function Get-CommonPrefix {
+    param([string[]]$Items)
+    if (-not $Items -or $Items.Count -eq 0) { return '' }
+    $prefix = [string]$Items[0]
+    foreach ($item in $Items | Select-Object -Skip 1) {
+        while ($prefix.Length -gt 0 -and -not ([string]$item).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $prefix = $prefix.Substring(0, $prefix.Length - 1)
+        }
+        if ($prefix.Length -eq 0) { break }
+    }
+    return $prefix
+}
+
+function Get-PathCompletions {
+    param([string]$Text)
+    $value = [Environment]::ExpandEnvironmentVariables([string]$Text).Trim('"')
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        $directory = '.'
+        $leaf = ''
+    } else {
+        try { $directory = [System.IO.Path]::GetDirectoryName($value) } catch { $directory = '.' }
+        try { $leaf = [System.IO.Path]::GetFileName($value) } catch { $leaf = $value }
+        if ([string]::IsNullOrWhiteSpace($directory)) { $directory = '.' }
+    }
+    try {
+        $items = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name.StartsWith($leaf, [StringComparison]::OrdinalIgnoreCase) } |
+            Select-Object -First 40)
+        $result = @()
+        foreach ($item in $items) {
+            $candidate = Join-Path $directory $item.Name
+            if ($item.PSIsContainer) { $candidate += '\' }
+            $result += $candidate
+        }
+        return $result
+    } catch { return @() }
+}
+
+function Read-MenuLine {
+    param(
+        [Parameter(Mandatory = $true)][string]$Prompt,
+        [string[]]$Candidates = @(),
+        [string]$Default = '',
+        [switch]$PathCompletion,
+        [switch]$HideDefault
+    )
+
+    $suffix = ''
+    if (-not [string]::IsNullOrEmpty($Default) -and -not $HideDefault) { $suffix = ' [' + $Default + ']' }
+    if ([Console]::IsInputRedirected) {
+        $raw = Read-Host ($Prompt + $suffix)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+        return $raw.Trim()
+    }
+
+    $buffer = ''
+    Write-Host -NoNewline ($Prompt + $suffix + ' ')
+    while ($true) {
+        try { $key = [Console]::ReadKey($true) }
+        catch {
+            $raw = Read-Host ($Prompt + $suffix)
+            if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+            return $raw.Trim()
+        }
+
+        if ($key.Key -eq [ConsoleKey]::Enter) {
+            Write-Host ''
+            if ([string]::IsNullOrWhiteSpace($buffer)) { return $Default }
+            return $buffer.Trim()
+        }
+        if ($key.Key -eq [ConsoleKey]::Escape) {
+            Write-Host ''
+            return ''
+        }
+        if ($key.Key -eq [ConsoleKey]::Backspace) {
+            if ($buffer.Length -gt 0) { $buffer = $buffer.Substring(0, $buffer.Length - 1) }
+            Write-Host -NoNewline ("`r" + $Prompt + $suffix + ' ' + $buffer + ' ')
+            continue
+        }
+        if ($key.Key -eq [ConsoleKey]::Tab) {
+            $pool = @()
+            if ($PathCompletion) { $pool = @(Get-PathCompletions -Text $buffer) }
+            elseif ($Candidates) { $pool = @($Candidates | Sort-Object -Unique) }
+            if ($pool.Count -gt 0) {
+                if ([string]::IsNullOrWhiteSpace($buffer)) {
+                    $matches = $pool
+                } else {
+                    $matches = @($pool | Where-Object { $_.StartsWith($buffer, [StringComparison]::OrdinalIgnoreCase) })
+                    if ($matches.Count -eq 0) {
+                        $matches = @($pool | Where-Object { $_.IndexOf($buffer, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+                    }
+                }
+                if ($matches.Count -eq 1) {
+                    $buffer = [string]$matches[0]
+                } elseif ($matches.Count -gt 1) {
+                    $prefix = Get-CommonPrefix -Items $matches
+                    if ($prefix.Length -gt $buffer.Length) { $buffer = $prefix }
+                    Write-Host ''
+                    Write-Host ('  Совпадения: ' + (($matches | Select-Object -First 16) -join ' | ')) -ForegroundColor DarkGray
+                } else {
+                    Write-Host ''
+                    Write-Host '  Нет совпадений.' -ForegroundColor DarkGray
+                }
+            }
+            Write-Host -NoNewline ("`r" + $Prompt + $suffix + ' ' + $buffer + ' ')
+            continue
+        }
+        if ($key.KeyChar -eq [char]3) { throw [System.OperationCanceledException]::new('Отменено пользователем.') }
+        if (-not [char]::IsControl($key.KeyChar)) {
+            $buffer += $key.KeyChar
+            Write-Host -NoNewline $key.KeyChar
+        }
+    }
+}
+
+function Read-YesNo {
+    param([string]$Prompt, [bool]$Default = $false)
+
+    # Standard Y/n notation: the capitalized choice is the Enter default.
+    # Risky or side-effecting confirmations must keep Default=$false (y/N).
+    $defaultText = if ($Default) { 'Y' } else { 'N' }
+    $choiceText = if ($Default) { 'Y/n' } else { 'y/N' }
+
+    while ($true) {
+        $answer = Read-MenuLine -Prompt ($Prompt + ' (' + $choiceText + ')') -Candidates @('Y', 'yes', 'N', 'no') -Default $defaultText -HideDefault
+        # Enter returns the configured default from Read-MenuLine. Escape returns
+        # an empty string and always cancels, even when Yes is the default.
+        if ([string]::IsNullOrWhiteSpace($answer)) { return $false }
+        switch ($answer.Trim().ToLowerInvariant()) {
+            'y'   { return $true }
+            'yes' { return $true }
+            'n'   { return $false }
+            'no'  { return $false }
+            default { Write-Host 'Введите Y или N; Tab покажет варианты.' -ForegroundColor Yellow }
+        }
+    }
+}
+
+function Read-RequiredText {
+    param(
+        [string]$Prompt,
+        [string]$Default = '',
+        [string[]]$Candidates = @(),
+        [switch]$PathCompletion,
+        [switch]$Required
+    )
+    while ($true) {
+        $value = Read-MenuLine -Prompt $Prompt -Default $Default -Candidates $Candidates -PathCompletion:$PathCompletion
+        if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+        if (-not $Required) { return '' }
+        Write-Host 'Значение обязательно.' -ForegroundColor Yellow
+    }
+}
+
+function Get-ArgumentValue {
+    param([string]$Text, [string]$TypeName, [string]$Name, $Definition)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    if ($TypeName -match '\[\]$') {
+        $elementType = $TypeName -replace '\[\]$', ''
+        $parts = @($Text -split '[,; ]+' | Where-Object { $_ })
+        if ($elementType -match 'Int(16|32|64)') {
+            $values = @()
+            foreach ($part in $parts) {
+                $n = 0
+                if (-not [int]::TryParse($part, [ref]$n)) { throw "Параметр $Name должен содержать целые числа." }
+                $values += $n
+            }
+            return ,([int[]]$values)
+        }
+        return ,([string[]]$parts)
+    }
+    if ($TypeName -match '^(System\.)?Int(16|32|64)$') {
+        $n = 0
+        if (-not [int]::TryParse($Text, [ref]$n)) { throw "Параметр $Name должен быть целым числом." }
+        if ($Definition.Range -and ($n -lt $Definition.Range[0] -or $n -gt $Definition.Range[1])) {
+            throw "Параметр $Name должен быть в диапазоне $($Definition.Range[0])–$($Definition.Range[1])."
+        }
+        return $n
+    }
+    if ($TypeName -match '^(System\.)?Double$|^(System\.)?Single$|^(System\.)?Decimal$') {
+        $number = 0.0
+        $style = [Globalization.NumberStyles]::Float
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        if (-not [double]::TryParse($Text, $style, $culture, [ref]$number)) { throw "Параметр $Name должен быть числом (например, 0.82)." }
+        if ($Definition.Range -and ($number -lt [double]$Definition.Range[0] -or $number -gt [double]$Definition.Range[1])) {
+            throw "Параметр $Name должен быть в диапазоне $($Definition.Range[0])–$($Definition.Range[1])."
+        }
+        return $number
+    }
+    if ($Definition.Range) {
+        $number = 0.0
+        if ([double]::TryParse($Text, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+            if ($number -lt [double]$Definition.Range[0] -or $number -gt [double]$Definition.Range[1]) {
+                throw "Параметр $Name должен быть в диапазоне $($Definition.Range[0])–$($Definition.Range[1])."
+            }
+        }
+    }
+    if ($Definition.ValidateSet.Count -gt 0 -and $Text -notin $Definition.ValidateSet) {
+        throw "Недопустимое значение для $Name. Варианты: $($Definition.ValidateSet -join ', ')."
+    }
+    return $Text
+}
+
+function Get-AstLiteralValue {
+    param($Node)
+    if ($null -eq $Node) { return $null }
+    try {
+        if ($Node -is [System.Management.Automation.Language.ConstantExpressionAst] -or
+            $Node -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            return $Node.Value
+        }
+    } catch {}
+    try { return $Node.SafeGetValue() } catch {}
+    return $null
+}
+
+function Get-TopLevelParameterSchema {
+    param([string]$Path)
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        throw ('Не удалось разобрать PowerShell-скрипт: ' + ($parseErrors[0].Message))
+    }
+    $result = @()
+    if (-not $ast.ParamBlock) { return $result }
+    foreach ($parameter in $ast.ParamBlock.Parameters) {
+        $name = $parameter.Name.VariablePath.UserPath
+        $typeName = 'System.String'
+        try { if ($parameter.StaticType -and $parameter.StaticType.FullName) { $typeName = $parameter.StaticType.FullName } } catch {}
+        $isSwitch = $typeName -eq 'System.Management.Automation.SwitchParameter'
+        $validateSet = @()
+        $range = $null
+        $mandatory = $false
+        foreach ($attribute in $parameter.Attributes) {
+            $attributeName = ''
+            try { $attributeName = $attribute.TypeName.FullName } catch {}
+            if ($attributeName -match '(^|\.)(ValidateSet|ValidateSetAttribute)$') {
+                foreach ($argument in $attribute.PositionalArguments) {
+                    try { $validateSet += [string](Get-AstLiteralValue -Node $argument) }
+                    catch { $validateSet += ([string]$argument.Extent.Text).Trim("'`"") }
+                }
+            }
+            if ($attributeName -match '(^|\.)(ValidateRange|ValidateRangeAttribute)$' -and $attribute.PositionalArguments.Count -ge 2) {
+                try {
+                    $min = Get-AstLiteralValue -Node $attribute.PositionalArguments[0]
+                    $max = Get-AstLiteralValue -Node $attribute.PositionalArguments[1]
+                    $range = @($min, $max)
+                } catch {}
+            }
+            if ($attributeName -match '(^|\.)(Parameter|ParameterAttribute)$') {
+                foreach ($named in $attribute.NamedArguments) {
+                    if ($named.ArgumentName -eq 'Mandatory') {
+                        try { $mandatory = [bool](Get-AstLiteralValue -Node $named.Argument) } catch {}
+                    }
+                }
+            }
+        }
+        $defaultValue = $null
+        $hasDefault = $false
+        if ($parameter.DefaultValue) {
+            try { $defaultValue = Get-AstLiteralValue -Node $parameter.DefaultValue; $hasDefault = $true }
+            catch { $defaultValue = [string]$parameter.DefaultValue.Extent.Text; $hasDefault = $true }
+        }
+        $result += [pscustomobject]@{
+            Name = $name; TypeName = $typeName; IsSwitch = $isSwitch; Mandatory = $mandatory
+            ValidateSet = @($validateSet | Select-Object -Unique); Range = $range
+            DefaultValue = $defaultValue; HasDefault = $hasDefault
+        }
+    }
+    return $result
+}
+
+function New-EntryDefinition {
+    param(
+        [string]$Id, [string]$File, [string]$Title, [string]$Group,
+        [string]$Description, [string]$Risk = 'ReadOnly', [string[]]$Aliases = @(),
+        [hashtable]$Prompts = @{}, [string[]]$AskSwitches = @(),
+        [switch]$GenericWizard, [switch]$Hidden, [int]$Order = 100
+    )
+    [pscustomobject]@{
+        Id = $Id; File = $File; Title = $Title; Group = $Group; Description = $Description
+        Risk = $Risk; Aliases = @($Aliases); Prompts = $Prompts; AskSwitches = @($AskSwitches)
+        GenericWizard = [bool]$GenericWizard; Hidden = [bool]$Hidden; Kind = 'PowerShell'; Order = $Order
+    }
+}
+
+function Get-EntryCatalog {
+    $entries = New-Object System.Collections.ArrayList
+    $definitions = @(
+        (New-EntryDefinition -Id 'start' -File 'management/server/start-qwen4-abliterated.ps1' -Title 'Запустить / перезапустить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Поднять локальный llama-server; контекст по умолчанию берётся из конфигурации.' -Risk 'ServerMutation' -Aliases @('start','запуск','сервер') -Order 1 -Prompts @{
+            ContextSize = @{ Label = 'Размер контекста'; Default = '131072'; Choices = @('131072') }
+            Port = @{ Label = 'Локальный порт'; Default = '18082'; Choices = @('18082') }
+        } -AskSwitches @('EnableMtp','Restart'))
+        (New-EntryDefinition -Id 'stop' -File 'management/server/stop-qwen4-abliterated.ps1' -Title 'Остановить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Останавливает только процесс, принадлежащий этому пакету.' -Risk 'ServerMutation' -Aliases @('stop','остановить') -Order 2)
+        (New-EntryDefinition -Id 'status' -File 'management/server/status-qwen4-abliterated.ps1' -Title 'Статус сервера и памяти' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Health, PID, слот, RAM, VRAM, pagefile и endpoint.' -Risk 'ReadOnly' -Aliases @('status','состояние') -Order 3)
+        (New-EntryDefinition -Id 'rotate-key' -File 'management/server/rotate-api-key.ps1' -Title 'Ротация API-ключа' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Создать новый локальный ключ; активный сервер будет остановлен.' -Risk 'ServerMutation' -Aliases @('key','api-key','ключ') -Order 4)
+        (New-EntryDefinition -Id 'diagnose' -File 'management/diagnostics/diagnose-qwen4.ps1' -Title 'Диагностика RAM / GPU / логов' -Group 'ДИАГНОСТИКА' -Description 'Снимок памяти, nvidia-smi и релевантные строки последнего лога.' -Risk 'ReadOnly' -Aliases @('diagnose','диагностика') -Prompts @{ Tail = @{ Label = 'Сколько последних строк лога'; Default = '300'; Choices = @('100','300','500','1000') } })
+        (New-EntryDefinition -Id 'backend' -File 'testing/smoke/test-backend.ps1' -Title 'Проверка backend / GGUF' -Group 'ДИАГНОСТИКА' -Description 'Preflight бинарника, DLL, архитектуры и параметров.' -Risk 'Preflight' -Aliases @('backend','preflight','бэкенд') -AskSwitches @('EnableMtp'))
+        (New-EntryDefinition -Id 'api' -File 'testing/smoke/test-qwen4-api.ps1' -Title 'API smoke test: текст / tools' -Group 'ДИАГНОСТИКА' -Description 'Короткий запрос к работающему серверу; tools — отдельный тест.' -Risk 'Inference' -Aliases @('api','smoke','tools') -AskSwitches @('TestTools'))
+        (New-EntryDefinition -Id 'matrix-launch' -File 'testing/acceptance/matrix/launch-qwen4-matrix.ps1' -Title 'Запустить матрицу приёмки 128K (в фоне)' -Group 'ПРИЁМКА / МАТРИЦА 128K' -Description 'Последовательный прогон; config.psd1 не меняет; Flash OFF пропускается.' -Risk 'LongRunning' -Aliases @('matrix','матрица','launch-matrix') -Prompts @{
+            SkipFlashOff = @{ Label = 'Пропустить известную несовместимую ветку Flash Attention OFF'; Default = 'Y'; IsBoolean = $true }
+            SkipMtp = @{ Label = 'Пропустить MTP-ветку'; Default = 'N'; IsBoolean = $true }
+            SkipQualityGate = @{ Label = 'Пропустить quality gate (не рекомендуется)'; Default = 'N'; IsBoolean = $true }
+            ForceRepeat = @{ Label = 'Принудительно повторить уже выполненные случаи'; Default = 'N'; IsBoolean = $true }
+        })
+        (New-EntryDefinition -Id 'matrix-run' -File 'testing/acceptance/matrix/run-qwen4-matrix.ps1' -Title 'Запустить матрицу 128K в текущем окне' -Group 'ПРИЁМКА / МАТРИЦА 128K' -Description 'Foreground runner; обычно удобнее запускать фоновый launcher.' -Risk 'LongRunning' -Aliases @('run-matrix','матрица foreground') -Prompts @{
+            SampleIntervalSeconds = @{ Label = 'Интервал телеметрии, секунд'; Default = '5'; Choices = @('2','5','10') }
+            RequestTimeoutSeconds = @{ Label = 'Таймаут одного запроса, секунд'; Default = '3600'; Choices = @('1800','3600','5400') }
+            SkipFlashOff = @{ Label = 'Пропустить известную несовместимую ветку Flash Attention OFF'; Default = 'Y'; IsBoolean = $true }
+            SkipMtp = @{ Label = 'Пропустить MTP-ветку'; Default = 'N'; IsBoolean = $true }
+            SkipQualityGate = @{ Label = 'Пропустить quality gate'; Default = 'N'; IsBoolean = $true }
+            ForceRepeat = @{ Label = 'Повторять ранее завершённые случаи'; Default = 'N'; IsBoolean = $true }
+        })
+        (New-EntryDefinition -Id 'matrix-status' -File 'testing/acceptance/matrix/status-qwen4-matrix.ps1' -Title 'Статус матрицы и текущего случая' -Group 'ПРИЁМКА / МАТРИЦА 128K' -Description 'Показывает прогресс, runner PID и последние строки matrix.log.' -Risk 'ReadOnly' -Aliases @('matrix-status','статус матрицы'))
+        (New-EntryDefinition -Id 'benchmark' -File 'optimization/benchmark-qwen4.ps1' -Title 'Бенчмарк / захват последнего результата' -Group 'ОПТИМИЗАЦИЯ' -Description 'CaptureLatest рекомендуем для фиксации результата; старый Matrix не нужен для текущей приёмки.' -Risk 'LongRunning' -Aliases @('benchmark','бенчмарк') -Prompts @{
+            Mode = @{ Label = 'Режим'; Default = 'CaptureLatest'; Choices = @('CaptureLatest','CaptureCurrent','Matrix') }
+            TakeOverRunningServer = @{ Label = 'Разрешить захват/передачу управления работающим сервером'; Default = 'N'; IsBoolean = $true }
+        })
+        (New-EntryDefinition -Id 'optimize' -File 'optimization/optimize-qwen4.ps1' -Title 'Эксперимент Q4 / оптимизация KV' -Group 'ОПТИМИЗАЦИЯ' -Description 'Меняет серверный профиль на время эксперимента; по умолчанию должен вернуть Q8.' -Risk 'LongRunning' -Aliases @('optimize','q4','оптимизация') -AskSwitches @('TakeOverRunningServer','ResumeCurrentCandidate','KeepExperimentalServer'))
+    )
+
+    foreach ($definition in $definitions) {
+        $path = Join-Path $script:Root $definition.File
+        if (Test-Path -LiteralPath $path -PathType Leaf) { [void]$entries.Add($definition) }
+    }
+
+    # Python entry points are explicit: no duplicate root/v3-lab fallback aliases.
+    $pythonDefinitions = @(
+        @{ Id='v3-lab'; File='lab/dev1/lab.py'; Title='Dev1 Lab: планы, probe, screening, validation'; Group='DEV1 LAB'; Description='Офлайн-планирование по умолчанию; live требует отдельного EXECUTE.'; Kind='V3Lab'; Risk='ReadOnly'; Aliases=@('v3','v3-lab','lab') },
+        @{ Id='quality-lab'; File='lab/dev1/quality_lab.py'; Title='Quality Lab: генератор / scorer'; Group='DEV1 LAB'; Description='Создание корпусов и строгая проверка ответов; offline.'; Kind='QualityLab'; Risk='ReadOnly'; Aliases=@('quality','corpus','quality-lab') },
+        @{ Id='analyze-matrix'; File='optimization/analyze_matrix.py'; Title='Анализ исторических результатов матрицы'; Group='ОПТИМИЗАЦИЯ'; Description='Offline screening; не запускает inference.'; Kind='AnalyzeMatrix'; Risk='ReadOnly'; Aliases=@('analyze','screening') },
+        @{ Id='mock-server'; File='testing/harness/mock_server.py'; Title='Mock backend (только тестовый HTTP/SSE сервер)'; Group='ТЕСТИРОВАНИЕ'; Description='Синтетический сервер для проверки runner; не загружает модель и не измеряет GPU.'; Kind='MockServer'; Risk='MockServer'; Aliases=@('mock','mock-server','fake-backend') },
+        @{ Id='opencode-sync'; File='integrations/opencode/sync_opencode.py'; Title='OpenCode: синхронизировать актуальную модель'; Group='ИНТЕГРАЦИИ / OPENCODE'; Description='Рабочий provider qwen4-abl: sync, check и verify по данным живого сервера.'; Kind='OpenCodeSync'; Risk='ConfigMutation'; Aliases=@('opencode','opencode-sync','sync-opencode','open-code-sync') },
+        @{ Id='capture-diff'; File='tools/project_transfer/capture_worktree_diff.py'; Title='Собрать diff.zip для передачи изменений'; Group='ПЕРЕДАЧА ПРОЕКТА'; Description='Git diff HEAD: staged, unstaged, новые файлы, бинарные изменения и дерево проекта; локальные данные исключены.'; Kind='ProjectTransfer'; Risk='ReadOnly'; Aliases=@('diff','diff.zip','capture-diff'); Order=1 },
+        @{ Id='package-source'; File='tools/project_transfer/package_source_zip.py'; Title='Собрать source_дата-время.zip'; Group='ПЕРЕДАЧА ПРОЕКТА'; Description='Чистый снимок исходников с SHA256-манифестом и деревом; runtime, логи и секреты исключены.'; Kind='ProjectTransfer'; Risk='ReadOnly'; Aliases=@('source','source-zip','package-source'); Order=2 }
+    )
+    foreach ($item in $pythonDefinitions) {
+        $path = Join-Path $script:Root $item.File
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $entryOrder = 100
+            if ($item.ContainsKey('Order')) { $entryOrder = [int]$item.Order }
+            [void]$entries.Add([pscustomobject]@{
+                Id=$item.Id; File=$item.File; Title=$item.Title; Group=$item.Group; Description=$item.Description
+                Risk=$item.Risk; Aliases=@($item.Aliases); Prompts=@{}; AskSwitches=@(); GenericWizard=$false; Hidden=$false; Kind=$item.Kind; Order=$entryOrder
+            })
+        }
+    }
+
+    # Discover future PowerShell entry points, but never expose shared helpers or data files.
+    $excludedNames = @('common.ps1','lifecycle.ps1','qwen4-menu.ps1')
+    $excludedDirectoryNames = @('.git','.venv','__pycache__','logs','benchmarks','runs','corpora','tests','test','core','config','data','archive','tmp')
+    $knownPaths = @($entries | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $script:Root $_.File)) })
+    $files = @(Get-ChildItem -LiteralPath $script:Root -Filter '*.ps1' -File -Recurse -ErrorAction SilentlyContinue)
+    foreach ($file in $files) {
+        if ($file.Name -in $excludedNames) { continue }
+        $relative = $file.FullName.Substring($script:Root.TrimEnd('\').Length).TrimStart('\')
+        $segments = @($relative -split '[\\/]')
+        if (@($segments | Where-Object { $_ -in $excludedDirectoryNames }).Count -gt 0) { continue }
+        $full = [IO.Path]::GetFullPath($file.FullName)
+        if ($knownPaths -contains $full) { continue }
+        $schema = @()
+        try { $schema = @(Get-TopLevelParameterSchema -Path $full) } catch {}
+        $looksLikeEntryPoint = $file.Name -match '^(?i:start|stop|run|launch|test|status|diagnose|optimize|setup|benchmark|rotate|import|export|report|analyze)-'
+        if ($schema.Count -eq 0 -and -not $looksLikeEntryPoint) { continue }
+        $id = [IO.Path]::GetFileNameWithoutExtension($file.Name)
+        $entry = New-EntryDefinition -Id $id -File $relative -Title ('Дополнительный скрипт: ' + $file.Name) -Group 'НАЙДЕННЫЕ СКРИПТЫ' -Description ('Автоматически обнаружен: ' + $relative) -Risk 'Unknown' -Aliases @($id,$file.Name) -GenericWizard
+        [void]$entries.Add($entry)
+    }
+    # Hot server controls first: fixed group order, then per-entry Order.
+    $groupOrder = @('УПРАВЛЕНИЕ СЕРВЕРОМ','ДИАГНОСТИКА','ИНТЕГРАЦИИ / OPENCODE','ОПТИМИЗАЦИЯ','ПРИЁМКА / МАТРИЦА 128K','DEV1 LAB','ПЕРЕДАЧА ПРОЕКТА','ТЕСТИРОВАНИЕ','НАЙДЕННЫЕ СКРИПТЫ')
+    return @($entries | Sort-Object -Property @{ Expression = {
+        $rank = [array]::IndexOf($groupOrder, [string]$_.Group)
+        if ($rank -lt 0) { $groupOrder.Count } else { $rank }
+    } }, Group, Order, Title)
+}
+
+function Get-ProcessSnapshot {
+    $all = @()
+    $scanOk = $false
+    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop); $scanOk = $true } catch {}
+    $matrix = @($all | Where-Object { [string]$_.CommandLine -match '(?i)run-qwen4-matrix\.ps1' })
+    $optimizer = @($all | Where-Object { [string]$_.CommandLine -match '(?i)optimize-qwen4\.ps1' })
+    $benchmark = @($all | Where-Object { [string]$_.CommandLine -match '(?i)benchmark-qwen4\.ps1' })
+    $starter = @($all | Where-Object { [string]$_.CommandLine -match '(?i)start-qwen4-abliterated\.ps1' })
+    $apiTest = @($all | Where-Object { [string]$_.CommandLine -match '(?i)test-qwen4-api\.ps1' })
+    $mockServer = @($all | Where-Object { [string]$_.CommandLine -match '(?i)mock_server\.py' })
+    $v3Live = @($all | Where-Object { [string]$_.CommandLine -match '(?i)lab\.py"?\s+(?:run|final-run)\b.*--execute' })
+    $opencodeChat = @($all | Where-Object { [string]$_.CommandLine -match '(?i)verify_opencode\.py.*\s--chat(?:\s|$)' })
+    $llama = @(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue)
+    [pscustomobject]@{
+        Matrix = $matrix; Optimizer = $optimizer; Benchmark = $benchmark; Starter = $starter; ApiTest = $apiTest; MockServer = $mockServer; V3Live = $v3Live; Llama = $llama
+        MatrixActive = ($matrix.Count -gt 0); V3Active = ($v3Live.Count -gt 0)
+        Exclusive = @($matrix + $optimizer + $benchmark + $starter + $apiTest + $mockServer + $v3Live + $opencodeChat)
+        AnyServer = ($llama.Count -gt 0); ProcessScanAvailable = $scanOk
+    }
+}
+
+function Test-EntryBlocked {
+    param($Entry, $Snapshot)
+    if (-not $Snapshot.ProcessScanAvailable -and $Entry.Risk -in @('ServerMutation','Inference','LongRunning','LiveV3','Unknown','MockServer')) {
+        return 'Не удалось проверить процессы Windows. Запуск конфликтующих действий заблокирован в безопасном режиме.'
+    }
+    if ($Snapshot.Exclusive.Count -gt 0 -and $Entry.Risk -in @('ServerMutation','Inference','LongRunning','LiveV3','Unknown','MockServer')) {
+        return 'Уже выполняется другой тест или управляющий процесс. Параллельный запуск может испортить измерения или состояние сервера.'
+    }
+    if ($Entry.Risk -eq 'LiveV3' -and $Snapshot.AnyServer) {
+        return 'Обнаружен llama-server. Согласно протоколу v3, live v3 нельзя запускать параллельно с v2/LM Studio.'
+    }
+    if ($Entry.Risk -in @('Unknown','MockServer') -and $Snapshot.AnyServer) {
+        return 'Обнаружен работающий llama-server; test harness не запускается параллельно с рабочим сервером.'
+    }
+    return ''
+}
+
+function Get-EntryParameterSchema {
+    param($Entry, [string]$Path)
+    if ($Entry.Kind -ne 'PowerShell') { return @() }
+    return @(Get-TopLevelParameterSchema -Path $Path)
+}
+
+function Get-PromptMeta {
+    param($Entry, [string]$Name)
+    if ($Entry.Prompts -and $Entry.Prompts.ContainsKey($Name)) { return $Entry.Prompts[$Name] }
+    return $null
+}
+
+function Convert-ToBooleanDefault {
+    param([string]$Value)
+    return ($Value -match '^(?i:y|yes|true|1)$')
+}
+
+function Get-EntryParameters {
+    param($Entry, [string]$Path)
+    $schema = @(Get-EntryParameterSchema -Entry $Entry -Path $Path)
+    $values = @{}
+    foreach ($definition in $schema) {
+        $name = [string]$definition.Name
+        $meta = Get-PromptMeta -Entry $Entry -Name $name
+        $ask = $Entry.GenericWizard -or $definition.Mandatory -or ($null -ne $meta) -or ($name -in $Entry.AskSwitches)
+        if (-not $ask) { continue }
+
+        if ($definition.IsSwitch) {
+            $default = $false
+            if ($meta -and $meta.ContainsKey('Default')) { $default = Convert-ToBooleanDefault -Value ([string]$meta.Default) }
+            $label = if ($meta -and $meta.Label) { [string]$meta.Label } else { 'Включить параметр -' + $name + '?' }
+            if (Read-YesNo -Prompt $label -Default $default) { $values[$name] = $true }
+            continue
+        }
+
+        $defaultText = ''
+        $choices = @()
+        $label = $name
+        $pathCompletion = $false
+        $required = [bool]$definition.Mandatory
+        if ($meta) {
+            if ($meta.ContainsKey('Default')) { $defaultText = [string]$meta.Default }
+            if ($meta.ContainsKey('Choices')) { $choices = @($meta.Choices) }
+            if ($meta.ContainsKey('Label')) { $label = [string]$meta.Label }
+            if ($meta.ContainsKey('Path')) { $pathCompletion = [bool]$meta.Path }
+            if ($meta.ContainsKey('Required')) { $required = [bool]$meta.Required }
+        } elseif ($definition.HasDefault -and $null -ne $definition.DefaultValue) {
+            if ($definition.DefaultValue -is [array]) { $defaultText = ($definition.DefaultValue -join ',') }
+            else { $defaultText = [string]$definition.DefaultValue }
+        }
+        if ($definition.ValidateSet.Count -gt 0) { $choices = @($definition.ValidateSet) }
+        if ($name -match '(?i)path|file|dir|folder|source|imported|plan|profile|run_dir|out') { $pathCompletion = $true }
+        if ($Entry.GenericWizard -and -not $meta -and $definition.TypeName -match 'Int32|Int64|Double') { $label += ' (число)' }
+        if ($Entry.GenericWizard -and -not $meta -and -not $required -and [string]::IsNullOrWhiteSpace($defaultText)) {
+            $label += ' (Enter — пропустить)'
+        }
+        $inputText = Read-RequiredText -Prompt $label -Default $defaultText -Candidates $choices -PathCompletion:$pathCompletion -Required:$required
+        if ([string]::IsNullOrWhiteSpace($inputText)) { continue }
+        $values[$name] = Get-ArgumentValue -Text $inputText -TypeName $definition.TypeName -Name $name -Definition $definition
+    }
+    return $values
+}
+
+function Show-EntrySummary {
+    param($Entry, $Parameters)
+    Write-Host ''
+    Write-Host ('  Действие: ' + $Entry.Title) -ForegroundColor Cyan
+    Write-Host ('  Файл:     ' + $Entry.File) -ForegroundColor DarkGray
+    if ($Parameters -and $Parameters.Count -gt 0) {
+        Write-Host '  Параметры:' -ForegroundColor DarkGray
+        foreach ($key in ($Parameters.Keys | Sort-Object)) {
+            $value = $Parameters[$key]
+            if ($value -is [array]) { $value = $value -join ',' }
+            Write-Host ('    -{0} {1}' -f $key, $value)
+        }
+    } else { Write-Host '  Параметры: значения скрипта по умолчанию.' -ForegroundColor DarkGray }
+}
+
+function ConvertTo-NativeArgument {
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    $slashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq '\') { $slashes++; continue }
+        if ($character -eq '"') {
+            [void]$builder.Append(('\' * (2 * $slashes + 1)))
+            [void]$builder.Append('"')
+            $slashes = 0
+            continue
+        }
+        if ($slashes -gt 0) { [void]$builder.Append(('\' * $slashes)); $slashes = 0 }
+        [void]$builder.Append($character)
+    }
+    if ($slashes -gt 0) { [void]$builder.Append(('\' * (2 * $slashes))) }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function Invoke-PowerShellEntry {
+    param($Entry)
+    $path = Join-Path $script:Root $Entry.File
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Точка входа не найдена: $path" }
+    $parameters = Get-EntryParameters -Entry $Entry -Path $path
+
+    if ($Entry.Id -eq 'benchmark' -and $parameters.ContainsKey('Mode') -and $parameters['Mode'] -eq 'Matrix') {
+        Write-Host ''
+        Write-Host '  ВНИМАНИЕ: Matrix — старый режим. Контексты ниже 128K противоречат текущему плану.' -ForegroundColor Yellow
+        $contexts = Read-RequiredText -Prompt 'Контексты через запятую (по умолчанию только 131072)' -Default '131072' -Candidates @('131072')
+        $parsedContexts = Get-ArgumentValue -Text $contexts -TypeName 'System.Int32[]' -Name 'Contexts' -Definition ([pscustomobject]@{Range=$null;ValidateSet=@()})
+        if (@($parsedContexts | Where-Object { $_ -lt 131072 }).Count -gt 0) {
+            $phrase = Read-MenuLine -Prompt 'Для запуска ниже 128K введите ALLOW-LOWER-CONTEXTS' -Candidates @('ALLOW-LOWER-CONTEXTS')
+            if ($phrase -ne 'ALLOW-LOWER-CONTEXTS') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+        }
+        $parameters['Contexts'] = [int[]]$parsedContexts
+    }
+
+    Show-EntrySummary -Entry $Entry -Parameters $parameters
+    $riskPrompt = switch ($Entry.Risk) {
+        'LongRunning' { 'Запустить длительный тест/эксперимент?' }
+        'ServerMutation' { 'Выполнить действие над сервером?' }
+        'ConfigMutation' { 'Изменить конфигурацию OpenCode?' }
+        'Inference' { 'Отправить inference-запрос на сервер?' }
+        default { 'Запустить выбранный скрипт?' }
+    }
+    if (-not (Read-YesNo -Prompt $riskPrompt -Default $false)) { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+    if ($Entry.Risk -eq 'Unknown') {
+        $phrase = Read-MenuLine -Prompt 'Скрипт не классифицирован. Введите RUN-UNKNOWN для запуска' -Candidates @('RUN-UNKNOWN')
+        if ($phrase -ne 'RUN-UNKNOWN') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+    }
+
+    # Run every PowerShell entry point in a child process: several legacy scripts use `exit`,
+    # which would otherwise close this menu's own PowerShell session.
+    $currentProcess = Get-Process -Id $PID -ErrorAction Stop
+    $psExe = $currentProcess.Path
+    if (-not $psExe -or -not (Test-Path -LiteralPath $psExe -PathType Leaf)) {
+        $command = Get-Command 'pwsh.exe' -ErrorAction SilentlyContinue
+        if (-not $command) { $command = Get-Command 'powershell.exe' -ErrorAction SilentlyContinue }
+        if (-not $command) { throw 'Не удалось определить исполняемый файл PowerShell.' }
+        $psExe = $command.Source
+    }
+    $native = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',(ConvertTo-NativeArgument -Value $path))
+    foreach ($key in ($parameters.Keys | Sort-Object)) {
+        $value = $parameters[$key]
+        if ($value -is [bool]) {
+            if ($value) { $native += ('-' + $key) }
+        } elseif ($value -is [array]) {
+            $native += ('-' + $key)
+            foreach ($item in $value) { $native += (ConvertTo-NativeArgument -Value ([string]$item)) }
+        } else {
+            $native += ('-' + $key)
+            $native += (ConvertTo-NativeArgument -Value ([string]$value))
+        }
+    }
+    $argumentLine = ($native -join ' ')
+    Write-Host ''
+    Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
+    Write-Host ('  ' + (ConvertTo-NativeArgument -Value $psExe) + ' ' + $argumentLine) -ForegroundColor DarkGray
+    Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
+    # Do NOT use Start-Process -Wait: PowerShell waits for the whole child process tree,
+    # so a script that starts llama-server would block the menu until that server stops.
+    $process = Start-Process -FilePath $psExe -ArgumentList $argumentLine -WorkingDirectory $script:Root -NoNewWindow -PassThru
+    [void]$process.WaitForExit()
+    $exitCode = $process.ExitCode
+    $process.Dispose()
+    if ($exitCode -ne 0) {
+        Write-Host ('Скрипт завершился с кодом ' + $exitCode) -ForegroundColor Red
+    } else {
+        Write-Host 'Скрипт завершён.' -ForegroundColor Green
+    }
+    Write-Host ''
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Get-PythonCommand {
+    $py = Get-Command 'py.exe' -ErrorAction SilentlyContinue
+    if ($py) { return [pscustomobject]@{ Exe=$py.Source; Prefix=@('-3','-B') } }
+    $python = Get-Command 'python.exe' -ErrorAction SilentlyContinue
+    if (-not $python) { $python = Get-Command 'python' -ErrorAction SilentlyContinue }
+    if ($python) { return [pscustomobject]@{ Exe=$python.Source; Prefix=@('-B') } }
+    throw 'Python не найден. Установите Python 3.10+ и добавьте py.exe или python.exe в PATH.'
+}
+
+function Format-NativeCommand {
+    param([string]$Executable, [string[]]$Arguments = @())
+    $all = @($Executable) + @($Arguments)
+    return (($all | ForEach-Object { ConvertTo-NativeArgument -Value ([string]$_) }) -join ' ')
+}
+
+# Same executable, prefix and full script path that Invoke-PythonScript actually runs,
+# so the preview can be pasted into a shell without guessing 'lab.py' or a short file name.
+function Format-PythonCommand {
+    param([string]$Path, [string[]]$Arguments = @())
+    $python = Get-PythonCommand
+    return (Format-NativeCommand -Executable $python.Exe -Arguments (@($python.Prefix) + @($Path) + @($Arguments)))
+}
+
+function Invoke-PythonScript {
+    param([string]$Path, [string[]]$Arguments = @(), [int[]]$AllowedExitCodes = @(0))
+    $python = Get-PythonCommand
+    $all = @($python.Prefix) + @($Path) + @($Arguments)
+    & $python.Exe @all
+    $code = $LASTEXITCODE
+    if ($null -ne $code -and $code -ne 0 -and $AllowedExitCodes -notcontains [int]$code) { Write-Host ('Python завершился с кодом ' + $code) -ForegroundColor Red }
+}
+
+function Read-OutputPath {
+    param([string]$Prompt, [string]$Default)
+    $value = Read-RequiredText -Prompt $Prompt -Default $Default -PathCompletion
+    if ([string]::IsNullOrWhiteSpace($value)) { return '' }
+    return [Environment]::ExpandEnvironmentVariables($value)
+}
+
+function Invoke-V3LabMenu {
+    param($Entry)
+    $scriptPath = Join-Path $script:Root $Entry.File
+    $v3Dir = Join-Path $script:Root 'data\dev1'
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'lab/dev1/lab.py не найден.' }
+    $commands = @(
+        [pscustomobject]@{ Id='final-run'; Title='Финальная приёмка 128K (автоматический отбор и контроль)' },
+        [pscustomobject]@{ Id='final-status'; Title='Статус финальной приёмки' },
+        [pscustomobject]@{ Id='final-bundle'; Title='Экспорт финальной приёмки в ZIP' },
+        [pscustomobject]@{ Id='make-host'; Title='Создать host.json (локальные пути, без секретов)' },
+        [pscustomobject]@{ Id='import-v2'; Title='Импортировать архив/каталог результатов v2' },
+        [pscustomobject]@{ Id='plan-screen'; Title='Построить screening-план' },
+        [pscustomobject]@{ Id='plan-probe'; Title='Построить короткий backend/API probe' },
+        [pscustomobject]@{ Id='plan-pilot'; Title='Построить pilot-план' },
+        [pscustomobject]@{ Id='plan-validate'; Title='Построить парный validation-план' },
+        [pscustomobject]@{ Id='plan-mtp'; Title='Построить отдельный MTP-план' },
+        [pscustomobject]@{ Id='show-plan'; Title='Показать состав плана' },
+        [pscustomobject]@{ Id='run'; Title='Запустить план (dry-run по умолчанию)' },
+        [pscustomobject]@{ Id='status'; Title='Статус / checkpoint запуска' },
+        [pscustomobject]@{ Id='report'; Title='Сформировать отчёт' },
+        [pscustomobject]@{ Id='bundle'; Title='Упаковать результаты в ZIP' }
+    )
+    Write-Host ''
+    Write-Host '  DEV1 LAB — команды' -ForegroundColor Cyan
+    for ($i=0; $i -lt $commands.Count; $i++) { Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title) }
+    $choices = @($commands | ForEach-Object { $_.Id })
+    $raw = Read-MenuLine -Prompt 'Команда (номер/имя, Tab — автодополнение)' -Candidates $choices
+    if ([string]::IsNullOrWhiteSpace($raw)) { return }
+    $command = $null
+    if ($raw -match '^\d+$' -and [int]$raw -ge 1 -and [int]$raw -le $commands.Count) { $command = $commands[[int]$raw-1].Id }
+    else {
+        $matches = @($commands | Where-Object { $_.Id -eq $raw -or $_.Id.StartsWith($raw,[StringComparison]::OrdinalIgnoreCase) })
+        if ($matches.Count -eq 1) { $command = $matches[0].Id }
+    }
+    if (-not $command) { Write-Host 'Неоднозначная/неизвестная команда.' -ForegroundColor Yellow; return }
+
+    $cliArgs = @($command)
+    $defaultOut = Join-Path $v3Dir 'plans\new-plan.json'
+    switch ($command) {
+        'final-run' {
+            $source = Read-RequiredText -Prompt 'ZIP или папка ЗАВЕРШЁННОЙ матрицы v2' -PathCompletion -Required
+            $runName = Read-RequiredText -Prompt 'Имя финального прогона' -Default 'final-128k'
+            $depth = '1'
+            if (Read-YesNo -Prompt 'Испытать ранее измеренный MTP3 вместо осторожного MTP1? Экспериментально.' -Default $false) { $depth = '3' }
+            $cliArgs += @($source,'--run-name',$runName,'--mtp-depth',$depth)
+            if (Test-Path -LiteralPath (Join-Path $v3Dir 'host.json') -PathType Leaf) {
+                if (Read-YesNo -Prompt 'Использовать существующий host.json?' -Default $true) { $cliArgs += @('--host',(Join-Path $v3Dir 'host.json')) }
+            }
+            if (Read-YesNo -Prompt 'Возобновить существующий прогон с тем же архивом и глубиной MTP?' -Default $false) {
+                $cliArgs += '--resume'
+                if (Read-YesNo -Prompt 'Повторить только технически не завершённый случай? После разбора причины.' -Default $false) { $cliArgs += '--retry-failed' }
+            }
+            if (Read-YesNo -Prompt 'Начать реальный финальный инференс? Enter — только план.' -Default $false) {
+                $snapshot = Get-ProcessSnapshot
+                if (-not $snapshot.ProcessScanAvailable -or $snapshot.AnyServer -or $snapshot.Exclusive.Count -gt 0) {
+                    throw 'Финальный прогон требует остановить все llama-server, v2 и optimizer.'
+                }
+                $phrase = Read-MenuLine -Prompt 'Для запуска реального backend введите EXECUTE' -Candidates @('EXECUTE')
+                if ($phrase -ne 'EXECUTE') { throw 'Live-запуск отменён.' }
+                $cliArgs += '--execute'
+            }
+        }
+        'final-status' {
+            $runName = Read-RequiredText -Prompt 'Имя финального прогона' -Default 'final-128k'
+            $cliArgs += @('--run-name',$runName)
+        }
+        'final-bundle' {
+            $runName = Read-RequiredText -Prompt 'Имя финального прогона' -Default 'final-128k'
+            $out = Read-OutputPath -Prompt 'ZIP результатов' -Default (Join-Path $v3Dir ('exports\' + $runName + '.zip'))
+            $cliArgs += @('--run-name',$runName,'--out',$out)
+        }
+        'make-host' {
+            $out = Read-OutputPath -Prompt 'Куда записать host.json' -Default (Join-Path $v3Dir 'host.json')
+            $cliArgs += @('--out',$out)
+        }
+        'import-v2' {
+            $source = Read-RequiredText -Prompt 'ZIP или каталог результатов v2' -PathCompletion -Required
+            $out = Read-OutputPath -Prompt 'Файл импорта' -Default (Join-Path $v3Dir 'v2-import.json')
+            $cliArgs += @($source,'--out',$out)
+        }
+        'plan-screen' {
+            $source = Read-RequiredText -Prompt 'Файл v2-import.json' -Default (Join-Path $v3Dir 'v2-import.json') -PathCompletion -Required
+            $budgetText = Read-RequiredText -Prompt 'Максимум новых screening-профилей' -Default '8' -Candidates @('4','6','8')
+            $budget = [int]$budgetText
+            $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\screen.json')
+            $cliArgs += @($source,'--out',$out,'--budget',[string]$budget)
+            if (Read-YesNo -Prompt 'Включить исследовательскую MoE-cache ветку?' -Default $false) { $cliArgs += '--include-moe' }
+        }
+        'plan-probe' {
+            $profile = Read-RequiredText -Prompt 'Profile JSON (Enter — профиль по умолчанию)' -PathCompletion
+            $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\probe.json')
+            if ($profile) { $cliArgs += @('--profile',$profile) }
+            $cliArgs += @('--out',$out)
+        }
+        'plan-pilot' {
+            $profile = Read-RequiredText -Prompt 'Profile JSON (Enter — профиль по умолчанию)' -PathCompletion
+            $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\pilot.json')
+            if ($profile) { $cliArgs += @('--profile',$profile) }
+            $cliArgs += @('--out',$out)
+        }
+        'plan-validate' {
+            $mode = Read-MenuLine -Prompt 'Источник кандидата: profile или screen-run' -Candidates @('profile','screen-run') -Default 'screen-run'
+            if ($mode -eq 'profile') {
+                $source = Read-RequiredText -Prompt 'Profile JSON' -PathCompletion -Required
+                $cliArgs += @('--profile',$source)
+            } else {
+                $source = Read-RequiredText -Prompt 'Каталог screen-run' -PathCompletion -Required
+                $cliArgs += @('--screen-run',$source)
+            }
+            $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\validation.json')
+            $cliArgs += @('--out',$out)
+        }
+        'plan-mtp' {
+            $profile = Read-RequiredText -Prompt 'Profile JSON' -PathCompletion -Required
+            $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\mtp.json')
+            $cliArgs += @('--profile',$profile,'--out',$out)
+        }
+        'show-plan' {
+            $plan = Read-RequiredText -Prompt 'Файл плана JSON' -PathCompletion -Required
+            $cliArgs += $plan
+        }
+        'run' {
+            $plan = Read-RequiredText -Prompt 'Файл плана JSON' -PathCompletion -Required
+            $host = Read-RequiredText -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -PathCompletion -Required
+            $runName = Read-RequiredText -Prompt 'Имя запуска' -Default ('menu-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            $timeout = Read-RequiredText -Prompt 'Таймаут одного запроса, секунд' -Default '3600' -Candidates @('1800','3600','5400')
+            $cliArgs += @($plan,'--host',$host,'--run-name',$runName,'--timeout',$timeout)
+            if (Read-YesNo -Prompt 'Возобновить существующий запуск?' -Default $false) { $cliArgs += '--resume' }
+            if (Read-YesNo -Prompt 'Повторить FAILED cases? Только после разбора причин.' -Default $false) { $cliArgs += '--retry-failed' }
+            if (Read-YesNo -Prompt 'Выполнить LIVE inference? По умолчанию только DRY RUN.' -Default $false) {
+                $snapshot = Get-ProcessSnapshot
+                if (-not $snapshot.ProcessScanAvailable -or $snapshot.AnyServer -or $snapshot.Exclusive.Count -gt 0) {
+                    throw 'Live v3 запрещён: обнаружен работающий llama-server / v2 matrix / optimizer. Сначала завершите предыдущую серию.'
+                }
+                $phrase = Read-MenuLine -Prompt 'Для запуска реального backend введите EXECUTE' -Candidates @('EXECUTE')
+                if ($phrase -ne 'EXECUTE') { throw 'Live-запуск отменён.' }
+                $cliArgs += '--execute'
+            }
+        }
+        'status' {
+            $runDir = Read-RequiredText -Prompt 'Каталог запуска (например runs\screen01)' -PathCompletion -Required
+            $cliArgs += $runDir
+        }
+        'report' {
+            $runDir = Read-RequiredText -Prompt 'Каталог завершённого запуска' -PathCompletion -Required
+            $out = Read-OutputPath -Prompt 'JSON отчёта' -Default (Join-Path $v3Dir 'reports\report.json')
+            $cliArgs += @($runDir,'--out',$out)
+        }
+        'bundle' {
+            $runDir = Read-RequiredText -Prompt 'Каталог завершённого запуска' -PathCompletion -Required
+            $out = Read-OutputPath -Prompt 'ZIP результатов' -Default (Join-Path $v3Dir 'exports\run-results.zip')
+            $cliArgs += @($runDir,'--out',$out)
+        }
+    }
+
+    Write-Host ''
+    Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
+    if ($command -eq 'run' -and $cliArgs -notcontains '--execute') {
+        Write-Host '  DRY RUN: backend, процессы и API не будут затронуты.' -ForegroundColor Green
+    }
+    $live = $cliArgs -contains '--execute'
+    if (-not (Read-YesNo -Prompt 'Выполнить эту команду?' -Default (-not $live))) { return }
+    if ($command -eq 'final-run' -and $live) {
+        $python = Get-PythonCommand
+        $all = @($python.Prefix) + @($scriptPath) + @($cliArgs)
+        $native = ($all | ForEach-Object { ConvertTo-NativeArgument -Value ([string]$_) }) -join ' '
+        $launchDir = Join-Path $v3Dir 'launch-logs'
+        New-Item -ItemType Directory -Force -Path $launchDir | Out-Null
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $stdout = Join-Path $launchDir ($stamp + '.stdout.log')
+        $stderr = Join-Path $launchDir ($stamp + '.stderr.log')
+        $process = Start-Process -FilePath $python.Exe -ArgumentList $native -WorkingDirectory $script:Root -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        if ($process.WaitForExit(2500)) {
+            Write-Host ('  Runner завершился при запуске. Exit: ' + $process.ExitCode) -ForegroundColor Yellow
+            if (Test-Path -LiteralPath $stderr) { Get-Content -LiteralPath $stderr -Tail 30 }
+        } else { Write-Host ('  Финальная приёмка запущена в фоне. PID: ' + $process.Id) -ForegroundColor Green }
+        Write-Host ('  Статус: final-status. Лог: ' + $stdout)
+        Write-Host ('  Ошибки: ' + $stderr)
+    } else { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Invoke-QualityLabMenu {
+    param($Entry)
+    $scriptPath = Join-Path $script:Root $Entry.File
+    $commands = @('generate','score')
+    $cmd = Read-MenuLine -Prompt 'Quality Lab: generate или score' -Candidates $commands -Default 'generate'
+    if ($cmd -notin $commands) { return }
+    $cliArgs = @($cmd)
+    if ($cmd -eq 'generate') {
+        $out = Read-OutputPath -Prompt 'Каталог корпуса' -Default (Join-Path (Join-Path $script:Root 'data\dev1') 'quality-corpus')
+        $records = Read-RequiredText -Prompt 'Число записей (это не число токенов)' -Default '2300' -Candidates @('2300','2500','2800')
+        $cliArgs += @('--out',$out,'--records',$records)
+    } else {
+        $manifest = Read-RequiredText -Prompt 'expected.json / manifest' -PathCompletion -Required
+        $response = Read-RequiredText -Prompt 'Файл ответа модели/API' -PathCompletion -Required
+        $cliArgs += @($manifest,$response)
+        if (Read-YesNo -Prompt 'Файл содержит полный API response?' -Default $true) { $cliArgs += '--api-response' }
+        $out = Read-RequiredText -Prompt 'Сохранить отчёт в файл (Enter — только экран)' -PathCompletion
+        if ($out) { $cliArgs += @('--out',$out) }
+    }
+    Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
+    if (Read-YesNo -Prompt 'Выполнить offline-команду?' -Default $false) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Invoke-AnalyzeMatrix {
+    param($Entry)
+    $scriptPath = Join-Path $script:Root $Entry.File
+    $input = Read-RequiredText -Prompt 'JSON/файл результатов матрицы' -PathCompletion -Required
+    $cliArgs = @($input)
+    $out = Read-RequiredText -Prompt 'Сохранить screening JSON (Enter — только экран)' -PathCompletion
+    if ($out) { $cliArgs += @('--out',$out) }
+    Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
+    if (Read-YesNo -Prompt 'Выполнить offline-анализ?' -Default $false) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Invoke-MockServerMenu {
+    param($Entry)
+    $scriptPath = Join-Path $script:Root $Entry.File
+    $portText = Read-RequiredText -Prompt 'Порт mock-сервера (только 127.0.0.1)' -Default '18084' -Candidates @('18083','18084','18085')
+    $port = 0
+    if (-not [int]::TryParse($portText,[ref]$port) -or $port -lt 1024 -or $port -gt 65535) { throw 'Порт должен быть целым числом от 1024 до 65535.' }
+    $keyPath = Read-RequiredText -Prompt 'Файл тестового API key' -Default (Join-Path $script:Root 'data\secrets\mock-api-key.txt') -PathCompletion -Required
+    $keyPath = [Environment]::ExpandEnvironmentVariables($keyPath)
+    if (-not (Test-Path -LiteralPath $keyPath -PathType Leaf)) {
+        if (-not (Read-YesNo -Prompt 'Файла нет. Создать локальный mock-only ключ?' -Default $true)) { return }
+        $parent = Split-Path -Parent $keyPath
+        if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        $mockKey = 'mock-' + [Guid]::NewGuid().ToString('N')
+        [IO.File]::WriteAllText($keyPath,$mockKey,[Text.Encoding]::ASCII)
+        Write-Host ('Создан тестовый ключ: ' + $keyPath) -ForegroundColor DarkGray
+    }
+    $cacheK = Read-MenuLine -Prompt 'Тип K-cache' -Candidates @('q8_0','q4_0') -Default 'q8_0'
+    if ($cacheK -notin @('q8_0','q4_0')) { throw 'Допустимы только q8_0 или q4_0.' }
+    $mtp = Read-YesNo -Prompt 'Включить синтетические MTP counters?' -Default $false
+    $cliArgs = @('--port',[string]$port,'--api-key-file',$keyPath,'--cache-type-k',$cacheK)
+    if ($mtp) { $cliArgs += '--spec-type' }
+    Write-Host ''
+    Write-Host '  ВНИМАНИЕ: это fake backend. Он возвращает синтетические ответы и не является Qwen4.' -ForegroundColor Yellow
+    Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
+    if (-not (Read-YesNo -Prompt 'Запустить mock-сервер в этом окне? Ctrl+C — остановить.' -Default $false)) { return }
+    Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Invoke-OpenCodeSyncMenu {
+    param($Entry)
+    $syncPath = Join-Path $script:Root 'integrations\opencode\sync_opencode.py'
+    $verifyPath = Join-Path $script:Root 'integrations\opencode\verify_opencode.py'
+    if (-not (Test-Path -LiteralPath $syncPath -PathType Leaf)) { throw 'sync_opencode.py не найден.' }
+    $commands = @(
+        [pscustomobject]@{ Id='sync'; Title='Прописать актуальную модель (запись, бэкап)'; File=$syncPath; Args=@(); Confirm='Изменить конфигурацию OpenCode?'; Allowed=@(0) },
+        [pscustomobject]@{ Id='check'; Title='Проверить расхождения (ничего не пишет)'; File=$syncPath; Args=@('--check'); Confirm='Проверить конфигурацию OpenCode?'; Allowed=@(0,2) }
+    )
+    if (Test-Path -LiteralPath $verifyPath -PathType Leaf) {
+        $commands += [pscustomobject]@{ Id='verify'; Title='Сверить конфиг с живым сервером'; File=$verifyPath; Args=@(); Confirm='Проверить подключение OpenCode?'; Allowed=@(0) }
+        $commands += [pscustomobject]@{ Id='verify-chat'; Title='Сверить и выполнить короткий chat-запрос'; File=$verifyPath; Args=@('--chat'); Confirm='Отправить короткий inference-запрос?'; Allowed=@(0) }
+    }
+    Write-Host ''
+    Write-Host '  OPENCODE — синхронизация провайдера qwen4-abl' -ForegroundColor Cyan
+    for ($i=0; $i -lt $commands.Count; $i++) {
+        Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title)
+    }
+    $choices = @($commands | ForEach-Object { $_.Id })
+    $raw = Read-MenuLine -Prompt 'Действие (номер/имя, Tab — автодополнение)' -Candidates $choices -Default 'check'
+    if ([string]::IsNullOrWhiteSpace($raw)) { return }
+    if ($raw -match '^\d+$' -and [int]$raw -ge 1 -and [int]$raw -le $commands.Count) {
+        $command = $commands[[int]$raw-1]
+    } else {
+        $command = $commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
+    }
+    if (-not $command) { Write-Host 'Неизвестное действие.' -ForegroundColor Yellow; return }
+    Write-Host ''
+    Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-PythonCommand -Path $command.File -Arguments $command.Args)) -ForegroundColor DarkGray
+    $defaultYes = ($command.Id -notin @('sync','verify-chat'))
+    if (-not (Read-YesNo -Prompt $command.Confirm -Default $defaultYes)) { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+    if ($command.Id -eq 'verify-chat') {
+        $blocked = Test-EntryBlocked -Entry ([pscustomobject]@{Risk='Inference'}) -Snapshot (Get-ProcessSnapshot)
+        if ($blocked) { Write-Host ('  ЗАБЛОКИРОВАНО: ' + $blocked) -ForegroundColor Yellow; return }
+    }
+    Invoke-PythonScript -Path $command.File -Arguments $command.Args -AllowedExitCodes $command.Allowed
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Invoke-ProjectTransferEntry {
+    param($Entry)
+    $scriptPath = Join-Path $script:Root $Entry.File
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw ('Инструмент передачи проекта не найден: ' + $scriptPath) }
+    $arguments = @('--root', $script:Root)
+    if ($Entry.Id -eq 'capture-diff') { $arguments += '--yes' }
+    Write-Host ''
+    Write-Host ('  Действие: ' + $Entry.Title) -ForegroundColor Cyan
+    if ($Entry.Id -eq 'capture-diff') {
+        Write-Host '  Результат: diff.zip (корень проекта)' -ForegroundColor DarkGray
+        Write-Host '  Содержимое: Git diff HEAD (staged + unstaged), untracked, binary patch, status и дерево.' -ForegroundColor DarkGray
+        Write-Host '  Секреты, data/* runtime и локальные логи исключаются.' -ForegroundColor DarkGray
+        Write-Host '  Важно: перед отправкой всё равно проверьте diff.patch и WORKTREE_TREE.md.' -ForegroundColor Yellow
+    } else {
+        Write-Host '  Результат: source_ГГГГММДД-ЧЧММСС.zip (корень проекта)' -ForegroundColor DarkGray
+        Write-Host '  Содержимое: чистые исходники, SOURCE_TREE_INDEX.txt, SOURCE_MANIFEST.json с SHA256.' -ForegroundColor DarkGray
+        Write-Host '  Секреты, data/* runtime и локальные логи исключаются.' -ForegroundColor DarkGray
+    }
+    Write-Host ('  Команда: ' + (Format-PythonCommand -Path $scriptPath -Arguments $arguments)) -ForegroundColor DarkGray
+    if (-not (Read-YesNo -Prompt 'Создать архив передачи проекта?' -Default $true)) {
+        Write-Host 'Отменено.' -ForegroundColor Yellow
+        return
+    }
+    Invoke-PythonScript -Path $scriptPath -Arguments $arguments
+    $code = $LASTEXITCODE
+    if ($null -ne $code -and [int]$code -ne 0) {
+        Write-Host ('Экспорт завершился с кодом ' + $code) -ForegroundColor Red
+    }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Invoke-Entry {
+    param($Entry)
+    $snapshot = Get-ProcessSnapshot
+    $blocked = Test-EntryBlocked -Entry $Entry -Snapshot $snapshot
+    if ($blocked) {
+        Write-Host ''
+        Write-Host ('  ЗАБЛОКИРОВАНО: ' + $blocked) -ForegroundColor Yellow
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
+    }
+    switch ($Entry.Kind) {
+        'V3Lab' { Invoke-V3LabMenu -Entry $Entry; return }
+        'QualityLab' { Invoke-QualityLabMenu -Entry $Entry; return }
+        'AnalyzeMatrix' { Invoke-AnalyzeMatrix -Entry $Entry; return }
+        'MockServer' { Invoke-MockServerMenu -Entry $Entry; return }
+        'OpenCodeSync' { Invoke-OpenCodeSyncMenu -Entry $Entry; return }
+        'ProjectTransfer' { Invoke-ProjectTransferEntry -Entry $Entry; return }
+        default { Invoke-PowerShellEntry -Entry $Entry; return }
+    }
+}
+
+function Show-Menu {
+    param([object[]]$Entries)
+    Write-Header
+    $snapshot = Get-ProcessSnapshot
+    if (-not $snapshot.ProcessScanAvailable) {
+        Write-Host '  PROCESS SCAN UNAVAILABLE — опасные действия заблокированы.' -ForegroundColor Yellow
+    } elseif ($snapshot.MatrixActive) {
+        $pids = @($snapshot.Matrix | ForEach-Object { $_.ProcessId }) -join ', '
+        Write-Host ('  MATRIX ACTIVE — PID ' + $pids + '; управляющие действия временно заблокированы.') -ForegroundColor Yellow
+    } elseif ($snapshot.Exclusive.Count -gt 0) {
+        Write-Host '  TEST / SERVER ACTION ACTIVE — конкурирующие действия временно заблокированы.' -ForegroundColor Yellow
+    } elseif ($snapshot.AnyServer) {
+        Write-Host ('  llama-server обнаружен (' + $snapshot.Llama.Count + ' process). Live v3 будет заблокирован.') -ForegroundColor DarkGray
+    } else {
+        Write-Host '  Активная матрица не обнаружена.' -ForegroundColor Green
+    }
+    Write-Host ''
+    $index = 0
+    $currentGroup = $null
+    foreach ($entry in $Entries) {
+        if ($entry.Group -ne $currentGroup) {
+            if ($null -ne $currentGroup) { Write-Host '' }
+            Write-Host ('  ' + $entry.Group) -ForegroundColor Cyan
+            $currentGroup = $entry.Group
+        }
+        $index++
+        $blocked = Test-EntryBlocked -Entry $entry -Snapshot $snapshot
+        $suffix = ''
+        if ($blocked) { $suffix = '  [занято]' }
+        Write-Host ('  [{0,2}] {1}{2}' -f $index,$entry.Title,$suffix)
+        Write-Host ('       ' + $entry.Description) -ForegroundColor DarkGray
+    }
+    Write-Host ''
+    Write-Host '  ' -NoNewline
+    Write-Host '[S]' -ForegroundColor Cyan -NoNewline
+    Write-Host ' Поиск точки входа   ' -NoNewline
+    Write-Host '[A]' -ForegroundColor Cyan -NoNewline
+    Write-Host ' Показать все найденные файлы   ' -NoNewline
+    Write-Host '[H]' -ForegroundColor Cyan -NoNewline
+    Write-Host ' Справка   ' -NoNewline
+    Write-Host '[Q]' -ForegroundColor Red -NoNewline
+    Write-Host ' Выход'
+    return $snapshot
+}
+
+function Resolve-MenuEntry {
+    param([string]$InputText, [object[]]$Entries)
+    if ($InputText -match '^\d+$') {
+        $number = [int]$InputText
+        if ($number -ge 1 -and $number -le $Entries.Count) { return $Entries[$number-1] }
+    }
+    $matches = @($Entries | Where-Object {
+        $_.Id -eq $InputText -or $_.Title -eq $InputText -or ($_.Aliases -contains $InputText) -or
+        $_.Id.StartsWith($InputText,[StringComparison]::OrdinalIgnoreCase) -or
+        $_.Title.IndexOf($InputText,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        (@($_.Aliases | Where-Object { $_.IndexOf($InputText,[StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0)
+    })
+    if ($matches.Count -eq 1) { return $matches[0] }
+    if ($matches.Count -gt 1) {
+        Write-Host 'Несколько совпадений:' -ForegroundColor Yellow
+        foreach ($item in $matches) { Write-Host ('  ' + $item.Id + ' — ' + $item.Title) }
+    }
+    return $null
+}
+
+function Show-DiscoveredEntries {
+    param([object[]]$Entries)
+    Write-Host ''
+    Write-Host '  ОБНАРУЖЕННЫЕ ТОЧКИ ВХОДА' -ForegroundColor Cyan
+    foreach ($entry in $Entries) {
+        Write-Host ('  {0,-18} {1}' -f $entry.Id,$entry.File)
+    }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter')
+}
+
+function Show-Help {
+    Write-Host ''
+    Write-Host '  КАК ПОЛЬЗОВАТЬСЯ' -ForegroundColor Cyan
+    Write-Host '  • Введите номер, короткое имя или часть названия пункта.'
+    Write-Host '  • Tab дополняет названия пунктов, допустимые значения и пути к файлам.'
+    Write-Host '  • Enter принимает значение по умолчанию; Esc отменяет текущий вопрос.'
+    Write-Host '  • Все параметры перед запуском показываются в сводке.'
+    Write-Host '  • Новые PowerShell-скрипты с верхнеуровневым param() обнаруживаются автоматически.'
+    Write-Host '  • Общие PowerShell helpers находятся в core\; runtime-данные — в data\.'
+    Write-Host '  • Во время matrix/optimizer блокируются конкурирующие операции.'
+    Write-Host '  • В Dev1 Lab live-run требует отдельного ввода EXECUTE; по умолчанию DRY RUN.'
+    Write-Host '  • OpenCode использует рабочий Python-коннектор qwen4-abl: sync/check/verify.'
+    Write-Host '  • Передача проекта: capture-diff создаёт diff.zip, package-source — source_дата-время.zip; оба в корне.'
+    Write-Host ''
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+}
+
+try {
+    Set-Location -LiteralPath $script:Root
+    $entries = @(Get-EntryCatalog | Where-Object { -not $_.Hidden })
+    if ($entries.Count -eq 0) { throw 'Не найдено ни одной поддерживаемой точки входа.' }
+
+    if ($ListOnly) {
+        Write-Host ('Найдено точек входа: ' + $entries.Count) -ForegroundColor Cyan
+        foreach ($entry in $entries) { Write-Host ('{0,-18} {1}' -f $entry.Id,$entry.File) }
+        return
+    }
+
+    if ($SelfTest) {
+        $failures = @()
+        $psEntries = @($entries | Where-Object { $_.Kind -eq 'PowerShell' })
+        foreach ($entry in $psEntries) {
+            $path = Join-Path $script:Root $entry.File
+            try {
+                $null = Get-TopLevelParameterSchema -Path $path
+                Write-Host ('[PASS] ' + $entry.File) -ForegroundColor Green
+            } catch {
+                $failures += ($entry.File + ': ' + $_.Exception.Message)
+                Write-Host ('[FAIL] ' + $entry.File + ': ' + $_.Exception.Message) -ForegroundColor Red
+            }
+        }
+        $duplicates = @($entries | Group-Object Id | Where-Object { $_.Count -gt 1 })
+        foreach ($duplicate in $duplicates) { $failures += ('Duplicate entry id: ' + $duplicate.Name) }
+        $snapshot = Get-ProcessSnapshot
+        if (-not $snapshot.ProcessScanAvailable) { Write-Host '[WARN] Win32_Process scan unavailable; runtime safety gates will fail closed.' -ForegroundColor Yellow }
+        Write-Host ('Entries: {0}; PowerShell AST checks: {1}; failures: {2}' -f $entries.Count,$psEntries.Count,$failures.Count)
+        # -SelfTest is a command-line gate. Exit explicitly so powershell.exe -File
+        # propagates the actual result to testgate.bat instead of always returning 0.
+        if ($failures.Count -gt 0) { exit 1 } else { exit 0 }
+    }
+
+    while ($true) {
+        $null = Show-Menu -Entries $entries
+        $choices = @('S','A','H','Q') + @($entries | ForEach-Object { $_.Id }) + @($entries | ForEach-Object { $_.Aliases })
+        $selection = Read-MenuLine -Prompt 'Выбор (номер/имя, Tab — автодополнение)' -Candidates $choices -Default $Filter
+        if ([string]::IsNullOrWhiteSpace($selection)) { continue }
+        switch -Regex ($selection.Trim()) {
+            '^(?i:q|quit|exit|выход)$' { break }
+            '^(?i:h|help|справка)$' { Show-Help; continue }
+            '^(?i:a|all|все)$' { Show-DiscoveredEntries -Entries $entries; continue }
+            '^(?i:s|search|поиск)$' {
+                $query = Read-MenuLine -Prompt 'Поиск по имени/описанию (Tab — варианты)' -Candidates @($entries | ForEach-Object { $_.Id })
+                if ($query) {
+                    $found = @($entries | Where-Object { $_.Id -like "*$query*" -or $_.Title -like "*$query*" -or $_.Description -like "*$query*" -or $_.File -like "*$query*" })
+                    if ($found.Count -eq 1) { Invoke-Entry -Entry $found[0] }
+                    elseif ($found.Count -gt 1) { Show-DiscoveredEntries -Entries $found }
+                    else { Write-Host 'Ничего не найдено.' -ForegroundColor Yellow; Start-Sleep -Milliseconds 800 }
+                }
+                continue
+            }
+            default {
+                $entry = Resolve-MenuEntry -InputText $selection.Trim() -Entries $entries
+                if ($entry) { Invoke-Entry -Entry $entry }
+                else { Write-Host 'Не удалось однозначно определить пункт. Используйте номер или Tab.' -ForegroundColor Yellow; Start-Sleep -Milliseconds 900 }
+            }
+        }
+        if ($selection.Trim() -match '^(?i:q|quit|exit|выход)$') { break }
+    }
+} catch [System.OperationCanceledException] {
+    Write-Host 'Операция отменена.' -ForegroundColor Yellow
+} catch {
+    Write-Host ''
+    Write-Host ('ОШИБКА: ' + $_.Exception.Message) -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для выхода')
+}

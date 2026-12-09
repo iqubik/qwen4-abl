@@ -1,0 +1,895 @@
+﻿[CmdletBinding()]
+param(
+    [ValidateRange(1, 60)]
+    [int]$SampleIntervalSeconds = 5,
+
+    [ValidateRange(60, 14400)]
+    [int]$RequestTimeoutSeconds = 3600,
+
+    [switch]$TakeOverRunningServer,
+
+    # Reuse an already-running, verified Q4_0 candidate after recovering from the launcher wait bug.
+    [switch]$ResumeCurrentCandidate,
+
+    # By default, restore the known Q8_0 profile after the experiment.
+    [switch]$KeepExperimentalServer
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\core\common.ps1')
+
+$config = Get-QwenConfig
+$paths = Get-QwenPaths -Config $config
+$apiKey = Get-QwenApiKey -Config $config -Paths $paths
+$baseUri = "http://$($config.Host):$([int]$config.Port)"
+$apiUri = "$baseUri/v1"
+$alias = [string]$config.ModelAlias
+$ContextSize = 131072
+$CacheTypeK = 'q4_0'
+$CacheTypeV = 'q4_0'
+$MaxTokens = 192
+$PromptLines = 3600 # Locked to the exact baseline prompt; changing it would invalidate the comparison.
+$startScript = Join-Path $paths.ProjectRoot 'management\server\start-qwen4-abliterated.ps1'
+$baselinePath = Join-Path $PSScriptRoot 'baselines\baseline-q8_0-128k.json'
+
+if (-not (Test-Path -LiteralPath $startScript -PathType Leaf)) {
+    throw "Start script not found: $startScript"
+}
+$startText = Get-Content -LiteralPath $startScript -Raw
+if ($startText -notmatch '\$CacheTypeK' -or $startText -notmatch '\$CacheTypeV') {
+    throw 'The installed start-qwen4-abliterated.ps1 does not support per-run CacheTypeK/CacheTypeV overrides. Install the updated file from this package first.'
+}
+if ($config.UseApiKey -and [string]::IsNullOrWhiteSpace($apiKey)) {
+    throw "API key is missing: $($paths.KeyFile)"
+}
+if (-not (Test-Path -LiteralPath $baselinePath -PathType Leaf)) {
+    throw "Baseline reference not found: $baselinePath"
+}
+$baseline = Get-Content -LiteralPath $baselinePath -Raw | ConvertFrom-Json
+if ([int]$baseline.context_size -ne $ContextSize -or [string]$baseline.cache_type_k -ne 'q8_0' -or [string]$baseline.cache_type_v -ne 'q8_0') {
+    throw 'The baseline reference is not the expected Q8_0/Q8_0 128K profile. No server restart was attempted.'
+}
+
+$runRoot = $paths.BenchmarkDirectory
+$runId = '{0}-optimize-{1}-{2}-128k' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), $CacheTypeK, $CacheTypeV
+$runDir = Join-Path $runRoot $runId
+$serverLogDir = Join-Path $runDir 'server-logs'
+$promptDir = Join-Path $runDir 'prompts'
+New-Item -ItemType Directory -Force -Path $runDir, $serverLogDir, $promptDir | Out-Null
+
+$runLog = Join-Path $runDir 'runner.log'
+$telemetryCsv = Join-Path $runDir 'telemetry.csv'
+$summaryCsv = Join-Path $runDir 'summary.csv'
+$summaryJson = Join-Path $runDir 'summary.json'
+$script:TelemetryRows = New-Object System.Collections.ArrayList
+$script:RequestTimedOut = $false
+$script:RequestStarted = $false
+$script:RequestCompleted = $false
+$script:CandidateStarted = $false
+$script:ResumeCandidate = $false
+$script:RollbackStatus = 'NOT_ATTEMPTED'
+$script:CandidateLogCopy = $null
+$script:RollbackLogCopy = $null
+$script:ErrorText = $null
+$script:ResponseObject = $null
+$script:PromptTiming = $null
+$script:DecodeTiming = $null
+$script:WallSeconds = $null
+$script:ServerPid = $null
+$script:SlotContext = $null
+$script:PromptHash = $null
+$script:PromptTokenCount = $null
+$script:CompletionTokenCount = $null
+$script:PromptMs = $null
+$script:DecodeMs = $null
+$script:PrefillTps = $null
+$script:DecodeTps = $null
+
+function Write-RunLog {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -LiteralPath $runLog -Value $line -Encoding UTF8
+    Write-Host $line
+}
+
+function Get-QwenPidFromFile {
+    $value = 0
+    if (Test-Path -LiteralPath $paths.PidFile -PathType Leaf) {
+        $raw = (Get-Content -LiteralPath $paths.PidFile -Raw).Trim()
+        if (-not [int]::TryParse($raw, [ref]$value)) { return 0 }
+    }
+    return $value
+}
+
+function Get-QwenManagedServer {
+    $serverPid = Get-QwenPidFromFile
+    if ($serverPid -le 0) { return $null }
+    $info = Get-QwenProcessById -ProcessId $serverPid
+    if (-not (Test-QwenManagedProcess -ProcessInfo $info -ServerPath $paths.Server -Shard1Path $paths.Shard1)) {
+        return $null
+    }
+    return [pscustomobject]@{ PID = $serverPid; ProcessInfo = $info }
+}
+
+function Test-QwenPortListeningLocal {
+    param([int]$Port)
+    $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+    return [bool](@($listeners | Where-Object { $_.Port -eq $Port }).Count -gt 0)
+}
+
+function Get-QwenLatestLogPath {
+    if (-not (Test-Path -LiteralPath $paths.LatestLogFile -PathType Leaf)) { return $null }
+    $candidate = (Get-Content -LiteralPath $paths.LatestLogFile -Raw).Trim()
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    return $null
+}
+
+function Get-QwenSlotContext {
+    param([string]$CommandLine = '')
+
+    # llama.cpp builds differ in the JSON shape returned by /slots. Try the
+    # common response shapes and field names, but do not make this endpoint
+    # the sole source of truth for the configured context.
+    try {
+        $response = Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 10
+        $slotItems = @()
+        if ($null -ne $response) {
+            if ($response -is [System.Array]) {
+                $slotItems = @($response)
+            } elseif ($response.PSObject.Properties.Name -contains 'slots') {
+                $slotItems = @($response.slots)
+            } elseif ($response.PSObject.Properties.Name -contains 'data') {
+                $slotItems = @($response.data)
+            } else {
+                $slotItems = @($response)
+            }
+        }
+
+        foreach ($slotItem in $slotItems) {
+            foreach ($fieldName in @('n_ctx', 'n_ctx_slot', 'context_size', 'ctx_size')) {
+                if ($slotItem -and $slotItem.PSObject.Properties.Name -contains $fieldName) {
+                    $parsedContext = 0
+                    if ([int]::TryParse([string]$slotItem.$fieldName, [ref]$parsedContext) -and $parsedContext -gt 0) {
+                        return $parsedContext
+                    }
+                }
+            }
+        }
+    } catch {}
+
+    # The optimizer independently verifies that this is the managed llama-server
+    # process. Its explicit --ctx-size argument is therefore a reliable fallback
+    # when /slots omits n_ctx or wraps its payload in an unsupported shape.
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        $managedForContext = Get-QwenManagedServer
+        if ($managedForContext) {
+            $CommandLine = [string]$managedForContext.ProcessInfo.CommandLine
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CommandLine)) {
+        $contextMatch = [regex]::Match($CommandLine, '(?i)--ctx-size(?:\s+|=)"?(?<context>\d+)')
+        if ($contextMatch.Success) {
+            $parsedContext = 0
+            if ([int]::TryParse($contextMatch.Groups['context'].Value, [ref]$parsedContext) -and $parsedContext -gt 0) {
+                return $parsedContext
+            }
+        }
+    }
+    return $null
+}
+
+function Test-QwenSlotBusy {
+    try {
+        $slots = @(Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 10)
+        $hasState = $false
+        foreach ($slot in $slots) {
+            if ($slot.PSObject.Properties.Name -contains 'is_processing') {
+                $hasState = $true
+                $stateValue = $slot.is_processing
+                if ($stateValue -is [string]) {
+                    $isBusy = $stateValue -match '^(?i:true|1|yes)$'
+                } else {
+                    $isBusy = [bool]$stateValue
+                }
+                if ($isBusy) { return $true }
+            }
+        }
+        if ($hasState) { return $false }
+    } catch {}
+    return $null
+}
+
+function Get-QwenPowerShellExe {
+    try {
+        $current = Get-Process -Id $PID -ErrorAction Stop
+        if ($current.Path -and (Test-Path -LiteralPath $current.Path)) { return $current.Path }
+    } catch {}
+    $candidate = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($candidate) { return $candidate.Source }
+    $candidate = Get-Command powershell.exe -ErrorAction SilentlyContinue
+    if ($candidate) { return $candidate.Source }
+    throw 'Could not locate powershell.exe or pwsh.exe.'
+}
+
+function Quote-QwenArgument {
+    param([string]$Value)
+    return '"' + $Value.Replace('"', '\"') + '"'
+}
+
+function Copy-QwenServerLogs {
+    param([string]$Label)
+    $errPath = Get-QwenLatestLogPath
+    if (-not $errPath) { return $null }
+    $safeLabel = $Label -replace '[^a-zA-Z0-9_-]', '_'
+    $destErr = Join-Path $serverLogDir "server-$safeLabel.err.log"
+    Copy-Item -LiteralPath $errPath -Destination $destErr -Force
+    $outPath = $errPath -replace '\.err\.log$', '.out.log'
+    if (Test-Path -LiteralPath $outPath -PathType Leaf) {
+        Copy-Item -LiteralPath $outPath -Destination (Join-Path $serverLogDir "server-$safeLabel.out.log") -Force
+    }
+    return $destErr
+}
+
+function Add-QwenTelemetry {
+    param([string]$Stage)
+
+    $serverPid = Get-QwenPidFromFile
+    $totalRam = $null; $freeRam = $null; $commit = $null; $commitLimit = $null; $pagesPerSec = $null
+    $pagefileCurrent = $null; $pagefileAllocated = $null; $pagefilePeak = $null
+    $workingSet = $null; $privateMemory = $null
+    $gpuName = $null; $gpuTotal = $null; $gpuUsed = $null; $gpuFree = $null; $gpuUtil = $null
+
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        $totalRam = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+        $freeRam = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+    } catch {}
+    try {
+        $mem = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
+        $commit = [math]::Round($mem.CommittedBytes / 1GB, 2)
+        $commitLimit = [math]::Round($mem.CommitLimit / 1GB, 2)
+        $pagesPerSec = [int64]$mem.PagesPerSec
+    } catch {}
+    try {
+        $pf = @(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop)
+        if ($pf.Count -gt 0) {
+            $pagefileCurrent = [int](($pf | Measure-Object -Property CurrentUsage -Sum).Sum)
+            $pagefileAllocated = [int](($pf | Measure-Object -Property AllocatedBaseSize -Sum).Sum)
+            $pagefilePeak = [int](($pf | Measure-Object -Property PeakUsage -Sum).Sum)
+        }
+    } catch {}
+    if ($serverPid -gt 0) {
+        try {
+            $proc = Get-Process -Id $serverPid -ErrorAction Stop
+            $workingSet = [math]::Round($proc.WorkingSet64 / 1GB, 2)
+            $privateMemory = [math]::Round($proc.PrivateMemorySize64 / 1GB, 2)
+        } catch {}
+    }
+    try {
+        $gpuLine = @(& nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and $gpuLine.Count -gt 0) {
+            $parts = ([string]$gpuLine[0]).Split(',')
+            if ($parts.Count -ge 5) {
+                $gpuName = $parts[0].Trim()
+                $gpuTotal = $parts[1].Trim()
+                $gpuUsed = $parts[2].Trim()
+                $gpuFree = $parts[3].Trim()
+                $gpuUtil = $parts[4].Trim()
+            }
+        }
+    } catch {}
+
+    $row = [pscustomobject]@{
+        Timestamp = (Get-Date).ToString('o')
+        Stage = $Stage
+        ContextSize = $ContextSize
+        CacheTypeK = $CacheTypeK
+        CacheTypeV = $CacheTypeV
+        ServerPID = $serverPid
+        TotalRAM_GB = $totalRam
+        FreeRAM_GB = $freeRam
+        Commit_GB = $commit
+        CommitLimit_GB = $commitLimit
+        PagesPerSec = $pagesPerSec
+        PagefileCurrent_MB = $pagefileCurrent
+        PagefileAllocated_MB = $pagefileAllocated
+        PagefilePeak_MB = $pagefilePeak
+        ServerWorkingSet_GB = $workingSet
+        ServerPrivateMemory_GB = $privateMemory
+        GPUName = $gpuName
+        GPU_Total_MiB = $gpuTotal
+        GPU_Used_MiB = $gpuUsed
+        GPU_Free_MiB = $gpuFree
+        GPU_Utilization_pct = $gpuUtil
+    }
+    $null = $script:TelemetryRows.Add($row)
+    if (Test-Path -LiteralPath $telemetryCsv) {
+        $row | Export-Csv -LiteralPath $telemetryCsv -NoTypeInformation -Append -Encoding UTF8
+    } else {
+        $row | Export-Csv -LiteralPath $telemetryCsv -NoTypeInformation -Encoding UTF8
+    }
+    return $row
+}
+
+function Get-QwenTelemetryPeaks {
+    $samples = @($script:TelemetryRows)
+    $free = @($samples | Where-Object { $null -ne $_.FreeRAM_GB } | ForEach-Object { [double]$_.FreeRAM_GB })
+    $gpuFreeValues = @($samples | Where-Object { $null -ne $_.GPU_Free_MiB } | ForEach-Object { [double]$_.GPU_Free_MiB })
+    $ws = @($samples | Where-Object { $null -ne $_.ServerWorkingSet_GB } | ForEach-Object { [double]$_.ServerWorkingSet_GB })
+    $privateValues = @($samples | Where-Object { $null -ne $_.ServerPrivateMemory_GB } | ForEach-Object { [double]$_.ServerPrivateMemory_GB })
+    $gpuUsedValues = @($samples | Where-Object { $null -ne $_.GPU_Used_MiB } | ForEach-Object { [double]$_.GPU_Used_MiB })
+    [pscustomobject]@{
+        SampleCount = $samples.Count
+        MinFreeRAM_GB = if ($free.Count) { ($free | Measure-Object -Minimum).Minimum } else { $null }
+        MinGPUFree_MiB = if ($gpuFreeValues.Count) { ($gpuFreeValues | Measure-Object -Minimum).Minimum } else { $null }
+        PeakWorkingSet_GB = if ($ws.Count) { ($ws | Measure-Object -Maximum).Maximum } else { $null }
+        PeakPrivateMemory_GB = if ($privateValues.Count) { ($privateValues | Measure-Object -Maximum).Maximum } else { $null }
+        PeakGPUUsed_MiB = if ($gpuUsedValues.Count) { ($gpuUsedValues | Measure-Object -Maximum).Maximum } else { $null }
+    }
+}
+
+function Start-QwenProfile {
+    param(
+        [string]$Label,
+        [string]$ProfileCacheK,
+        [string]$ProfileCacheV
+    )
+
+    $hostExe = Get-QwenPowerShellExe
+    $stdout = Join-Path $runDir "start-$Label.stdout.log"
+    $stderr = Join-Path $runDir "start-$Label.stderr.log"
+    $childArgs = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $startScript,
+        '-Restart', '-ContextSize', [string]$ContextSize
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ProfileCacheK)) { $childArgs += @('-CacheTypeK', $ProfileCacheK) }
+    if (-not [string]::IsNullOrWhiteSpace($ProfileCacheV)) { $childArgs += @('-CacheTypeV', $ProfileCacheV) }
+    $argLine = ($childArgs | ForEach-Object { Quote-QwenArgument ([string]$_) }) -join ' '
+
+    Write-RunLog "Starting profile '$Label': context=$ContextSize, K=$ProfileCacheK, V=$ProfileCacheV."
+    # Do NOT use Start-Process -Wait here: PowerShell waits for the entire child
+    # process tree, including the long-running llama-server launched by the child.
+    # Start without -Wait, then wait only for the launcher PowerShell process itself.
+    $child = Start-Process -FilePath $hostExe -ArgumentList $argLine -PassThru `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden
+
+    $startupTimeout = [int]$config.StartupTimeoutSeconds
+    $launcherDeadline = (Get-Date).AddSeconds($startupTimeout + 30)
+    $launcherExited = $false
+    while ((Get-Date) -lt $launcherDeadline) {
+        $child.Refresh()
+        if ($child.HasExited) { $launcherExited = $true; break }
+        Start-Sleep -Seconds 1
+    }
+    if (-not $launcherExited) {
+        throw "Launcher PowerShell PID $($child.Id) did not exit within $($startupTimeout + 30) seconds. The server may already be running; inspect '$stdout' and '$stderr' before retrying."
+    }
+    $launcherExitCode = $child.ExitCode
+    $child.Dispose()
+    if ($launcherExitCode -ne 0) {
+        $tail = @()
+        if (Test-Path -LiteralPath $stderr) { $tail += Get-Content -LiteralPath $stderr -Tail 40 }
+        if (Test-Path -LiteralPath $stdout) { $tail += Get-Content -LiteralPath $stdout -Tail 40 }
+        throw "Start script failed for profile '$Label' (exit $launcherExitCode). $($tail -join ' | ')"
+    }
+
+    $deadline = (Get-Date).AddSeconds($startupTimeout)
+    $ready = $false
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $health = Invoke-QwenApi -Uri "$baseUri/health" -ApiKey $apiKey -TimeoutSec 5
+            if ($health.status -eq 'ok') { $ready = $true; break }
+        } catch {}
+        Start-Sleep -Seconds 3
+    }
+    if (-not $ready) { throw "Profile '$Label' did not become healthy within $startupTimeout seconds." }
+
+    $pidValue = Get-QwenPidFromFile
+    $procInfo = Get-QwenProcessById -ProcessId $pidValue
+    if (-not (Test-QwenManagedProcess -ProcessInfo $procInfo -ServerPath $paths.Server -Shard1Path $paths.Shard1)) {
+        throw "Profile '$Label' is healthy but PID $pidValue could not be verified as the managed Qwen4 server."
+    }
+    $commandLine = [string]$procInfo.CommandLine
+    if ($commandLine -notmatch ('--cache-type-k\s+"?' + [regex]::Escape($ProfileCacheK))) {
+        throw "Actual server command line does not confirm K cache type '$ProfileCacheK'."
+    }
+    if ($commandLine -notmatch ('--cache-type-v\s+"?' + [regex]::Escape($ProfileCacheV))) {
+        throw "Actual server command line does not confirm V cache type '$ProfileCacheV'."
+    }
+
+    $slot = Get-QwenSlotContext -CommandLine $commandLine
+    if ($slot -ne $ContextSize) {
+        throw "Requested context $ContextSize but server reports slot context '$slot'."
+    }
+    Write-RunLog "Profile '$Label' ready and verified: PID=$pidValue; slot=$slot; K=$ProfileCacheK; V=$ProfileCacheV." 'PASS'
+    return [pscustomobject]@{ PID = $pidValue; SlotContext = $slot; CommandLine = $commandLine; ServerLog = Get-QwenLatestLogPath }
+}
+
+function Invoke-QwenOptimizationRequest {
+    param([string]$Prompt)
+
+    $body = @{
+        model = $alias
+        messages = @(@{ role = 'user'; content = $Prompt })
+        temperature = 0
+        max_tokens = $MaxTokens
+        stream = $false
+        chat_template_kwargs = @{ enable_thinking = $false; reasoning_effort = 'off' }
+    }
+    $jsonBody = $body | ConvertTo-Json -Depth 30 -Compress
+    $requestUri = "$apiUri/chat/completions"
+    $job = Start-Job -ArgumentList $requestUri, $apiKey, $jsonBody, $RequestTimeoutSeconds -ScriptBlock {
+        param($Uri, $Key, $JsonBody, $Timeout)
+        $headers = @{}
+        if (-not [string]::IsNullOrWhiteSpace([string]$Key)) { $headers['Authorization'] = "Bearer $Key" }
+        try {
+            $response = Invoke-RestMethod -Uri $Uri -Method Post -Headers $headers `
+                -ContentType 'application/json' -Body $JsonBody -TimeoutSec $Timeout
+            [pscustomobject]@{ Success = $true; ResponseJson = ($response | ConvertTo-Json -Depth 50 -Compress); Error = $null }
+        } catch {
+            $responseText = $null
+            try {
+                if ($_.Exception.Response) {
+                    $stream = $_.Exception.Response.GetResponseStream()
+                    if ($stream) {
+                        $reader = New-Object System.IO.StreamReader($stream)
+                        $responseText = $reader.ReadToEnd()
+                        $reader.Dispose()
+                    }
+                }
+            } catch {}
+            [pscustomobject]@{ Success = $false; ResponseJson = $responseText; Error = $_.Exception.Message }
+        }
+    }
+
+    $script:RequestStarted = $true
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $jobResult = $null
+    try {
+        while ($job.State -eq 'NotStarted' -or $job.State -eq 'Running') {
+            Add-QwenTelemetry -Stage 'inference' | Out-Null
+            if ($clock.Elapsed.TotalSeconds -gt ($RequestTimeoutSeconds + 30)) {
+                $script:RequestTimedOut = $true
+                Stop-Job -Job $job -ErrorAction SilentlyContinue
+                throw "API request exceeded $RequestTimeoutSeconds seconds. The server may still be processing; it will not be restarted automatically."
+            }
+            Start-Sleep -Seconds $SampleIntervalSeconds
+        }
+        $received = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
+        $jobResult = $received | Where-Object { $_ -and ($_.PSObject.Properties.Name -contains 'Success') } | Select-Object -Last 1
+        $script:RequestCompleted = $true
+    } finally {
+        if ($job -and $job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
+        if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+        $clock.Stop()
+    }
+
+    if (-not $jobResult) { throw 'Background API request returned no structured result.' }
+    if (-not $jobResult.Success) {
+        $detail = [string]$jobResult.Error
+        if ($detail -match '(?i)timed out|timeout') { $script:RequestTimedOut = $true }
+        if ($jobResult.ResponseJson) { $detail += ' Response: ' + [string]$jobResult.ResponseJson }
+        throw "API request failed: $detail"
+    }
+
+    return [pscustomobject]@{
+        Response = ($jobResult.ResponseJson | ConvertFrom-Json)
+        WallSeconds = [math]::Round($clock.Elapsed.TotalSeconds, 2)
+    }
+}
+
+function Get-QwenTimingFromLog {
+    param([string]$LogPath)
+    if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath)) { return $null }
+    $lines = @(Get-Content -LiteralPath $LogPath -Tail 1000)
+    $promptLine = $null; $evalLine = $null
+    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+        if (-not $evalLine -and $lines[$i] -match '\beval time\s*=') { $evalLine = [string]$lines[$i] }
+        if (-not $promptLine -and $lines[$i] -match 'prompt eval time\s*=') { $promptLine = [string]$lines[$i] }
+        if ($promptLine -and $evalLine) { break }
+    }
+    $pattern = '(?:prompt eval time|eval time)\s*=\s*(?<ms>[0-9]+(?:\.[0-9]+)?)\s*ms\s*/\s*(?<tokens>[0-9]+)\s*tokens\s*\(\s*(?<mspt>[0-9]+(?:\.[0-9]+)?)\s*ms per token,\s*(?<tps>[0-9]+(?:\.[0-9]+)?)\s*tokens per second'
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $promptTiming = $null
+    $decodeTiming = $null
+    if ($promptLine) {
+        $m = [regex]::Match($promptLine, $pattern)
+        if ($m.Success) {
+            $promptTiming = [pscustomobject]@{
+                Milliseconds = [double]::Parse($m.Groups['ms'].Value, $culture)
+                Tokens = [int]$m.Groups['tokens'].Value
+                TokensPerSecond = [double]::Parse($m.Groups['tps'].Value, $culture)
+                RawLine = $promptLine
+            }
+        }
+    }
+    if ($evalLine) {
+        $m = [regex]::Match($evalLine, $pattern)
+        if ($m.Success) {
+            $decodeTiming = [pscustomobject]@{
+                Milliseconds = [double]::Parse($m.Groups['ms'].Value, $culture)
+                Tokens = [int]$m.Groups['tokens'].Value
+                TokensPerSecond = [double]::Parse($m.Groups['tps'].Value, $culture)
+                RawLine = $evalLine
+            }
+        }
+    }
+    [pscustomobject]@{
+        Prompt = $promptTiming
+        Decode = $decodeTiming
+        PromptLine = $promptLine
+        DecodeLine = $evalLine
+    }
+}
+
+function Save-QwenJson {
+    param([string]$Path, $Value)
+    $Value | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $Path -Encoding UTF8
+}
+
+$script:StartedAt = (Get-Date).ToString('o')
+Write-RunLog "Optimization experiment: KV K=$CacheTypeK, V=$CacheTypeV, context=$ContextSize; no previous contexts will be repeated."
+Write-RunLog "Baseline: Q8_0/Q8_0, prompt=$($baseline.prompt_tokens) tokens, prefill=$($baseline.prefill_tokens_per_sec) tok/s, decode=$($baseline.decode_tokens_per_sec) tok/s."
+
+# Safety gate: never interrupt an active request, and require explicit takeover of an idle managed server.
+$existingManaged = Get-QwenManagedServer
+$portBusy = Test-QwenPortListeningLocal -Port ([int]$config.Port)
+if ($existingManaged) {
+    $busy = Test-QwenSlotBusy
+    if ($ResumeCurrentCandidate) {
+        $existingCommandLine = [string]$existingManaged.ProcessInfo.CommandLine
+        if ($existingCommandLine -notmatch '(?i)--cache-type-k\s+\"?q4_0' -or
+            $existingCommandLine -notmatch '(?i)--cache-type-v\s+\"?q4_0' -or
+            $existingCommandLine -notmatch '(?i)--ctx-size\s+\"?131072') {
+            throw 'Resume refused: the running managed server command line does not prove Q4_0/Q4_0 at context 131072.'
+        }
+        if ($busy -eq $true) {
+            throw 'Resume refused: the existing Q4_0 server already reports an active inference request.'
+        }
+        $resumeSlot = Get-QwenSlotContext -CommandLine $existingCommandLine
+        if ($resumeSlot -ne $ContextSize) {
+            throw "Resume refused: expected slot context $ContextSize but server reports '$resumeSlot'."
+        }
+        $script:ResumeCandidate = $true
+        Write-RunLog "Resuming the already-running Q4_0 candidate without restarting it (PID $($existingManaged.PID), slot=$resumeSlot)." 'PASS'
+    } else {
+        if ($busy -eq $true) {
+            throw "The managed server (PID $($existingManaged.PID)) reports an active slot. Wait for inference to finish; no restart was attempted."
+        }
+        if (-not $TakeOverRunningServer) {
+            throw "Managed Qwen4 server is running (PID $($existingManaged.PID)). After confirming no request is active, rerun with -TakeOverRunningServer."
+        }
+        if ($null -eq $busy) {
+            Write-RunLog 'The slots API did not expose is_processing; proceeding only because -TakeOverRunningServer was explicitly supplied.' 'WARN'
+        }
+    }
+} elseif ($portBusy) {
+    throw "Port $($config.Port) is occupied by a process that is not verified as this Qwen4 package. Refusing to touch it."
+} elseif ($ResumeCurrentCandidate) {
+    throw 'Resume refused: no managed Qwen4 server is running to resume.'
+}
+
+# Reproduce the exact 3,600-line prompt used for the Q8_0 128K baseline.
+$lines = New-Object System.Collections.Generic.List[string]
+for ($i = 1; $i -le $PromptLines; $i++) {
+    $lines.Add("Module $i : service_$($i) processes requests, validates configuration, checks dependencies, records execution status and returns diagnostic information.")
+}
+$payload = $lines -join "`n"
+$prompt = "$payload`n`nAnalyze these modules and propose ten architectural improvements with explanations."
+$promptPath = Join-Path $promptDir 'prompt-3600-lines.txt'
+Set-Content -LiteralPath $promptPath -Value $prompt -Encoding UTF8
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+    $hashBytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($prompt))
+    $script:PromptHash = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+} finally { $sha.Dispose() }
+if ($baseline.prompt_sha256 -and $script:PromptHash -ne [string]$baseline.prompt_sha256) {
+    throw "Generated prompt SHA256 does not match the recorded Q8_0 baseline. Expected $($baseline.prompt_sha256); got $($script:PromptHash). No server restart was attempted."
+}
+
+$metadata = [pscustomobject]@{
+    RunId = $runId
+    Experiment = 'KV cache quantization comparison'
+    StartedAt = $script:StartedAt
+    Computer = $env:COMPUTERNAME
+    PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+    ModelAlias = $alias
+    ModelDirectory = $paths.ModelDirectory
+    BackendPath = $paths.Server
+    Port = [int]$config.Port
+    ContextSize = $ContextSize
+    CandidateCacheTypeK = $CacheTypeK
+    CandidateCacheTypeV = $CacheTypeV
+    BaselineCacheTypeK = [string]$baseline.cache_type_k
+    BaselineCacheTypeV = [string]$baseline.cache_type_v
+    PromptLines = $PromptLines
+    PromptSHA256 = $script:PromptHash
+    ExpectedBaselinePromptTokens = [int]$baseline.prompt_tokens
+    MaxTokens = $MaxTokens
+    Temperature = 0
+    Thinking = $false
+    BatchSize = [int]$config.BatchSize
+    UBatchSize = [int]$config.UBatchSize
+    Threads = [int]$config.Threads
+    FitMode = [string]$config.FitMode
+    LoadMode = [string]$config.LoadMode
+    LazyMode = [string]$config.LazyMode
+    MTP = $false
+    SampleIntervalSeconds = $SampleIntervalSeconds
+    RequestTimeoutSeconds = $RequestTimeoutSeconds
+    ConfigFileModified = $false
+    OutputDirectory = $runDir
+}
+Save-QwenJson -Path (Join-Path $runDir 'run-metadata.json') -Value $metadata
+Save-QwenJson -Path (Join-Path $runDir 'baseline-reference.json') -Value $baseline
+
+$runStatus = 'FAIL'
+$script:CandidateStarted = $false
+try {
+    if ($script:ResumeCandidate) {
+        $resumePid = Get-QwenPidFromFile
+        $resumeInfo = Get-QwenProcessById -ProcessId $resumePid
+        if (-not (Test-QwenManagedProcess -ProcessInfo $resumeInfo -ServerPath $paths.Server -Shard1Path $paths.Shard1)) {
+            throw "Resume refused: PID $resumePid is no longer verified as the managed Qwen4 server."
+        }
+        $resumeCommandLine = [string]$resumeInfo.CommandLine
+        if ($resumeCommandLine -notmatch '(?i)--cache-type-k\s+\"?q4_0' -or
+            $resumeCommandLine -notmatch '(?i)--cache-type-v\s+\"?q4_0') {
+            throw 'Resume refused: Q4_0 command-line verification failed immediately before inference.'
+        }
+        $resumeContext = Get-QwenSlotContext -CommandLine $resumeCommandLine
+        if ($resumeContext -ne $ContextSize) {
+            throw "Resume refused: verified process command line does not expose the expected context $ContextSize."
+        }
+        $candidate = [pscustomobject]@{ PID = $resumePid; SlotContext = $resumeContext; CommandLine = $resumeCommandLine; ServerLog = Get-QwenLatestLogPath }
+        $script:CandidateStarted = $true
+        $script:ServerPid = $candidate.PID
+        $script:SlotContext = $candidate.SlotContext
+        Write-RunLog "Reusing existing Q4_0 candidate PID=$($candidate.PID); no model reload." 'PASS'
+    } else {
+        $candidate = Start-QwenProfile -Label 'candidate' -ProfileCacheK $CacheTypeK -ProfileCacheV $CacheTypeV
+        $script:CandidateStarted = $true
+        $script:ServerPid = $candidate.PID
+        $script:SlotContext = $candidate.SlotContext
+        try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-startup' }
+        catch { Write-RunLog "Could not copy startup log; original log remains in the package logs directory. $($_.Exception.Message)" 'WARN' }
+    }
+    try { if (-not $script:CandidateLogCopy) { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-startup' } }
+    catch { Write-RunLog "Could not copy startup log; original log remains in the package logs directory. $($_.Exception.Message)" 'WARN' }
+    Add-QwenTelemetry -Stage 'candidate-ready' | Out-Null
+
+    Write-RunLog "Sending one 128K optimization request with $PromptLines exact synthetic lines; target baseline prompt tokens=$($baseline.prompt_tokens)."
+    Add-QwenTelemetry -Stage 'before-inference' | Out-Null
+    $request = Invoke-QwenOptimizationRequest -Prompt $prompt
+    $script:ResponseObject = $request.Response
+    $script:WallSeconds = $request.WallSeconds
+
+    if ($script:ResponseObject.usage) {
+        $script:PromptTokenCount = [int]$script:ResponseObject.usage.prompt_tokens
+        $script:CompletionTokenCount = [int]$script:ResponseObject.usage.completion_tokens
+    }
+    if ($script:ResponseObject.timings) {
+        $script:PromptMs = [double]$script:ResponseObject.timings.prompt_ms
+        $script:PrefillTps = [double]$script:ResponseObject.timings.prompt_per_second
+        $script:DecodeMs = [double]$script:ResponseObject.timings.predicted_ms
+        $script:DecodeTps = [double]$script:ResponseObject.timings.predicted_per_second
+    }
+
+    Add-QwenTelemetry -Stage 'after-inference' | Out-Null
+    $timing = Get-QwenTimingFromLog -LogPath (Get-QwenLatestLogPath)
+    if ($timing -and $null -eq $script:PromptMs -and $timing.Prompt) {
+        $script:PromptMs = $timing.Prompt.Milliseconds
+        $script:PromptTokenCount = $timing.Prompt.Tokens
+        $script:PrefillTps = $timing.Prompt.TokensPerSecond
+    }
+    if ($timing -and $null -eq $script:DecodeMs -and $timing.Decode) {
+        $script:DecodeMs = $timing.Decode.Milliseconds
+        $script:CompletionTokenCount = $timing.Decode.Tokens
+        $script:DecodeTps = $timing.Decode.TokensPerSecond
+    }
+    try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-complete' }
+    catch { Write-RunLog "Could not copy completed server log; original log remains in the package logs directory. $($_.Exception.Message)" 'WARN' }
+    Save-QwenJson -Path (Join-Path $runDir 'response.json') -Value $script:ResponseObject
+    if ($timing) {
+        @($timing.PromptLine, $timing.DecodeLine) | Set-Content -LiteralPath (Join-Path $runDir 'timing-lines.txt') -Encoding UTF8
+    }
+
+    if ($null -eq $script:PromptMs -or $null -eq $script:DecodeMs) {
+        throw 'Inference completed but prompt/decode timings were not available in the API response or server log.'
+    }
+    if ($script:PromptTokenCount -and [math]::Abs($script:PromptTokenCount - [int]$baseline.prompt_tokens) -gt 100) {
+        Write-RunLog "Prompt token count differs from baseline: candidate=$script:PromptTokenCount; baseline=$($baseline.prompt_tokens). Performance comparison will be marked non-identical." 'WARN'
+    }
+    $runStatus = 'PASS'
+    Write-RunLog "Candidate completed: prompt=$script:PromptTokenCount tokens, prefill=$script:PrefillTps tok/s, decode=$script:DecodeTps tok/s, wall=$($script:WallSeconds)s." 'PASS'
+} catch {
+    $script:ErrorText = $_.Exception.Message
+    Write-RunLog "Candidate failed: $($script:ErrorText)" 'ERROR'
+    try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-failed' } catch {}
+}
+
+# Restore the known Q8_0 serving profile by default. Never restart after a client-side timeout
+# or while the server reports an active slot: preserve the live process for diagnosis instead.
+$shouldRestore = ((-not $KeepExperimentalServer) -or ($runStatus -ne 'PASS')) -and (-not $script:RequestTimedOut)
+if ($script:RequestStarted -and $script:RequestCompleted) {
+    $stillBusy = Test-QwenSlotBusy
+    if ($stillBusy -eq $true) {
+        $shouldRestore = $false
+        Write-RunLog 'Server still reports an active slot after the client request ended; skipping automatic rollback to avoid interrupting inference.' 'WARN'
+    }
+} elseif ($script:RequestStarted -and -not $script:RequestCompleted) {
+    $shouldRestore = $false
+}
+
+if ($shouldRestore) {
+    try {
+        $rollback = Start-QwenProfile -Label 'rollback-q8_0' -ProfileCacheK 'q8_0' -ProfileCacheV 'q8_0'
+        $script:RollbackStatus = 'RESTORED_Q8_0'
+        $script:RollbackLogCopy = Copy-QwenServerLogs -Label 'rollback-q8_0'
+        Write-RunLog "Restored baseline Q8_0 server at context $ContextSize (PID $($rollback.PID))." 'PASS'
+    } catch {
+        $script:RollbackStatus = 'ROLLBACK_FAILED'
+        Write-RunLog "Could not restore Q8_0 automatically: $($_.Exception.Message)" 'ERROR'
+    }
+} elseif ($KeepExperimentalServer -and $runStatus -eq 'PASS') {
+    $script:RollbackStatus = 'KEPT_EXPERIMENTAL_SERVER'
+    Write-RunLog 'KeepExperimentalServer was selected; Q4_0 remains active.' 'WARN'
+} elseif ($script:RequestTimedOut -or ($script:RequestStarted -and -not $script:RequestCompleted)) {
+    $script:RollbackStatus = 'SKIPPED_POSSIBLY_ACTIVE_REQUEST'
+    Write-RunLog 'Automatic rollback skipped because the request may still be active. Inspect server status/logs before restarting.' 'WARN'
+} else {
+    $script:RollbackStatus = 'SKIPPED'
+}
+
+$peaks = Get-QwenTelemetryPeaks
+$finalSample = @($script:TelemetryRows | Where-Object { $_.Stage -eq 'after-inference' } | Select-Object -Last 1)[0]
+$finalFreeRamDelta = $null
+$finalGpuFreeDelta = $null
+if ($finalSample -and $null -ne $finalSample.FreeRAM_GB -and $null -ne $baseline.memory_final_snapshot.free_ram_gb) {
+    $finalFreeRamDelta = [math]::Round([double]$finalSample.FreeRAM_GB - [double]$baseline.memory_final_snapshot.free_ram_gb, 2)
+}
+if ($finalSample -and $null -ne $finalSample.GPU_Free_MiB -and $null -ne $baseline.memory_final_snapshot.gpu_free_mib) {
+    $finalGpuFreeDelta = [math]::Round([double]$finalSample.GPU_Free_MiB - [double]$baseline.memory_final_snapshot.gpu_free_mib, 0)
+}
+$prefillDelta = $null
+$decodeDelta = $null
+if ($null -ne $script:PrefillTps -and [double]$baseline.prefill_tokens_per_sec -gt 0) {
+    $prefillDelta = [math]::Round((($script:PrefillTps / [double]$baseline.prefill_tokens_per_sec) - 1) * 100, 2)
+}
+if ($null -ne $script:DecodeTps -and [double]$baseline.decode_tokens_per_sec -gt 0) {
+    $decodeDelta = [math]::Round((($script:DecodeTps / [double]$baseline.decode_tokens_per_sec) - 1) * 100, 2)
+}
+$promptMatch = ($null -ne $script:PromptTokenCount -and [math]::Abs([int]$script:PromptTokenCount - [int]$baseline.prompt_tokens) -le 100)
+$summary = [pscustomobject]@{
+    RunId = $runId
+    Status = $runStatus
+    ContextSize = $ContextSize
+    SlotContext = $script:SlotContext
+    ServerPID = $script:ServerPid
+    PromptLines = $PromptLines
+    BaselineKV = "$($baseline.cache_type_k)/$($baseline.cache_type_v)"
+    CandidateKV = "$CacheTypeK/$CacheTypeV"
+    BaselinePromptTokens = [int]$baseline.prompt_tokens
+    CandidatePromptTokens = $script:PromptTokenCount
+    CandidateCompletionTokens = $script:CompletionTokenCount
+    PromptTokenCountComparable = $promptMatch
+    BaselinePrefillTokensPerSec = [double]$baseline.prefill_tokens_per_sec
+    CandidatePrefillTokensPerSec = $script:PrefillTps
+    PrefillDeltaPercent = $prefillDelta
+    BaselineDecodeTokensPerSec = [double]$baseline.decode_tokens_per_sec
+    CandidateDecodeTokensPerSec = $script:DecodeTps
+    DecodeDeltaPercent = $decodeDelta
+    CandidatePromptMs = $script:PromptMs
+    CandidateDecodeMs = $script:DecodeMs
+    CandidateWallSeconds = $script:WallSeconds
+    TelemetrySamples = $peaks.SampleCount
+    MinFreeRAM_GB = $peaks.MinFreeRAM_GB
+    MinGPUFree_MiB = $peaks.MinGPUFree_MiB
+    PeakWorkingSet_GB = $peaks.PeakWorkingSet_GB
+    PeakPrivateMemory_GB = $peaks.PeakPrivateMemory_GB
+    PeakGPUUsed_MiB = $peaks.PeakGPUUsed_MiB
+    BaselineFinalFreeRAM_GB = [double]$baseline.memory_final_snapshot.free_ram_gb
+    CandidateFinalFreeRAM_GB = if ($finalSample) { $finalSample.FreeRAM_GB } else { $null }
+    FinalFreeRAMDelta_GB = $finalFreeRamDelta
+    BaselineFinalGPUFree_MiB = [double]$baseline.memory_final_snapshot.gpu_free_mib
+    CandidateFinalGPUFree_MiB = if ($finalSample) { [double]$finalSample.GPU_Free_MiB } else { $null }
+    FinalGPUFreeDelta_MiB = $finalGpuFreeDelta
+    BaselineFinalGPUUsed_MiB = [double]$baseline.memory_final_snapshot.gpu_used_mib
+    CandidateFinalGPUUsed_MiB = if ($finalSample) { [double]$finalSample.GPU_Used_MiB } else { $null }
+    BaselineFinalServerWorkingSet_GB = [double]$baseline.memory_final_snapshot.server_working_set_gb
+    CandidateFinalServerWorkingSet_GB = if ($finalSample) { $finalSample.ServerWorkingSet_GB } else { $null }
+    BaselineFinalServerPrivateMemory_GB = [double]$baseline.memory_final_snapshot.server_private_memory_gb
+    CandidateFinalServerPrivateMemory_GB = if ($finalSample) { $finalSample.ServerPrivateMemory_GB } else { $null }
+    BaselineFinalPagefileCurrent_MB = [double]$baseline.memory_final_snapshot.pagefile_current_mb
+    CandidateFinalPagefileCurrent_MB = if ($finalSample) { $finalSample.PagefileCurrent_MB } else { $null }
+    BaselineFinalPagesPerSec = [double]$baseline.memory_final_snapshot.pages_per_sec
+    CandidateFinalPagesPerSec = if ($finalSample) { $finalSample.PagesPerSec } else { $null }
+    RollbackStatus = $script:RollbackStatus
+    Error = $script:ErrorText
+    PromptSHA256 = $script:PromptHash
+    CandidateServerLog = $script:CandidateLogCopy
+    RollbackServerLog = $script:RollbackLogCopy
+}
+$summary | Export-Csv -LiteralPath $summaryCsv -NoTypeInformation -Encoding UTF8
+Save-QwenJson -Path $summaryJson -Value $summary
+
+$comparison = [pscustomobject]@{
+    Baseline = $baseline
+    Candidate = $summary
+    Interpretation = [pscustomobject]@{
+        PerformanceComparable = $promptMatch
+        MemoryFinalSnapshotComparable = $true
+        MemoryPeakComparable = $false
+        MemoryBaselineNote = 'Compare baseline final snapshot with candidate after-inference final snapshot. Candidate min/peak telemetry is additional; the Q8_0 baseline has no historical peak series.'
+        QualityStatus = 'NOT_EVALUATED_BY_SYNTHETIC_PERFORMANCE_PROMPT'
+        NextQualityGate = 'If Q4_0 performance is promising, run a separate long-context retrieval/needle check before adopting it.'
+    }
+}
+Save-QwenJson -Path (Join-Path $runDir 'comparison.json') -Value $comparison
+
+$report = @"
+# Qwen4 KV-cache optimization experiment
+
+- Result: **$runStatus**
+- Candidate: **$CacheTypeK / $CacheTypeV**, context $ContextSize
+- Baseline: **Q8_0 / Q8_0**, same 3,600-line synthetic prompt
+- Prompt token count: baseline $($baseline.prompt_tokens); candidate $script:PromptTokenCount
+- Prompt SHA256: $($script:PromptHash)
+
+| Metric | Q8_0 baseline | Candidate | Change |
+|---|---:|---:|---:|
+| Prefill | $($baseline.prefill_tokens_per_sec) tok/s | $script:PrefillTps tok/s | $prefillDelta % |
+| Decode | $($baseline.decode_tokens_per_sec) tok/s | $script:DecodeTps tok/s | $decodeDelta % |
+| Prompt time | $($baseline.prompt_ms) ms | $script:PromptMs ms | — |
+| Decode time | $($baseline.decode_ms) ms | $script:DecodeMs ms | — |
+
+## Candidate telemetry
+
+- Samples: $($peaks.SampleCount)
+- Minimum free RAM: $($peaks.MinFreeRAM_GB) GB
+- Minimum free VRAM: $($peaks.MinGPUFree_MiB) MiB
+- Peak process Working Set: $($peaks.PeakWorkingSet_GB) GB
+- Peak process Private Memory: $($peaks.PeakPrivateMemory_GB) GB
+- Peak GPU memory used: $($peaks.PeakGPUUsed_MiB) MiB
+- Final free RAM: $($finalSample.FreeRAM_GB) GB (Q8_0 baseline: $($baseline.memory_final_snapshot.free_ram_gb) GB; delta: $finalFreeRamDelta GB)
+- Final free VRAM: $($finalSample.GPU_Free_MiB) MiB (Q8_0 baseline: $($baseline.memory_final_snapshot.gpu_free_mib) MiB; delta: $finalGpuFreeDelta MiB)
+- Final Working Set: $($finalSample.ServerWorkingSet_GB) GB
+- Final Private Memory: $($finalSample.ServerPrivateMemory_GB) GB
+
+## Safety and interpretation
+
+- Q8_0 baseline values are taken from the completed user-provided 128K run, not rerun.
+- Final memory snapshots are compared at the end of inference. Candidate min/peak values are additionally sampled every $SampleIntervalSeconds seconds; the baseline has no historical peak series.
+- The synthetic performance prompt does not establish model quality under Q4_0. A separate long-context retrieval check is required before adopting Q4_0.
+- Config file was not edited. Rollback status: **$($script:RollbackStatus)**.
+
+Error: $($script:ErrorText)
+"@
+Set-Content -LiteralPath (Join-Path $runDir 'report.md') -Value $report -Encoding UTF8
+
+$finishedMetadata = [pscustomobject]@{
+    RunId = $runId
+    StartedAt = $script:StartedAt
+    FinishedAt = (Get-Date).ToString('o')
+    Status = $runStatus
+    CandidateKV = "$CacheTypeK/$CacheTypeV"
+    ContextSize = $ContextSize
+    PromptSHA256 = $script:PromptHash
+    PromptTokens = $script:PromptTokenCount
+    RollbackStatus = $script:RollbackStatus
+    ConfigFileModified = $false
+    OutputDirectory = $runDir
+}
+Save-QwenJson -Path (Join-Path $runDir 'completion.json') -Value $finishedMetadata
+
+Write-Host ""
+Write-Host "Optimization experiment: $runStatus" -ForegroundColor $(if ($runStatus -eq 'PASS') { 'Green' } else { 'Red' })
+Write-Host "  Candidate KV:  $CacheTypeK / $CacheTypeV"
+Write-Host "  Context:       $ContextSize"
+Write-Host "  Prompt tokens: $script:PromptTokenCount (baseline $($baseline.prompt_tokens))"
+Write-Host "  Prefill:       $script:PrefillTps tok/s (baseline $($baseline.prefill_tokens_per_sec); delta $prefillDelta%)"
+Write-Host "  Decode:        $script:DecodeTps tok/s (baseline $($baseline.decode_tokens_per_sec); delta $decodeDelta%)"
+Write-Host "  Rollback:      $script:RollbackStatus"
+Write-Host "  Results:       $runDir"
+if ($script:ErrorText) { Write-Host "  Error:         $script:ErrorText" -ForegroundColor Red }
+if ($runStatus -ne 'PASS') { exit 1 }

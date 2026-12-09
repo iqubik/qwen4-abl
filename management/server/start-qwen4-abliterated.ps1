@@ -1,0 +1,247 @@
+﻿[CmdletBinding()]
+param(
+    [ValidateRange(4096, 1048576)][int]$ContextSize = 0,
+    [ValidateRange(1, 65535)][int]$Port = 0,
+    [switch]$EnableMtp,
+    [switch]$Restart,
+    [switch]$SkipBackendCheck,
+    # Per-run overrides for controlled experiments. Zero/empty uses the configured/default behavior; FitTarget defaults to 1024 MiB and ThreadsBatch=0 leaves the backend default.
+    [string]$CacheTypeK = "",
+    [string]$CacheTypeV = "",
+    [ValidateRange(0, 2048)][int]$BatchSize = 0,
+    [ValidateRange(0, 2048)][int]$UBatchSize = 0,
+    [ValidateRange(0, 128)][int]$Threads = 0,
+    [ValidateRange(0, 128)][int]$ThreadsBatch = 0,
+    [ValidateRange(0, 8192)][int]$FitTarget = 0,
+    [ValidateSet("on", "off")][string]$FlashAttention = "on",
+    [ValidateRange(0, 16)][int]$MtpDraftNMax = 0,
+    [switch]$StopOnStartupFailure
+)
+
+$ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "..\..\core\common.ps1")
+. (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
+
+$config = Get-QwenConfig
+$paths = Get-QwenPaths -Config $config
+if ($ContextSize -eq 0) { $ContextSize = [int]$config.ContextSize }
+if ($Port -eq 0) { $Port = [int]$config.Port }
+if ($Port -in @(18081,18083)) { throw "Port $Port is reserved for the original server or Dev1 Lab." }
+$hostAddress = [string]$config.Host
+
+# Keep config/qwen4.psd1 unchanged: experimental KV types apply only to this server launch.
+$allowedCacheTypes = @("q8_0", "q5_0", "q4_0")
+foreach ($entry in @(
+    @{ Name = "CacheTypeK"; Value = $CacheTypeK },
+    @{ Name = "CacheTypeV"; Value = $CacheTypeV }
+)) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$entry.Value) -and $entry.Value -notin $allowedCacheTypes) {
+        throw "Unsupported $($entry.Name) override '$($entry.Value)'. Allowed experiment values: $($allowedCacheTypes -join ', ')."
+    }
+}
+$effectiveCacheTypeK = if ([string]::IsNullOrWhiteSpace($CacheTypeK)) { [string]$config.CacheTypeK } else { $CacheTypeK }
+$effectiveCacheTypeV = if ([string]::IsNullOrWhiteSpace($CacheTypeV)) { [string]$config.CacheTypeV } else { $CacheTypeV }
+$effectiveBatchSize = if ($BatchSize -gt 0) { $BatchSize } else { [int]$config.BatchSize }
+$effectiveUBatchSize = if ($UBatchSize -gt 0) { $UBatchSize } else { [int]$config.UBatchSize }
+$effectiveThreads = if ($Threads -gt 0) { $Threads } else { [int]$config.Threads }
+$effectiveThreadsBatch = $ThreadsBatch
+$effectiveFitTarget = if ($FitTarget -gt 0) { $FitTarget } else { 1024 }
+$effectiveMtpDraftNMax = if ($MtpDraftNMax -gt 0) { $MtpDraftNMax } else { [int]$config.MtpDraftNMax }
+if ($effectiveBatchSize -lt 1 -or $effectiveUBatchSize -lt 1 -or $effectiveThreads -lt 1) {
+    throw "Effective batch, ubatch and thread values must all be positive."
+}
+if ($effectiveUBatchSize -gt $effectiveBatchSize) {
+    throw "UBatchSize ($effectiveUBatchSize) cannot exceed BatchSize ($effectiveBatchSize)."
+}
+if ($EnableMtp -and $effectiveMtpDraftNMax -lt 1) {
+    throw "MtpDraftNMax must be positive when MTP is enabled."
+}
+
+foreach ($required in @($paths.Server, $paths.Shard1, $paths.Shard2)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Required file not found: $required"
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace([string]$config.VisionProjector)) {
+    $visionPath = Resolve-QwenPath $config.VisionProjector
+    if (-not (Test-Path -LiteralPath $visionPath -PathType Leaf)) {
+        throw "Vision projector was configured but not found: $visionPath"
+    }
+} else {
+    $visionPath = ""
+}
+
+if (-not $SkipBackendCheck) {
+    if ($EnableMtp) {
+        & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1") -EnableMtp
+    } else {
+        & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1")
+    }
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Backend preflight failed." }
+}
+
+New-Item -ItemType Directory -Force -Path $paths.StateDirectory, $paths.LogDirectory | Out-Null
+
+$apiKey = Get-QwenApiKey -Config $config -Paths $paths -Create
+if ($config.UseApiKey -and [string]::IsNullOrWhiteSpace($apiKey)) {
+    throw "Could not create/read API key: $($paths.KeyFile)"
+}
+
+# Verify ownership, then wait for the actual process exit and TCP port release.
+$target = Get-QwenLifecycleTarget -Paths $paths -Port $Port -RecoverListener:$Restart
+$hasPidFile = Test-Path -LiteralPath $paths.PidFile
+if ($target.Process -and -not $target.Process.HasExited -and -not $Restart) {
+    Write-Host "Qwen4 Abliterated server is already running (PID $($target.ProcessId))." -ForegroundColor Yellow
+    Write-Host "Use -Restart to reload it, or stop it from .\qwen4-menu.bat."
+    $target.Process.Dispose()
+    exit 0
+}
+if ($Restart -or $hasPidFile) {
+    Stop-QwenLifecycleTarget -Target $target -Paths $paths
+} elseif ($target.Process) {
+    $target.Process.Dispose()
+}
+
+# Never start on a port occupied by another listener. Do not kill unrelated processes.
+if (Test-QwenPortListening -Port $Port) {
+    $owner = Get-QwenListenerOwner -Port $Port
+    throw "Port $Port is still listening (owner PID $owner). No new server was started."
+}
+
+# Add LM Studio CUDA DLL directories to this PowerShell process before starting the child.
+$env:PATH = "$($paths.VendorDirectory);$($paths.BackendDirectory);$env:PATH"
+
+# Detect whether this exact backend supports --api-key-file. Prefer it so the secret
+# does not appear in the process command line. Older builds fall back to LLAMA_API_KEY.
+$helpText = (& $paths.Server --help 2>&1 | Out-String)
+$apiKeyFileSupported = $helpText.IndexOf("--api-key-file", [StringComparison]::OrdinalIgnoreCase) -ge 0
+foreach ($requiredOption in @("--fit-target", "--flash-attn")) {
+    if ($helpText.IndexOf($requiredOption, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        throw "Installed llama.cpp backend does not advertise required option $requiredOption."
+    }
+}
+if ($effectiveThreadsBatch -gt 0 -and $helpText.IndexOf("--threads-batch", [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    throw "Installed llama.cpp backend does not advertise --threads-batch."
+}
+
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$outLog = Join-Path $paths.LogDirectory "server-$stamp.out.log"
+$errLog = Join-Path $paths.LogDirectory "server-$stamp.err.log"
+
+$arguments = @(
+    "--model", "`"$($paths.Shard1)`"",
+    "--alias", [string]$config.ModelAlias,
+    "--host", $hostAddress,
+    "--port", "$Port",
+    "--no-webui",
+    "--jinja",
+    "--fit", [string]$config.FitMode,
+    "--fit-target", "$effectiveFitTarget",
+    "--load-mode", [string]$config.LoadMode,
+    "--lazy-mode", [string]$config.LazyMode,
+    "--ctx-size", "$ContextSize",
+    "--cache-type-k", $effectiveCacheTypeK,
+    "--cache-type-v", $effectiveCacheTypeV,
+    "--flash-attn", $FlashAttention,
+    "--batch-size", "$effectiveBatchSize",
+    "--ubatch-size", "$effectiveUBatchSize",
+    "--threads", "$effectiveThreads",
+    "--parallel", "1"
+)
+if ($effectiveThreadsBatch -gt 0) {
+    $arguments += @("--threads-batch", "$effectiveThreadsBatch")
+}
+
+if (-not [string]::IsNullOrWhiteSpace($apiKey)) {
+    if ($apiKeyFileSupported) {
+        $arguments += @("--api-key-file", "`"$($paths.KeyFile)`"")
+        Remove-Item Env:LLAMA_API_KEY -ErrorAction SilentlyContinue
+    } else {
+        $env:LLAMA_API_KEY = $apiKey
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($visionPath)) {
+    $arguments += @("--mmproj", "`"$visionPath`"")
+}
+if ($config.VerboseLogging) {
+    $arguments += "--verbose"
+}
+if ($EnableMtp) {
+    $arguments += @("--spec-type", "draft-mtp", "--spec-draft-n-max", "$effectiveMtpDraftNMax")
+    Write-Warning "MTP is experimental. Keep it off until baseline inference and tool calling are verified."
+}
+
+$argLine = $arguments -join " "
+
+Write-Host ""
+Write-Host "Starting Qwen4-35B-A3B Abliterated UD-IQ4_XS..." -ForegroundColor Cyan
+Write-Host "  backend:     $($paths.Server)"
+Write-Host "  model:       $($paths.ModelDirectory)"
+Write-Host "  shard 1:     $($paths.Shard1)"
+Write-Host "  shard 2:     $($paths.Shard2)"
+Write-Host "  PLE:         lazy GGUF tensor on host + mmap reads (no manual override)"
+Write-Host "  fit:         $($config.FitMode), target margin $effectiveFitTarget MiB"
+Write-Host "  GPU layers:  auto-selected by fit (not forced)"
+Write-Host "  load mode:   $($config.LoadMode)"
+Write-Host "  lazy mode:   $($config.LazyMode)"
+Write-Host "  context:     $ContextSize"
+Write-Host "  KV:          K=$effectiveCacheTypeK, V=$effectiveCacheTypeV$(if ($CacheTypeK -or $CacheTypeV) { ' (per-run override; config/qwen4.psd1 unchanged)' })"
+Write-Host "  flash-attn:  $FlashAttention"
+Write-Host "  batch:       $effectiveBatchSize / ubatch $effectiveUBatchSize"
+Write-Host "  threads:     $effectiveThreads"
+Write-Host "  threads-batch: $(if ($effectiveThreadsBatch -gt 0) { $effectiveThreadsBatch } else { 'backend default' })"
+Write-Host "  auth:        $(if ($apiKeyFileSupported) { 'API key file (secret not in command line)' } elseif ($apiKey) { 'LLAMA_API_KEY environment variable' } else { 'disabled' })"
+Write-Host "  verbose:     $($config.VerboseLogging)"
+$mtpLabel = if ($EnableMtp) { "ON (experimental, draft max $effectiveMtpDraftNMax)" } else { "OFF" }
+Write-Host "  MTP:         $mtpLabel"
+Write-Host "  endpoint:    http://$hostAddress`:$Port/v1"
+Write-Host "  error log:   $errLog"
+
+$process = Start-Process -FilePath $paths.Server -ArgumentList $argLine `
+    -WorkingDirectory $paths.BackendDirectory `
+    -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+    -PassThru -WindowStyle Hidden
+
+Set-Content -LiteralPath $paths.PidFile -Value $process.Id -Encoding ascii
+Set-Content -LiteralPath $paths.LatestLogFile -Value $errLog -Encoding utf8
+
+$deadline = (Get-Date).AddSeconds([int]$config.StartupTimeoutSeconds)
+$ready = $false
+while ((Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 3
+    $process.Refresh()
+    if ($process.HasExited) {
+        Write-Host "llama-server exited with code $($process.ExitCode)." -ForegroundColor Red
+        Get-Content -LiteralPath $errLog -Tail 100 -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $paths.PidFile -Force -ErrorAction SilentlyContinue
+        exit 1
+    }
+    try {
+        $health = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/health" -ApiKey $apiKey -TimeoutSec 3
+        if ($health.status -eq "ok" -and (Get-QwenListenerOwner -Port $Port) -eq $process.Id) {
+            $inventory = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/models" -ApiKey $apiKey -TimeoutSec 3
+            $slots = @(Invoke-QwenApi -Uri "http://$hostAddress`:$Port/slots" -ApiKey $apiKey -TimeoutSec 3)
+            if (@($inventory.data | Where-Object { $_.id -ceq $config.ModelAlias }).Count -eq 1 -and $slots.Count -gt 0 -and @($slots | Where-Object { $_.n_ctx -ne $ContextSize }).Count -eq 0) { $ready = $true; break }
+        }
+    } catch {}
+}
+if (-not $ready) {
+    Write-Host "Server did not become ready within $($config.StartupTimeoutSeconds) seconds." -ForegroundColor Red
+    Write-Host "Inspect: $errLog"
+    Get-Content -LiteralPath $errLog -Tail 100 -ErrorAction SilentlyContinue
+    if ($StopOnStartupFailure) {
+        Write-Warning "StopOnStartupFailure was supplied; stopping only the llama-server process created by this invocation (PID $($process.Id))."
+        # Use the process object obtained by Start-Process, not a recycled PID.
+        $owned = [pscustomobject]@{ Process=$process; ProcessId=$process.Id; Port=$Port }
+        Stop-QwenLifecycleTarget -Target $owned -Paths $paths
+
+    } else {
+        Write-Host "Process left running for diagnosis because -StopOnStartupFailure was not supplied."
+    }
+    exit 1
+}
+
+Write-Host ""
+Write-Host "Server is READY (PID $($process.Id))." -ForegroundColor Green
+Write-Host "Run .\qwen4-menu.bat and choose Server status."
+Write-Host "Then run Diagnostics and API smoke test from the menu."

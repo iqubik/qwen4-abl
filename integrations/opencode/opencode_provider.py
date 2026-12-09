@@ -1,0 +1,382 @@
+﻿"""Idempotent OpenCode provider registration for the local Qwen4 llama.cpp server (stdlib only).
+
+The module owns one provider block in the global OpenCode config. Everything
+else in that file (other providers, the default model, comments in JSONC) is
+left untouched. The provider is rebuilt from the running server on every sync,
+so the model id and the context window cannot silently drift.
+"""
+from __future__ import annotations
+import dataclasses, json, os, shutil, tempfile, http.client
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[2]  # project root (integrations/opencode is two levels below)
+SCHEMA = 'https://opencode.ai/config.json'
+PACKAGE = '@opencode/ai/providers/openai-compatible'
+DEFAULT_PROVIDER_ID = 'qwen4-abl'
+DEFAULT_HOST = '127.0.0.1'
+DEFAULT_PORT = 18082
+DEFAULT_DISPLAY = 'Qwen4 35B-A3B Abliterated'
+MODEL_KEYS = ('qwen4-abliterated', 'qwen4-abliterated-fast')
+HEADER_TIMEOUT_MS = 1_800_000
+CHUNK_TIMEOUT_MS = 1_800_000
+
+
+class SyncError(RuntimeError):
+    """A config, probe or write step failed; the caller prints the message."""
+
+
+def default_key_path():
+    return ROOT / 'data' / 'secrets' / 'api-key.txt'
+
+
+def config_candidates():
+    base = Path(os.environ.get('XDG_CONFIG_HOME') or (Path.home() / '.config')) / 'opencode'
+    return [base / 'opencode.json', base / 'opencode.jsonc']
+
+
+def default_config_path():
+    for path in config_candidates():
+        if path.exists():
+            return path
+    return config_candidates()[0]
+
+
+def strip_jsonc(text):
+    """Return (json_text, had_comments). Trailing commas are removed as well."""
+    out, i, n, in_string, had_comments = [], 0, len(text), False, False
+    while i < n:
+        char = text[i]
+        if in_string:
+            out.append(char)
+            if char == '\\' and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if char == '"':
+                in_string = False
+            i += 1; continue
+        if char == '"':
+            in_string = True; out.append(char); i += 1; continue
+        if char == '/' and i + 1 < n and text[i + 1] == '/':
+            had_comments = True; out.append(" "); i += 2
+            while i < n and text[i] not in '\r\n':
+                i += 1
+            continue
+        if char == '/' and i + 1 < n and text[i + 1] == '*':
+            had_comments = True; out.append(" "); i += 2
+            while i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+                i += 1
+            if i + 1 >= n: raise SyncError("unterminated JSONC comment")
+            i += 2; continue
+        out.append(char); i += 1
+    clean = ''.join(out)
+
+    out, i, n, in_string = [], 0, len(clean), False
+    while i < n:
+        char = clean[i]
+        if in_string:
+            out.append(char)
+            if char == '\\' and i + 1 < n:
+                out.append(clean[i + 1]); i += 2; continue
+            if char == '"':
+                in_string = False
+            i += 1; continue
+        if char == '"':
+            in_string = True; out.append(char); i += 1; continue
+        if char == ',':
+            j = i + 1
+            while j < n and clean[j] in ' \t\r\n':
+                j += 1
+            if j < n and clean[j] in '}]':
+                i += 1; continue
+        out.append(char); i += 1
+    return ''.join(out), had_comments
+
+
+def read_config(path):
+    path = Path(path)
+    if not path.exists():
+        return {}, False
+    text = path.read_text(encoding='utf-8-sig')
+    clean, had_comments = strip_jsonc(text)
+    try:
+        def unique(pairs):
+            obj = {}
+            for k, v in pairs:
+                if k in obj: raise SyncError(f"duplicate JSON key: {k}")
+                obj[k] = v
+            return obj
+        config = json.loads(clean, object_pairs_hook=unique)
+    except json.JSONDecodeError as exc:
+        raise SyncError(f'{path}: invalid JSON/JSONC: {exc}') from exc
+    if not isinstance(config, dict):
+        raise SyncError(f'{path}: top-level value must be an object')
+    return config, had_comments
+
+
+def atomic_text(path, text):
+    """Replace a file atomically, including on Windows."""
+    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as handle:
+            handle.write(text); handle.flush(); os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def backup(path):
+    path = Path(path)
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    target = path.with_name(f'{path.name}.bak-{stamp}')
+    counter = 1
+    while target.exists():
+        target = path.with_name(f'{path.name}.bak-{stamp}-{counter}')
+        counter += 1
+    shutil.copy2(path, target)
+    return target
+
+
+def read_key(path):
+    if path is None:
+        return ''
+    path = Path(path).expanduser()
+    if not path.exists():
+        return ''
+    return path.read_text(encoding='ascii', errors='ignore').strip()
+
+
+def key_reference(path):
+    """Render an OpenCode {file:...} reference, keeping it under ~ when possible."""
+    resolved = Path(path).expanduser().resolve()
+    try:
+        relative = resolved.relative_to(Path.home().resolve())
+        target = '~/' + relative.as_posix()
+    except ValueError:
+        target = resolved.as_posix()
+    return '{file:' + target + '}'
+
+
+def resolve_secret(value):
+    if not value:
+        return ''
+    if value.startswith('{file:') and value.endswith('}'):
+        path = Path(os.path.expanduser(value[6:-1]))
+        return path.read_text(encoding='ascii', errors='ignore').strip() if path.exists() else ''
+    if value.startswith('{env:') and value.endswith('}'):
+        return os.environ.get(value[5:-1], '')
+    return value
+
+
+def _local_url(url, *, provider=False):
+    # This project owns a local API key. Never send it through an HTTP proxy,
+    # redirect, DNS lookup, or to a remote host selected by mutable JSONC.
+    try:
+        p = urlsplit(url)
+        port = p.port
+        if p.scheme != 'http' or p.hostname not in ('127.0.0.1', 'localhost') or p.username is not None or p.password is not None or p.query or p.fragment or port is None or not 1 <= port <= 65535:
+            raise ValueError('not explicit HTTP loopback')
+        if provider and p.path != '/v1': raise ValueError('provider path must be /v1')
+        return p, port
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise SyncError('only explicit HTTP loopback URLs are supported by this local connector') from exc
+
+
+def _request_json(url, key='', timeout=20.0, body=None):
+    p, port = _local_url(url)
+    headers = {'Authorization': f'Bearer {key}'} if key else {}
+    if body is not None: headers['Content-Type'] = 'application/json'
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    try:
+        connection.request('POST' if body is not None else 'GET', p.path, body=body, headers=headers)
+        response = connection.getresponse()
+        if response.status != 200: raise SyncError(f'local endpoint {p.path}: HTTP {response.status}')
+        raw = response.read(32*1024*1024+1)
+        if len(raw)>32*1024*1024: raise SyncError('local API response too large')
+        return json.loads(raw.decode('utf-8'))
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SyncError(f'local endpoint {p.path}: request failed ({type(exc).__name__})') from exc
+    finally: connection.close()
+
+
+def probe_server(host=DEFAULT_HOST, port=DEFAULT_PORT, key='', *, model_id=None, context=None, timeout=20.0):
+    """Read the live model id, context window and chat-template capabilities."""
+    base = f'http://{host}:{int(port)}'
+    props = {}
+    try:
+        props = _request_json(base + '/props', key, timeout)
+    except SyncError:
+        props = {}
+    models = _request_json(base + '/v1/models', key, timeout).get('data') or []
+    server_ids = [item.get('id') for item in models if isinstance(item, dict) and item.get('id')]
+    found_id = props.get('model_alias') or (server_ids[0] if server_ids else None)
+    found_ctx = (props.get('default_generation_settings') or {}).get('n_ctx') or props.get('n_ctx')
+    model_id = model_id or found_id
+    context = context or found_ctx
+    if not model_id:
+        raise SyncError(f'{base}: server did not report a model id')
+    if not context:
+        raise SyncError(f'{base}: server did not report n_ctx; pass --context')
+    return {
+        'base_url': base + '/v1',
+        'model_id': str(model_id),
+        'context': int(context),
+        'caps': props.get('chat_template_caps') or {},
+    }
+
+
+def output_limits(context):
+    return min(8192, max(1024, context // 2)), min(4096, max(1024, context - 2048))
+
+
+def build_provider(*, port, key_ref='', model_id, context, caps=None, display=DEFAULT_DISPLAY,
+                   host=DEFAULT_HOST):
+    high_output, fast_output = output_limits(context)
+    capabilities = {'tools': True, 'input': ['text'], 'output': ['text']}
+    settings = {
+        'baseURL': f'http://{host}:{int(port)}/v1',
+        'headerTimeout': HEADER_TIMEOUT_MS,
+        'chunkTimeout': CHUNK_TIMEOUT_MS,
+    }
+    if key_ref:
+        settings['apiKey'] = key_ref
+
+    high = {
+        'modelID': model_id,
+        'name': f'{display} (Thinking HIGH)',
+        'limit': {'context': context, 'output': high_output},
+        'capabilities': dict(capabilities),
+    }
+    fast = {
+        'modelID': model_id,
+        'name': f'{display} (Thinking OFF)',
+        'limit': {'context': context, 'output': fast_output},
+        'capabilities': dict(capabilities),
+    }
+    caps = caps or {}
+    if caps.get('supports_reasoning_effort', True):
+        levels = caps.get('reasoning_effort_levels') or ['low', 'high', 'xhigh']
+        effort = 'high' if 'high' in levels else levels[-1]
+        high['body'] = {'chat_template_kwargs': {'reasoning_effort': effort, 'enable_thinking': True}}
+        fast['body'] = {'chat_template_kwargs': {'reasoning_effort': 'off', 'enable_thinking': False}}
+
+    return {
+        'name': f'Qwen4 Abliterated (llama.cpp {int(port)})',
+        'package': PACKAGE,
+        'settings': settings,
+        'compatibility': {'reasoningField': 'reasoning_content', 'maxTokensField': 'max_tokens'},
+        'models': {MODEL_KEYS[0]: high, MODEL_KEYS[1]: fast},
+    }
+
+
+@dataclasses.dataclass(frozen=True)
+class SyncResult:
+    config_path: Path
+    provider_id: str
+    model_id: str
+    context: int
+    changed: bool
+    backup_path: Path | None
+    key_reference: str
+
+
+def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=DEFAULT_PROVIDER_ID,
+         key_file=default_key_path(), context=None, model_id=None, display=DEFAULT_DISPLAY,
+         set_default=False, check=False, allow_comment_loss=False, backup_config=True,
+         offline=False, timeout=20.0):
+    path = Path(config_path).expanduser() if config_path else default_config_path()
+    config, had_comments = read_config(path)
+    _local_url(f'http://{host}:{int(port)}/v1', provider=True)
+
+    key_path = Path(key_file).expanduser() if key_file is not None else None
+    key = read_key(key_path)
+    key_ref = key_reference(key_path) if key else ''
+
+    if offline:
+        if not model_id or not context:
+            raise SyncError('--offline requires both --model-id and --context')
+        info = {'model_id': model_id, 'context': int(context), 'caps': {}}
+    else:
+        info = probe_server(host, port, key, model_id=model_id, context=context, timeout=timeout)
+        info['model_id'] = model_id or info['model_id']
+        info['context'] = int(context or info['context'])
+
+    provider = build_provider(port=port, key_ref=key_ref, model_id=info['model_id'],
+                              context=info['context'], caps=info['caps'], display=display, host=host)
+
+    providers = config.get('providers')
+    if providers is None:
+        providers = {}
+    if not isinstance(providers, dict):
+        raise SyncError(f'{path}: "providers" must be an object')
+    desired_default = f'{provider_id}/{MODEL_KEYS[0]}' if set_default else None
+    changed = providers.get(provider_id) != provider or (
+        desired_default is not None and config.get('model') != desired_default)
+
+    saved = None
+    if changed and not check:
+        if had_comments and not allow_comment_loss:
+            raise SyncError(f'{path}: contains JSONC comments; rewriting would drop them '
+                            '(pass --allow-comment-loss to accept that)')
+        if not path.exists():
+            config.setdefault('$schema', SCHEMA)
+        providers[provider_id] = provider
+        config['providers'] = providers
+        if desired_default is not None:
+            config['model'] = desired_default
+        text = json.dumps(config, ensure_ascii=False, indent=2) + '\n'
+        if backup_config and path.exists():
+            saved = backup(path)
+        atomic_text(path, text)
+
+    return SyncResult(path, provider_id, info['model_id'], info['context'], changed, saved, key_ref)
+
+
+def verify(*, config_path=None, provider_id=DEFAULT_PROVIDER_ID, strict_context=True,
+           chat=False, timeout=20.0):
+    path = Path(config_path).expanduser() if config_path else default_config_path()
+    config, _ = read_config(path)
+    providers = config.get('providers')
+    provider = providers.get(provider_id) if isinstance(providers, dict) else None
+    if not isinstance(provider, dict):
+        raise SyncError(f'{path}: provider {provider_id!r} is not registered')
+    settings = provider.get('settings') or {}
+    base_url = settings.get('baseURL')
+    if not base_url:
+        raise SyncError(f'provider {provider_id}: settings.baseURL is missing')
+    parts, port = _local_url(base_url, provider=True)
+    key = resolve_secret(settings.get('apiKey', ''))
+    info = probe_server(parts.hostname, port, key, timeout=timeout)
+
+    models = provider.get('models') or {}
+    mapped_ids = {entry.get('modelID') for entry in models.values() if isinstance(entry, dict)}
+    if mapped_ids != {info['model_id']}:
+        raise SyncError(f'provider {provider_id} maps {sorted(x for x in mapped_ids if x)} '
+                        f'but the server serves {info["model_id"]!r}')
+    configured_ctx = {((entry.get('limit') or {}).get('context')) for entry in models.values()
+                      if isinstance(entry, dict)}
+    if strict_context and configured_ctx != {info['context']}:
+        raise SyncError(f'provider {provider_id} context {sorted(x for x in configured_ctx if x)} '
+                        f'does not match the live server context {info["context"]} '
+                        '(run sync_opencode.py; or pass --allow-context-mismatch)')
+
+    answer = None
+    if chat:
+        slots = _request_json(f'http://{parts.hostname}:{port}/slots', key, timeout)
+        if not isinstance(slots, list) or not slots or any(not isinstance(slot, dict) or slot.get('is_processing') is not False for slot in slots):
+            raise SyncError('cannot prove all server slots idle; chat smoke not sent')
+        body = json.dumps({'model': info['model_id'], 'max_tokens': 32, 'temperature': 0, 'stream': False,
+                           'chat_template_kwargs': {'enable_thinking': False},
+                           'messages': [{'role': 'user', 'content': 'Reply with exactly: OK'}]}).encode()
+        raw = _request_json(base_url + '/chat/completions', key, timeout, body)
+        choices = raw.get('choices') if isinstance(raw, dict) else None
+        if not isinstance(choices, list) or len(choices)!=1 or not isinstance(choices[0],dict):
+            raise SyncError('chat completion returned invalid choices')
+        choice=choices[0]; message=choice.get('message') or {}; answer=message.get('content')
+        if raw.get('model')!=info['model_id'] or choice.get('finish_reason')!='stop' or answer!='OK' or message.get('tool_calls'):
+            raise SyncError('chat smoke did not return exact OK with stop and expected model')
+
+    return {'path': path, 'provider_id': provider_id, 'base_url': base_url,
+            'model_id': info['model_id'], 'context': info['context'], 'answer': answer}

@@ -1,0 +1,225 @@
+import json, os, tempfile, threading, unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+from opencode_provider import *
+
+KEY = 'unit-test-key'
+ALIAS = 'qwen4-test-model'
+
+
+class FakeServer:
+    def __init__(self, alias=ALIAS, context=32768, caps=None, key=KEY):
+        self.alias, self.context, self.key = alias, context, key
+        self.caps = caps if caps is not None else {
+            'supports_reasoning_effort': True, 'reasoning_effort_levels': ['low', 'high']}
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                outer.handle(self)
+
+            def do_POST(self):
+                outer.handle(self)
+
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def handle(self, request):
+        if self.key and request.headers.get('Authorization') != f'Bearer {self.key}':
+            request.send_error(401)
+            return
+        if request.path == '/props':
+            payload = {'model_alias': self.alias,
+                       'default_generation_settings': {'n_ctx': self.context},
+                       'chat_template_caps': self.caps}
+        elif request.path == '/v1/models':
+            payload = {'data': [{'id': self.alias}]}
+        elif request.path == '/slots':
+            payload = [{'is_processing': False}]
+        elif request.path == '/v1/chat/completions':
+            length = int(request.headers.get('Content-Length', 0))
+            request.rfile.read(length)
+            payload = {'model': self.alias, 'choices': [{'finish_reason': 'stop', 'message': {'content': 'OK'}}]}
+        else:
+            request.send_error(404)
+            return
+        body = json.dumps(payload).encode()
+        request.send_response(200)
+        request.send_header('Content-Type', 'application/json')
+        request.send_header('Content-Length', str(len(body)))
+        request.end_headers()
+        request.wfile.write(body)
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class ProviderTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.config = self.root / 'opencode.json'
+        self.key = self.root / 'api-key.txt'
+        self.key.write_text(KEY, encoding='ascii')
+        self.server = FakeServer()
+
+    def tearDown(self):
+        self.server.close()
+        self.temp.cleanup()
+
+    def seed(self, extra=''):
+        self.config.write_text(json.dumps({
+            '$schema': SCHEMA,
+            'model': 'lmstudio/keep',
+            'providers': {'lmstudio': {'name': 'Keep me',
+                                       'settings': {'baseURL': 'http://127.0.0.1:18081/v1'}}},
+        }, indent=2) + extra + '\n', encoding='utf-8')
+
+    def sync(self, **kwargs):
+        options = dict(config_path=self.config, port=self.server.port, key_file=self.key, timeout=5)
+        options.update(kwargs)
+        return sync(**options)
+
+    def test_strip_jsonc(self):
+        text = '''{
+          // keep this string intact: "http://example.test/a//b"
+          "url": "http://example.test/a/*b*/",
+          "list": [1, 2,],
+        }'''
+        clean, had_comments = strip_jsonc(text)
+        self.assertTrue(had_comments)
+        self.assertEqual(json.loads(clean), {'url': 'http://example.test/a/*b*/', 'list': [1, 2]})
+
+    def test_output_limits(self):
+        self.assertEqual(output_limits(131072), (8192, 4096))
+        self.assertEqual(output_limits(16384), (8192, 4096))
+        self.assertEqual(output_limits(4096), (2048, 2048))
+
+    def test_build_provider_uses_host(self):
+        provider = build_provider(port=1234, model_id='m', context=8192, host='gpu-box')
+        self.assertEqual(provider['settings']['baseURL'], 'http://gpu-box:1234/v1')
+        self.assertEqual(provider['models']['qwen4-abliterated-fast']['limit']['output'], 4096)
+
+    def test_sync_is_idempotent(self):
+        self.seed()
+        first = self.sync()
+        self.assertTrue(first.changed)
+        self.assertEqual(first.model_id, ALIAS)
+        self.assertEqual(first.context, 32768)
+        text = self.config.read_text(encoding='utf-8')
+
+        second = self.sync()
+        self.assertFalse(second.changed)
+        self.assertIsNone(second.backup_path)
+        self.assertEqual(self.config.read_text(encoding='utf-8'), text)
+
+        config = read_config(self.config)[0]
+        self.assertEqual(config['model'], 'lmstudio/keep')
+        self.assertIn('lmstudio', config['providers'])
+        provider = config['providers']['qwen4-abl']
+        self.assertEqual(provider['settings']['baseURL'], f'http://127.0.0.1:{self.server.port}/v1')
+        self.assertEqual(provider['settings']['apiKey'], key_reference(self.key))
+        high = provider['models']['qwen4-abliterated']
+        self.assertEqual(high['limit'], {'context': 32768, 'output': 8192})
+        self.assertEqual(high['body']['chat_template_kwargs']['reasoning_effort'], 'high')
+        self.assertEqual(len(list(self.root.glob('opencode.json.bak-*'))), 1)
+
+    def test_check_does_not_write(self):
+        self.seed()
+        before = self.config.read_text(encoding='utf-8')
+        result = self.sync(check=True)
+        self.assertTrue(result.changed)
+        self.assertEqual(self.config.read_text(encoding='utf-8'), before)
+        self.assertEqual(list(self.root.glob('opencode.json.bak-*')), [])
+
+    def test_no_key(self):
+        self.server.close()
+        self.server = FakeServer(key=None)
+        self.seed()
+        self.sync(key_file=None)
+        provider = read_config(self.config)[0]['providers']['qwen4-abl']
+        self.assertNotIn('apiKey', provider['settings'])
+
+    def test_offline_requires_overrides(self):
+        self.seed()
+        with self.assertRaises(SyncError):
+            self.sync(offline=True)
+        result = self.sync(offline=True, model_id='offline-model', context=8192)
+        self.assertTrue(result.changed)
+        provider = read_config(self.config)[0]['providers']['qwen4-abl']
+        self.assertEqual(provider['models']['qwen4-abliterated']['modelID'], 'offline-model')
+        self.assertEqual(provider['models']['qwen4-abliterated']['limit']['context'], 8192)
+
+    def test_comments_are_protected(self):
+        self.seed('// hand-written comment')
+        with self.assertRaises(SyncError):
+            self.sync()
+        self.assertIn('hand-written comment', self.config.read_text(encoding='utf-8'))
+        self.assertNotIn('qwen4-abl', read_config(self.config)[0]['providers'])
+
+        self.sync(allow_comment_loss=True)
+        self.assertIn('qwen4-abl', read_config(self.config)[0]['providers'])
+
+    def test_set_default(self):
+        self.seed()
+        self.sync(set_default=True)
+        self.assertEqual(read_config(self.config)[0]['model'], 'qwen4-abl/qwen4-abliterated')
+        self.assertFalse(self.sync(set_default=True).changed)
+
+    def test_caps_without_reasoning_effort(self):
+        self.server.close()
+        self.server = FakeServer(caps={'supports_reasoning_effort': False})
+        self.seed()
+        self.sync()
+        for model in read_config(self.config)[0]['providers']['qwen4-abl']['models'].values():
+            self.assertNotIn('body', model)
+
+    def test_verify_and_chat(self):
+        self.seed()
+        self.sync()
+        result = verify(config_path=self.config, chat=True, timeout=5)
+        self.assertEqual(result['model_id'], ALIAS)
+        self.assertEqual(result['context'], 32768)
+
+        config = read_config(self.config)[0]
+        for model in config['providers']['qwen4-abl']['models'].values():
+            model['limit']['context'] = 16384
+        self.config.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+        with self.assertRaises(SyncError):
+            verify(config_path=self.config, timeout=5)
+        verify(config_path=self.config, strict_context=False, timeout=5)
+
+    def test_probe_rejects_wrong_key(self):
+        with self.assertRaises(SyncError) as caught:
+            probe_server('127.0.0.1', self.server.port, 'wrong', timeout=5)
+        self.assertIn('401', str(caught.exception))
+
+    def test_remote_endpoint_rejected_before_key_resolution(self):
+        self.seed(); self.sync()
+        config=read_config(self.config)[0]
+        config['providers']['qwen4-abl']['settings']['baseURL']='http://example.test:18082/v1'
+        self.config.write_text(json.dumps(config))
+        with mock.patch('opencode_provider.resolve_secret',side_effect=AssertionError('secret accessed')):
+            with self.assertRaises(SyncError): verify(config_path=self.config)
+        with self.assertRaises(SyncError): self.sync(host='example.test')
+    def test_duplicate_and_invalid_jsonc(self):
+        for content in ('{"a":1,"a":2}', '{"a":1/*x*/2}', '{} /*'):
+            self.config.write_text(content)
+            with self.assertRaises(SyncError): read_config(self.config)
+    def test_resolve_secret(self):
+        self.assertEqual(resolve_secret(key_reference(self.key)), KEY)
+        self.assertEqual(resolve_secret('literal-key'), 'literal-key')
+        with mock.patch.dict(os.environ, {'Q4_TEST_KEY': KEY}):
+            self.assertEqual(resolve_secret('{env:Q4_TEST_KEY}'), KEY)
+        self.assertEqual(resolve_secret('{file:' + (self.root / 'missing').as_posix() + '}'), '')
+
+
+if __name__ == '__main__':
+    unittest.main()
