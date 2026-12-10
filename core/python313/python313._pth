@@ -1,0 +1,11 @@
+python313.zip
+.
+..\..
+..\..\lab\dev1
+..\..\optimization
+..\..\integrations\opencode
+..\..\testing
+..\..\testing\harness
+..\..\tools\model_download
+..\..\tools\project_transfer
+Lib\site-packages
