@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Capture tracked, staged, unstaged and untracked Qwen4 repository changes."""
 from __future__ import annotations
 
@@ -14,9 +14,14 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from transfer_common import (
+    EMBEDDED_RUNTIME_REVIEW_FILES,
+    SOURCE_ARTIFACT_SUFFIXES,
+    is_embedded_python_payload,
+    is_environment_path,
     is_generated_path,
     is_runtime_data_path,
     is_secret_path,
+    known_secret_values,
     sha256_file,
     tree_inventory_lines,
     verify_zip,
@@ -45,11 +50,12 @@ def excluded_path(value: str) -> bool:
     parts = [part.casefold() for part in rel.parts]
     if not parts:
         return True
-    if is_secret_path(rel) or is_runtime_data_path(rel) or is_generated_path(rel):
+    if (is_secret_path(rel) or is_runtime_data_path(rel) or is_generated_path(rel)
+            or is_embedded_python_payload(rel) or is_environment_path(rel)):
         return True
     if any(part in {".git", "__pycache__", ".venv", "venv", "node_modules"} for part in parts):
         return True
-    if rel.suffix.casefold() in {".gguf", ".zip", ".exe", ".dll", ".bin", ".pyc", ".tmp"}:
+    if rel.suffix.casefold() in SOURCE_ARTIFACT_SUFFIXES | {".pyc", ".tmp"}:
         return True
     return False
 
@@ -83,6 +89,11 @@ def git_diff_pathspecs() -> list[str]:
     # Runtime output and secrets must never enter a review patch, even if force-added.
     return [
         ".",
+        ":(exclude,icase,glob)tmp/**",
+        ":(exclude,icase,glob)core/python313/**",
+        ":(exclude,icase,glob)**/.venv/**",
+        ":(exclude,icase,glob)**/venv/**",
+        ":(exclude,icase,glob)**/site-packages/**",
         ":(exclude)data/state/**",
         ":(exclude)data/logs/**",
         ":(exclude)data/benchmarks/**",
@@ -132,7 +143,33 @@ def git_diff_pathspecs() -> list[str]:
         ":(exclude)**/*.pyc",
         ":(exclude)**/*.gguf",
         ":(exclude)**/*.zip",
+        ":(exclude)**/*.7z",
+        ":(exclude)**/*.rar",
+        ":(exclude)**/*.tar",
+        ":(exclude)**/*.tgz",
+        ":(exclude)**/*.gz",
+        ":(exclude)**/*.xz",
+        ":(exclude)**/*.zst",
+        ":(exclude)**/*.bz2",
     ]
+
+
+def review_git_diff(root: Path, args: list[str], *, check: bool = True) -> bytes:
+    """Use separate scopes because Git exclusion pathspecs always win.
+
+    Never pass vendored runtime payload to a patch-producing Git invocation.
+    Review metadata is captured separately, including staged changes/deletions.
+    """
+    metadata = [":(top,icase,glob)tmp/AGENTS.md"]
+    metadata += [f":(top,icase,glob)core/python313/{name}"
+                 for name in EMBEDDED_RUNTIME_REVIEW_FILES]
+    metadata += [f":(exclude,icase,glob)core/python313/{name}/**"
+                 for name in EMBEDDED_RUNTIME_REVIEW_FILES]
+    result = []
+    for scope in (git_diff_pathspecs(), metadata):
+        part = run_git(root, [*args, "--", *scope], check=check)
+        result.append(part.stdout + (part.stderr if not check else b""))
+    return b"".join(result)
 
 
 def make_status_text(rows: list[dict[str, str]]) -> str:
@@ -163,11 +200,9 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
 
     status_raw = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
     rows = parse_status_z(status_raw)
-    pathspecs = git_diff_pathspecs()
-
-    tracked = run_git(root, ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "HEAD", "--", *pathspecs])
-    patch_parts = [tracked.stdout]
-    tracked_patch_digest = hashlib.sha256(tracked.stdout).hexdigest()
+    tracked = review_git_diff(root, ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "HEAD"])
+    patch_parts = [tracked]
+    tracked_patch_digest = hashlib.sha256(tracked).hexdigest()
     untracked_paths: list[str] = []
     untracked_digests: dict[str, str] = {}
     omitted: list[dict[str, str]] = []
@@ -204,17 +239,15 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
             patch_parts.append(result.stdout)
 
     patch = b"".join(patch_parts)
-    stat_result = run_git(root, ["diff", "--stat", "--find-renames", "HEAD", "--", *pathspecs])
-    stat_text = stat_result.stdout.decode("utf-8", errors="replace")
+    stat_text = review_git_diff(root, ["diff", "--stat", "--find-renames", "HEAD"]).decode("utf-8", errors="replace")
     if untracked_paths:
         stat_text += "\nUntracked files:\n" + "\n".join(
             f"  {p} ({(root / Path(*PurePosixPath(p).parts)).stat().st_size} bytes)" for p in untracked_paths
         ) + "\n"
-    check_result = run_git(root, [
+    check_text = review_git_diff(root, [
         "-c", "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol",
-        "diff", "--check", "HEAD", "--", *pathspecs,
-    ], check=False)
-    check_text = check_result.stdout.decode("utf-8", errors="replace") + check_result.stderr.decode("utf-8", errors="replace")
+        "diff", "--check", "HEAD",
+    ], check=False).decode("utf-8", errors="replace")
     if not check_text:
         check_text = "git diff --check: no change.\n"
     for relative in untracked_paths:
@@ -230,7 +263,7 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
 
     # Refuse to publish a mixed snapshot if Git-visible content changed while capture ran.
     status_after = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
-    tracked_after = run_git(root, ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "HEAD", "--", *pathspecs]).stdout
+    tracked_after = review_git_diff(root, ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "HEAD"])
     if status_after != status_raw or hashlib.sha256(tracked_after).hexdigest() != tracked_patch_digest:
         raise DiffCaptureError("Git-visible worktree changed during capture; previous diff.zip was left untouched. Run capture again.")
     for relative, expected_digest in untracked_digests.items():
@@ -245,7 +278,7 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
         + f"Created: {stamp}\nHEAD: {head}\nBranch: {branch}\n" \
         + f"Visible Git status records: {len(rows)}\nUntracked files patched: {len(untracked_paths)}\n" \
         + "\nIncluded: tracked changes relative to HEAD (staged + unstaged), safe untracked files, binary patches, Git status, stat, whitespace diagnostics, and path-only worktree tree.\n" \
-        + "\nExcluded: .git, API keys, secret paths, data/state (including latest-log.txt), data/logs, data/benchmarks, data/dev1 runtime payloads, caches, model weights, archives, and large untracked files. Runtime directory names may appear in the tree, but their contents do not.\n" \
+        + "\nExcluded: .git, API keys, secret paths, data/state (including latest-log.txt), data/logs, data/benchmarks, data/dev1 runtime payloads, caches, model weights, archives, large untracked files, embedded Python vendor payload (even if tracked), and virtual environments. Only core/python313/python313._pth and README_RUNTIME.md are reviewed. Runtime directory names may appear in the tree, but vendor subtrees are not expanded.\n" \
         + "\nThis is not an atomic filesystem snapshot. Do not share without reviewing diff.patch, WORKTREE_TREE.md, and embedded source/config values. Git LFS objects and nested submodule contents are not embedded.\n"
 
     # A .tmp suffix keeps the in-flight archive invisible to the tree inventory.
@@ -281,7 +314,7 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
                              compresslevel=6, allowZip64=True) as archive:
             for name, data in files.items():
                 archive.writestr(name, data)
-        verify_zip(temporary, expected)
+        verify_zip(temporary, expected, forbidden_values=known_secret_values(root))
         os.replace(temporary, output)
     except Exception:
         temporary.unlink(missing_ok=True)

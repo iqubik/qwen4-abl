@@ -2,33 +2,93 @@
 from pathlib import Path
 from unittest.mock import patch
 from v3_core import *
+from v4_matrix import SCHEMA as V4_SCHEMA, probe_capabilities
 from v3_host import *
 from v3_runner import *
 from v3_planner import pilot_plan,probe_plan
 from v3_report import report
+import v3_host
+import v3_runner
+import v4_matrix
+from mock_server import FLAGS as MOCK_SERVER_FLAGS
 
 
 def free_port():
     with socket.socket() as s: s.bind(('127.0.0.1',0)); return s.getsockname()[1]
 
-@unittest.skipUnless(os.name=='posix','process integration fixture uses POSIX executable wrapper; Windows target requires live pilot')
+
+def fast_local_port_open(port, *, timeout=0.05):
+    """Fast, bounded probe for test-owned loopback sockets.
+
+    Runner integration tests exercise ownership decisions, not firewall timeout
+    behavior. Keep the actual 300 ms production probe intact and cover it in a
+    dedicated primitive test; use a 50 ms local probe for repeated guards so a
+    Windows security filter cannot multiply one timeout across every telemetry
+    sample and request guard.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        return sock.connect_ex(('127.0.0.1', port)) == 0
+
+
+class PortOpenPrimitiveTest(unittest.TestCase):
+    TEST_CATEGORY = 'unit'
+
+    def test_port_open_detects_listener_and_closed_loopback_port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            self.assertTrue(port_open(listener.getsockname()[1]))
+        self.assertFalse(port_open(free_port()))
+
+
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.d=Path(self.tmp.name)
         self.vendor=self.d/'vendor'; self.vendor.mkdir(); self.v2=self.d/'v2'; self.v2.mkdir()
-        exe=self.d/'fake-server'; root=Path(__file__).resolve().parents[2]; source=(root/'testing'/'harness'/'mock_server.py').resolve()
-        exe.write_text(f'#!{sys.executable} -B\nimport runpy\nrunpy.run_path({str(source)!r},run_name="__main__")\n'); exe.chmod(0o755)
-        nvsmi=self.d/'fake-nvidia-smi'; nvsmi.write_text('#!/bin/sh\necho "0, GTX MOCK, GPU-MOCK, 11264, 1024, 10240, 0, 40, 20, 1000, 1000, mock-driver"\n'); nvsmi.chmod(0o755)
+        root=Path(__file__).resolve().parents[2]
+        # The runner owns a Python child process on every OS. It does not need
+        # a POSIX shebang, shell script, or a real llama.cpp executable.
+        exe=self.d/('fake-server.exe' if os.name=='nt' else 'fake-server')
+        exe.write_bytes(b'mock backend placeholder; never executed directly')
         for n in ('a.gguf','b.gguf'): (self.d/n).write_bytes(n.encode())
-        self.host=Host(str(exe),str(self.d/'a.gguf'),str(self.d/'b.gguf'),str(self.vendor),str(self.v2),port=free_port(),guard_port=free_port(),nvidia_smi=str(nvsmi))
-        lab_dir=root/'lab'/'dev1'; harness_dir=root/'testing'/'harness'
-        pythonpath=os.pathsep.join([str(lab_dir),str(harness_dir),os.environ.get('PYTHONPATH','')])
-        self.env=patch.dict(os.environ,{'PYTHONPATH':pythonpath}); self.env.start(); self.addCleanup(self.env.stop)
-        self.mem=patch('v3_host.system_memory',return_value={'total_ram_gib':32.0,'free_ram_gib':16.0,'commit_limit_gib':54.0}); self.mem.start(); self.addCleanup(self.mem.stop)
+        self.host=Host(str(exe),str(self.d/'a.gguf'),str(self.d/'b.gguf'),str(self.vendor),str(self.v2),
+                       port=free_port(),guard_port=free_port(),nvidia_smi='unused')
+        self.mock_script=(root/'testing'/'harness'/'mock_server.py').resolve()
+        self.mock_gpu={
+            'index':0,'name':'GTX MOCK','uuid':'GPU-MOCK','memory.total':11264,
+            'memory.used':1024,'memory.free':10240,'utilization.gpu':0,
+            'temperature.gpu':40,'power.draw':20,'clocks.sm':1000,
+            'clocks.mem':1000,'driver_version':'mock-driver',
+        }
+        # Do not let the live 300 ms socket timeout repeat across dozens of
+        # synthetic runner guards. This still uses real loopback TCP and catches
+        # a listening protected port; the production probe itself has a direct
+        # open/closed test in PortOpenPrimitiveTest.
+        self.port_probe=patch('v3_host.port_open',side_effect=fast_local_port_open)
+        self.port_probe.start(); self.addCleanup(self.port_probe.stop)
+        self.mem=patch('v3_host.system_memory',return_value={'total_ram_gib':32.0,'free_ram_gib':16.0,'commit_limit_gib':54.0})
+        self.mem.start(); self.addCleanup(self.mem.stop)
+        self.gpu=patch('v3_host.gpu_sample',return_value=self.mock_gpu)
+        self.gpu.start(); self.addCleanup(self.gpu.stop)
+
+        version=f'version: 1.1.0-dev (build 1, commit {COMMIT}) MOCK'
+        fake_inspect=lambda host:(version,MOCK_SERVER_FLAGS)
+        self.inspect_runner=patch('v3_runner.inspect_backend',side_effect=fake_inspect)
+        self.inspect_runner.start(); self.addCleanup(self.inspect_runner.stop)
+        self.inspect_v4=patch('v4_matrix.inspect_backend',side_effect=fake_inspect)
+        self.inspect_v4.start(); self.addCleanup(self.inspect_v4.stop)
+
+        real_command=v3_host.command
+        def mock_command(host,profile,helptext,keypath,**kwargs):
+            actual=real_command(host,profile,helptext,keypath,**kwargs)
+            return [sys.executable,'-B',str(self.mock_script),*actual[1:]]
+        self.command_patch=patch('v3_host.command',side_effect=mock_command)
+        self.command_patch.start(); self.addCleanup(self.command_patch.stop)
     def run_quiet(self,p,d,**kw):
         with contextlib.redirect_stdout(io.StringIO()):return run_plan(p,self.host,d,allow_non_windows=True,timeout=30,**kw)
     def test_pilot_e2e_and_resume(self):
-        p=pilot_plan(); d=self.d/'run'; st=self.run_quiet(p,d); self.assertEqual(st['status'],'FINISHED'); self.assertEqual([x['status'] for x in st['completed']],['PASS','PASS']); self.assertFalse(port_open(self.host.port))
+        p=pilot_plan(); d=self.d/'run'; st=self.run_quiet(p,d); self.assertEqual(st['status'],'FINISHED'); self.assertEqual([x['status'] for x in st['completed']],['PASS','PASS']); self.assertFalse(fast_local_port_open(self.host.port))
         pp,meta,prov,rs=read_run(d); self.assertEqual(len(rs),2)
         warm=rs[0]['workload_result']; self.assertTrue(warm['cache_reuse_90pct']); self.assertEqual(len(warm['steps']),4)
         self.assertEqual(rs[1]['workload_result']['quality']['hidden']['passed'],1000)
@@ -42,7 +102,7 @@ class RunnerTest(unittest.TestCase):
     def test_failure_then_resume(self):
         p=plan('screen',[case(Profile(),'cold','control'),case(Profile(k='q4_0'),'cold','failure')]); d=self.d/'failrun'
         with patch.dict(os.environ,{'QWEN_TEST_FAIL_K':'q4_0'}),self.assertRaises(RuntimeError): self.run_quiet(p,d)
-        pp,meta,prov,rs=read_run(d); self.assertEqual([x['status'] for x in rs],['PASS','FAILED']); self.assertFalse(port_open(self.host.port))
+        pp,meta,prov,rs=read_run(d); self.assertEqual([x['status'] for x in rs],['PASS','FAILED']); self.assertFalse(fast_local_port_open(self.host.port))
         with self.assertRaises(RuntimeError): self.run_quiet(p,d,resume=True)
         st=self.run_quiet(p,d,resume=True,retry_failed=True); self.assertEqual([x['status'] for x in st['completed']],['PASS','PASS']); self.assertTrue(st['completed'][0]['reused']); self.assertEqual(len(attempts(d,p['cases'][1])),2)
     def test_no_takeover(self):
@@ -54,6 +114,38 @@ class RunnerTest(unittest.TestCase):
         p=probe_plan(Profile(mtp=1)); d=self.d/'probe'; st=self.run_quiet(p,d)
         self.assertEqual(st['completed'][0]['status'],'PASS')
         _,_,_,rs=read_run(d); ev=rs[0]['workload_result']['mtp_evidence']; self.assertTrue(ev['verified']); self.assertGreater(ev['accepted_tokens'],0)
+    def test_v4_screen_allows_mtp3_only_with_fresh_capability_probe(self):
+        caps=probe_capabilities(self.host)
+        p=plan('v4-screen',[case(Profile(mtp=3),'cold','v4-mtp3',target=110000)],{
+            'matrix_version':V4_SCHEMA,'capabilities':caps,'capabilities_sha256':caps['capabilities_sha256'],'allow_mtp3':True})
+        d=self.d/'v4-mtp3'; st=self.run_quiet(p,d)
+        self.assertEqual(st['status'],'FINISHED')
+        _,_,_,rs=read_run(d)
+        ev=rs[0]['workload_result']['mtp_evidence']
+        self.assertTrue(ev['verified']); self.assertGreater(ev['accepted_tokens'],0)
+
+    def test_v4_refuses_stale_backend_capability_probe_before_run(self):
+        caps=probe_capabilities(self.host)
+        caps['backend_help_sha256']='0'*64
+        caps['capabilities_sha256']=digest({k:v for k,v in caps.items() if k!='capabilities_sha256'})
+        p=plan('v4-screen',[case(Profile(),'cold','v4-stale',target=110000)],{
+            'matrix_version':V4_SCHEMA,'capabilities':caps,'capabilities_sha256':caps['capabilities_sha256'],'allow_mtp3':False})
+        d=self.d/'v4-stale'
+        with self.assertRaises(ValueError): self.run_quiet(p,d)
+        self.assertFalse(d.exists())
+    def test_v4_combination_provenance_mismatch_stops_before_run_creation(self):
+        caps=probe_capabilities(self.host)
+        p=plan('v4-combination-screen',[case(Profile(),'cold','v4-provenance',target=110000)],{
+            'matrix_version':V4_SCHEMA,'capabilities':caps,
+            'capabilities_sha256':caps['capabilities_sha256'],'allow_mtp3':False,
+            'source_provenance_sha256':'b'*64})
+        d=self.d/'v4-provenance-mismatch'
+        with patch('v3_runner.provenance',return_value={'provenance_sha256':'a'*64}), \
+             patch('v3_runner.execute_case') as execute_case:
+            with self.assertRaisesRegex(ValueError,'provenance does not match'):
+                self.run_quiet(p,d)
+        execute_case.assert_not_called()
+        self.assertFalse(d.exists())
     def test_final_warm_real_child(self):
         from v3_final import warm_ok
         p=plan('final',[case(Profile(mtp=1),'final-warm','final-test',seed=281,target=123000)])
@@ -64,7 +156,7 @@ class RunnerTest(unittest.TestCase):
     def test_memory_refusal(self):
         with patch('v3_host.system_memory',return_value={'total_ram_gib':32.0,'free_ram_gib':1.5}):
             p=probe_plan(); d=self.d/'low'; st=self.run_quiet(p,d)
-        self.assertEqual(st['completed'][0]['status'],'SKIPPED_UNSAFE_MEMORY'); self.assertFalse(port_open(self.host.port))
+        self.assertEqual(st['completed'][0]['status'],'SKIPPED_UNSAFE_MEMORY'); self.assertFalse(fast_local_port_open(self.host.port))
         self.assertFalse((attempts(d,p['cases'][0])[0]/'command.json').exists())
     def test_v2_pid_guard(self):
         pidfile=self.v2/'data'/'state'/'matrix-runner.pid'; pidfile.parent.mkdir(parents=True); pidfile.write_text(str(os.getpid()))

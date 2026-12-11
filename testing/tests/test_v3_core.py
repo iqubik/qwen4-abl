@@ -1,4 +1,4 @@
-import contextlib, io, json, tempfile, unittest, zipfile
+﻿import contextlib, io, json, tempfile, unittest, zipfile
 from pathlib import Path
 from v3_core import *
 from v3_planner import *
@@ -12,6 +12,19 @@ class CoreTest(unittest.TestCase):
     def test_profile_bounds(self):
         for kw in ({'context':65536},{'context':True},{'ubatch':1024},{'threads':13},{'threads':True},{'flash':'off'},{'cpu_moe':20},{'fit_target':100},{'mtp':4}):
             with self.subTest(kw=kw),self.assertRaises(ValueError): Profile(**kw)
+    def test_project_temp_dir_stays_inside_repository_tmp(self):
+        from unittest.mock import patch
+        expected = Path(__file__).resolve().parents[2] / 'tmp' / 'runtime'
+        with patch.dict('os.environ', {}, clear=False):
+            import os
+            os.environ.pop('QWEN_PROJECT_TEMP', None)
+            self.assertEqual(project_temp_dir(), expected)
+            override = expected / 'test-run'
+            os.environ['QWEN_PROJECT_TEMP'] = str(override)
+            self.assertEqual(project_temp_dir(), override)
+            os.environ['QWEN_PROJECT_TEMP'] = str(Path(__file__).resolve().parents[2] / 'outside-temp')
+            with self.assertRaises(ValueError): project_temp_dir()
+
     def test_ref_prompt(self): self.assertEqual(text_sha(performance_prompt()),REFERENCE_HASH)
     def test_plan_integrity(self):
         p=pilot_plan(); self.assertEqual(len(p['cases']),2); validate_plan(p)

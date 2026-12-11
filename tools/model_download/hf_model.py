@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""Project-local Hugging Face environment and LM Studio model downloader.
+
+All project scripts are launched by core/python313/python.exe with -B.
+The HF environment is a real, isolated Windows environment derived from that
+embedded runtime and lives only under .venv/hf. No machine-wide Python or HF
+installation is inspected, modified, or used.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import struct
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+def _strip_windows_extended_prefix(value: str) -> str:
+    """Return a normal Win32 path when it fits MAX_PATH.
+
+    pathlib.resolve() can return ``\\\\?\\`` paths on Windows. Those are valid
+    filesystem paths, but passing one as argv[0] makes CreateProcess parse it
+    as a command-line module name instead of lpApplicationName. For ordinary
+    repository paths (< MAX_PATH), use the equivalent DOS/UNC spelling.
+    """
+    if os.name != "nt":
+        return value
+    if value.startswith("\\\\?\\UNC\\"):
+        plain = "\\\\" + value[8:]
+        return plain if len(plain) < 260 else value
+    if value.startswith("\\\\?\\"):
+        plain = value[4:]
+        return plain if len(plain) < 260 else value
+    return value
+
+
+def _resolved_local_path(path: str | Path) -> Path:
+    return Path(_strip_windows_extended_prefix(str(Path(path).resolve())))
+
+
+def _path_key(path: str | Path | None) -> str:
+    if not path:
+        return ""
+    return _strip_windows_extended_prefix(str(Path(path).resolve())).casefold()
+
+
+ROOT = _resolved_local_path(Path(__file__).resolve().parents[2])
+CONFIG = ROOT / "config" / "qwen4.psd1"
+RUNTIME_DIR = ROOT / "core" / "python313"
+BASE_PYTHON = RUNTIME_DIR / "python.exe"
+HF_VENV = ROOT / ".venv" / "hf"
+HF_CLI_SCRIPT = ROOT / "tools" / "model_download" / "hf_cli.py"
+PROJECT_TEMP = _resolved_local_path(os.environ.get("QWEN_PROJECT_TEMP", ROOT / "tmp" / "runtime"))
+if not PROJECT_TEMP.is_relative_to(_resolved_local_path(ROOT / "tmp")):
+    raise RuntimeError("QWEN_PROJECT_TEMP must stay inside the repository tmp directory")
+PROJECT_TEMP.mkdir(parents=True, exist_ok=True)
+os.environ["QWEN_PROJECT_TEMP"] = str(PROJECT_TEMP)
+for _temp_name in ("TEMP", "TMP", "TMPDIR"):
+    os.environ[_temp_name] = str(PROJECT_TEMP)
+tempfile.tempdir = str(PROJECT_TEMP)
+GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
+VENV_MARKER = "qwen4-managed = hf-embedded-v1"
+SITE_CUSTOMIZE_MARKER = "# qwen4-managed-hf-prefix-v1"
+
+REPO_ID = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+SOURCE_SUBDIR = "UD-IQ4_XS"
+EXPECTED_SIZES = {
+    "shard1": 20_516_282_464,
+    "shard2": 11_520_258_240,
+}
+RUNTIME_REQUIRED = (
+    "python.exe", "pythonw.exe", "python3.dll", "python313.dll",
+    "python313._pth", "python313.zip", "vcruntime140.dll", "vcruntime140_1.dll",
+)
+
+
+class DownloadError(RuntimeError):
+    pass
+
+
+def configured_value(name: str, config_path: Path | None = None) -> str:
+    config_path = config_path or CONFIG
+    text = config_path.read_text(encoding="utf-8-sig")
+    match = re.search(r"^\s*" + re.escape(name) + r"\s*=\s*\"([^\"]*)\"", text, re.M)
+    if not match:
+        raise DownloadError(f"Не найден параметр {name} в {config_path}")
+    value = match.group(1)
+    value = re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), value)
+    if re.search(r"%[^%]+%", value):
+        raise DownloadError(f"Не удалось раскрыть переменную окружения в {name}: {value}")
+    return value
+
+
+def model_paths(config_path: Path | None = None) -> tuple[Path, str, str]:
+    config_path = config_path or CONFIG
+    target = Path(configured_value("ModelDirectory", config_path)).expanduser()
+    if not target.is_absolute():
+        target = (ROOT / target).resolve()
+    shard1 = configured_value("Shard1", config_path)
+    shard2 = configured_value("Shard2", config_path)
+    if Path(shard1).name != shard1 or Path(shard2).name != shard2 or shard1 == shard2:
+        raise DownloadError("Некорректные имена GGUF shard в конфигурации")
+    return target, shard1, shard2
+
+
+def embedded_python() -> Path:
+    return BASE_PYTHON
+
+
+def hf_venv() -> Path:
+    """The only HF environment managed by this repository."""
+    return HF_VENV
+
+
+def venv_python(venv: Path | None = None) -> Path:
+    venv = venv or hf_venv()
+    windows_path = venv / "Scripts" / "python.exe"
+    if os.name == "nt" or windows_path.is_file():
+        return windows_path
+    return venv / "bin" / "python"
+
+
+def _venv_scripts(venv: Path) -> Path:
+    if os.name == "nt" or (venv / "Scripts").is_dir():
+        return venv / "Scripts"
+    return venv / "bin"
+
+
+def _pe_machine(path: Path) -> int | None:
+    """Read the PE COFF machine field without executing an untrusted binary."""
+    try:
+        with path.open("rb") as stream:
+            dos = stream.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+            if pe_offset < 64 or pe_offset > 16 * 1024 * 1024:
+                return None
+            stream.seek(pe_offset)
+            header = stream.read(6)
+            if len(header) != 6 or header[:4] != b"PE\0\0":
+                return None
+            return struct.unpack_from("<H", header, 4)[0]
+    except (OSError, struct.error):
+        return None
+
+
+def _runtime_pe_problems(runtime_dir: Path) -> list[str]:
+    """The shipped runtime is Windows AMD64; reject placeholders/corrupt PE files."""
+    problems = []
+    for name in ("python.exe", "pythonw.exe", "python3.dll", "python313.dll",
+                 "vcruntime140.dll", "vcruntime140_1.dll"):
+        path = runtime_dir / name
+        if not path.is_file():
+            continue
+        machine = _pe_machine(path)
+        if machine != 0x8664:
+            actual = "not a valid PE image" if machine is None else f"PE machine 0x{machine:04X}"
+            problems.append(f"{name} ({actual}; expected AMD64 0x8664)")
+    return problems
+
+
+def runtime_status() -> dict:
+    missing = [name for name in RUNTIME_REQUIRED if not (RUNTIME_DIR / name).is_file()]
+    site_packages = RUNTIME_DIR / "Lib" / "site-packages"
+    if not site_packages.is_dir():
+        missing.append("Lib/site-packages")
+    invalid = _runtime_pe_problems(RUNTIME_DIR)
+    pth = RUNTIME_DIR / "python313._pth"
+    pth_text = pth.read_text(encoding="utf-8-sig") if pth.is_file() else ""
+    normalized_pth = pth_text.replace("\\", "/").casefold()
+    isolated = (
+        pth.is_file() and "python313.zip" in normalized_pth
+        and "lib/site-packages" in normalized_pth
+        and "import site" not in normalized_pth
+    )
+    return {
+        "path": str(BASE_PYTHON),
+        "version": "3.13.3",
+        "exists": BASE_PYTHON.is_file(),
+        "valid": not missing and not invalid and isolated,
+        "missing": missing,
+        "invalid": invalid,
+        "isolated_pth": isolated,
+    }
+
+
+def _stdout(result) -> str:
+    value = getattr(result, "stdout", "")
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value or "")
+
+
+def _run_probe(command: list[str], runner=subprocess.run, *, timeout: int = 30):
+    # subprocess on Windows places argv[0] in CreateProcess' command line when
+    # executable= is omitted. A short ``\\?\`` path is not a valid DOS module
+    # token there and can trigger the misleading "16-bit application" dialog.
+    # Normalize only the executable token; script/data arguments remain intact.
+    command = [os.fspath(item) for item in command]
+    if command and os.name == "nt":
+        command[0] = _strip_windows_extended_prefix(command[0])
+    try:
+        return runner(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      text=True, check=False, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(command, 127, stdout=str(exc))
+
+
+def _python_package_version(python: Path, runner=subprocess.run) -> str | None:
+    result = _run_probe([
+        str(python), "-I", "-B", "-c",
+        "import importlib.metadata as m; print(m.version('huggingface_hub'))",
+    ], runner)
+    if result.returncode != 0:
+        return None
+    values = _stdout(result).strip().splitlines()
+    return values[-1] if values else None
+
+
+def _venv_probe(venv: Path, runner=subprocess.run) -> dict | None:
+    script = (
+        "import json,sys; "
+        "print(json.dumps({'executable':sys.executable,'version':list(sys.version_info[:3]),"
+        "'prefix':sys.prefix,'base_prefix':sys.base_prefix,"
+        "'base_executable':getattr(sys,'_base_executable',None),"
+        "'home':getattr(sys,'_home',None),"
+        "'isolated':sys.flags.isolated,'no_user_site':sys.flags.no_user_site,"
+        "'dont_write_bytecode':sys.flags.dont_write_bytecode,"
+        "'path':sys.path}))"
+    )
+    result = _run_probe([str(venv_python(venv)), "-I", "-B", "-c", script], runner)
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(_stdout(result).strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+
+
+def _cli_probe(venv: Path, runner=subprocess.run) -> dict:
+    command = [str(venv_python(venv)), "-I", "-B", str(HF_CLI_SCRIPT), "--help"]
+    result = _run_probe(command, runner)
+    output = _stdout(result)
+    usable = result.returncode == 0 and re.search(r"\bdownload\b", output, re.I) is not None
+    return {
+        "path": str(HF_CLI_SCRIPT),
+        "python": str(venv_python(venv)),
+        "usable": usable,
+        "returncode": result.returncode,
+        "summary": output.splitlines()[0][:240] if output.splitlines() else "",
+    }
+
+
+def _sitecustomize_source(runtime_dir: Path) -> str:
+    """Correct CPython 3.13's base prefix after its venv and _pth initialization.
+
+    In this embedded layout, python313._pth sits beside the copied DLL and takes
+    precedence over pyvenv.cfg's home for initial path configuration. site.py
+    still reads pyvenv.cfg, sets sys._home and sys.prefix, and then imports this
+    file. We verify those values before restoring the semantically correct base
+    prefixes for sysconfig/pip; no sys.path entries or package visibility change.
+    """
+    expected_home = repr(str(_resolved_local_path(runtime_dir)))
+    return (
+        f"{SITE_CUSTOMIZE_MARKER}\n"
+        "from pathlib import Path as _Path\n"
+        "import sys as _sys\n"
+        "def _qwen_path_key(value):\n"
+        "    result = str(_Path(value).resolve())\n"
+        "    if result.startswith('\\\\\\\\?\\\\UNC\\\\'):\n"
+        "        result = '\\\\\\\\' + result[8:]\n"
+        "    elif result.startswith('\\\\\\\\?\\\\'):\n"
+        "        result = result[4:]\n"
+        "    return result.casefold()\n"
+        f"_expected_home = {expected_home}\n"
+        "_actual_home = getattr(_sys, '_home', None)\n"
+        "if not _actual_home or _qwen_path_key(_actual_home) != _qwen_path_key(_expected_home):\n"
+        "    raise RuntimeError('Qwen4 HF venv: pyvenv.cfg home mismatch')\n"
+        "_expected_venv = _Path(__file__).resolve().parents[2]\n"
+        "if _qwen_path_key(_sys.prefix) != _qwen_path_key(_expected_venv) or _qwen_path_key(_sys.exec_prefix) != _qwen_path_key(_expected_venv):\n"
+        "    raise RuntimeError('Qwen4 HF venv: sys.prefix mismatch')\n"
+        "_sys.base_prefix = str(_expected_home)\n"
+        "_sys.base_exec_prefix = str(_expected_home)\n"
+    )
+
+
+def _assert_managed_venv(venv: Path) -> None:
+    if venv.is_symlink() or bool(getattr(venv, "is_junction", lambda: False)()):
+        raise DownloadError(f"Отказ: путь HF venv является symlink/junction и не будет удалён: {venv}")
+    if venv.name.casefold() != "hf" or venv.parent.name.casefold() != ".venv":
+        raise DownloadError(f"Отказ: неожиданный путь HF venv: {venv}")
+    cfg = venv / "pyvenv.cfg"
+    py = venv_python(venv)
+    pth = _venv_scripts(venv) / "python313._pth"
+    sitecustomize = venv / "Lib" / "site-packages" / "sitecustomize.py"
+    if not cfg.is_file() or not py.is_file() or not pth.is_file() or not sitecustomize.is_file():
+        raise DownloadError(f"Отказ: {venv} не распознан как HF embedded venv. Ничего не удалено.")
+    if sitecustomize.is_symlink() or sitecustomize.read_text(encoding="utf-8-sig") != _sitecustomize_source(RUNTIME_DIR):
+        raise DownloadError(f"Отказ: sitecustomize HF venv изменён или не соответствует embedded runtime: {venv}")
+    config = cfg.read_text(encoding="utf-8-sig")
+    if VENV_MARKER not in config:
+        raise DownloadError(f"Отказ: отсутствует маркер управления HF venv: {venv}")
+    if "include-system-site-packages = false" not in config:
+        raise DownloadError(f"Отказ: HF venv не изолирован от системных site-packages: {venv}")
+    if f"home = {_resolved_local_path(RUNTIME_DIR)}" not in config:
+        raise DownloadError(f"Отказ: HF venv использует неизвестный базовый runtime: {venv}")
+    resolved = venv.resolve()
+    if resolved in (Path(resolved.anchor), Path.home().resolve(), ROOT.resolve()):
+        raise DownloadError(f"Отказ: небезопасный путь для удаления: {resolved}")
+
+
+def create_embedded_venv(venv: Path, *, runtime_dir: Path | None = None,
+                        windows: bool | None = None, copy_file=shutil.copy2) -> Path:
+    """Create an isolated venv around the embedded runtime without system Python.
+
+    The embeddable distribution intentionally omits venv/ensurepip. We create
+    the standard Windows venv layout ourselves, copy its launcher and DLL,
+    and give that launcher a venv-specific _pth file. The base runtime's
+    python313._pth remains untouched and never imports site.
+    """
+    runtime_dir = _resolved_local_path(runtime_dir or RUNTIME_DIR)
+    windows = (os.name == "nt") if windows is None else windows
+    if not windows:
+        raise DownloadError("Создание HF embedded venv поддерживается в Windows.")
+    missing = [name for name in RUNTIME_REQUIRED if not (runtime_dir / name).is_file()]
+    if missing:
+        raise DownloadError("Embedded Python неполный; отсутствуют: " + ", ".join(missing))
+    invalid = _runtime_pe_problems(runtime_dir)
+    if invalid:
+        raise DownloadError("Embedded Python содержит недопустимые бинарники: " + ", ".join(invalid))
+    if venv.exists():
+        raise DownloadError(f"Отказ: каталог HF venv уже существует: {venv}")
+
+    temporary = venv.with_name(f".{venv.name}.creating-{os.getpid()}-{time.time_ns()}")
+    scripts = temporary / "Scripts"
+    site_packages = temporary / "Lib" / "site-packages"
+    try:
+        scripts.mkdir(parents=True, exist_ok=False)
+        site_packages.mkdir(parents=True, exist_ok=False)
+        (site_packages / "sitecustomize.py").write_text(
+            _sitecustomize_source(runtime_dir), encoding="utf-8"
+        )
+
+        for name in ("python.exe", "pythonw.exe", "python3.dll", "python313.dll",
+                     "vcruntime140.dll", "vcruntime140_1.dll"):
+            copy_file(runtime_dir / name, scripts / name)
+
+        relative_runtime = Path(os.path.relpath(runtime_dir, scripts))
+        pth_lines = [
+            str(relative_runtime / "python313.zip"),
+            str(relative_runtime),
+            "import site",
+        ]
+        (scripts / "python313._pth").write_text("\n".join(pth_lines) + "\n", encoding="ascii")
+
+        cfg = (
+            f"home = {_resolved_local_path(runtime_dir)}\n"
+            "include-system-site-packages = false\n"
+            "version = 3.13.3\n"
+            f"executable = {_resolved_local_path(runtime_dir / 'python.exe')}\n"
+            f"{VENV_MARKER}\n"
+        )
+        (temporary / "pyvenv.cfg").write_text(cfg, encoding="utf-8")
+        venv.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(temporary, venv)
+    except Exception:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+    return venv
+
+
+def _validate_venv_runtime(venv: Path, runner=subprocess.run) -> dict:
+    probe = _venv_probe(venv, runner)
+    if not probe:
+        raise DownloadError("HF venv не запускается через встроенный Python.")
+    expected_python = _path_key(venv_python(venv))
+    expected_prefix = _path_key(venv)
+    expected_base = _path_key(RUNTIME_DIR)
+    actual_python = _path_key(probe.get("executable"))
+    actual_prefix = _path_key(probe.get("prefix"))
+    actual_base = _path_key(probe.get("base_prefix"))
+    actual_home = _path_key(probe.get("home"))
+    actual_base_executable = _path_key(probe.get("base_executable"))
+    expected_base_executable = _path_key(BASE_PYTHON)
+    site_path = _path_key(venv / "Lib" / "site-packages")
+    paths = [_path_key(item) for item in probe.get("path", [])]
+    if actual_python != expected_python:
+        raise DownloadError("HF venv запустил не собственный python.exe.")
+    if probe.get("version") != [3, 13, 3]:
+        raise DownloadError("HF venv запущен не на точной версии embedded CPython 3.13.3.")
+    if actual_prefix != expected_prefix:
+        raise DownloadError(
+            "Embedded HF Python не распознал pyvenv.cfg: sys.prefix не указывает на .venv/hf. "
+            "Пакеты не устанавливались."
+        )
+    if actual_home != expected_base:
+        raise DownloadError(
+            "HF venv не подтвердил home из pyvenv.cfg: "
+            f"actual={probe.get('home')!r}; expected={str(RUNTIME_DIR.resolve())!r}."
+        )
+    if actual_base_executable != expected_base_executable:
+        raise DownloadError(
+            "HF venv использует неожиданный базовый executable: "
+            f"actual={probe.get('base_executable')!r}; expected={str(BASE_PYTHON.resolve())!r}."
+        )
+    if actual_base != expected_base:
+        raise DownloadError(
+            "HF venv не нормализовал base_prefix после site initialization: "
+            f"actual={probe.get('base_prefix')!r}; expected={str(RUNTIME_DIR.resolve())!r}; "
+            f"home={probe.get('home')!r}; base_executable={probe.get('base_executable')!r}."
+        )
+    if not any(item == site_path for item in paths):
+        raise DownloadError("HF venv не добавил собственный Lib/site-packages в sys.path.")
+    if any("site-packages" in item and item != site_path for item in paths):
+        raise DownloadError("HF venv видит посторонний site-packages; установка остановлена.")
+    if probe.get("isolated") != 1 or probe.get("no_user_site") != 1 or probe.get("dont_write_bytecode") != 1:
+        raise DownloadError("HF venv не подтвердил isolated/no-user-site/-B режим.")
+    return probe
+
+
+def _powershell_executable() -> str:
+    for name in ("powershell.exe", "pwsh.exe", "powershell", "pwsh"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise DownloadError("Для безопасной загрузки bootstrap pip требуется Windows PowerShell или PowerShell 7.")
+
+
+def _download_get_pip(destination: Path, *, runner=subprocess.run) -> Path:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    powershell = _powershell_executable()
+    escaped = str(destination.resolve()).replace("'", "''")
+    command = (
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+        "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; "
+        f"Invoke-WebRequest -UseBasicParsing -Uri '{GET_PIP_URL}' -OutFile '{escaped}'"
+    )
+    encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
+    result = _run_probe([powershell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                         "-EncodedCommand", encoded], runner, timeout=180)
+    if result.returncode != 0 or not destination.is_file() or destination.stat().st_size < 100_000:
+        destination.unlink(missing_ok=True)
+        raise DownloadError(
+            "Не удалось получить официальный bootstrap pip с bootstrap.pypa.io: "
+            + _stdout(result)[-1200:]
+        )
+    return destination
+
+
+def _ensure_pip(venv: Path, *, runner=subprocess.run) -> None:
+    py = venv_python(venv)
+    probe = _run_probe([str(py), "-I", "-B", "-m", "pip", "--version"], runner)
+    if probe.returncode == 0:
+        return
+    bootstrap_dir = hf_venv().parent / "bootstrap"
+    get_pip = bootstrap_dir / "get-pip.py"
+    try:
+        _download_get_pip(get_pip, runner=runner)
+        result = _run_probe([str(py), "-I", "-B", str(get_pip)], runner, timeout=600)
+        if result.returncode != 0:
+            raise DownloadError("Bootstrap pip завершился ошибкой: " + _stdout(result)[-2000:])
+    finally:
+        get_pip.unlink(missing_ok=True)
+        try:
+            bootstrap_dir.rmdir()
+        except OSError:
+            pass
+    check = _run_probe([str(py), "-I", "-B", "-m", "pip", "--version"], runner)
+    if check.returncode != 0:
+        raise DownloadError("pip не появился в изолированном HF venv.")
+
+
+def inspect_installation(*, runner=subprocess.run) -> dict:
+    """Inspect only the embedded runtime, project HF venv and configured model."""
+    venv = hf_venv()
+    py = venv_python(venv)
+    project = {
+        "path": str(venv), "exists": venv.exists(), "valid_venv": False,
+        "python": str(py), "python_exists": py.is_file(),
+        "package_version": None, "cli": None, "state": "absent",
+    }
+    if venv.exists():
+        is_link = venv.is_symlink() or bool(getattr(venv, "is_junction", lambda: False)())
+        if is_link:
+            project["state"] = "unsafe_symlink"
+        elif not (venv / "pyvenv.cfg").is_file() or not py.is_file():
+            project["state"] = "invalid_directory"
+        else:
+            try:
+                _assert_managed_venv(venv)
+                probe = _validate_venv_runtime(venv, runner)
+            except DownloadError as exc:
+                project["state"] = "invalid_runtime"
+                project["error"] = str(exc)
+            else:
+                project["valid_venv"] = True
+                project["python_version"] = "3.13.3"
+                project["package_version"] = _python_package_version(py, runner)
+                project["cli"] = _cli_probe(venv, runner)
+                if project["package_version"] and project["cli"]["usable"]:
+                    project["state"] = "ready"
+                elif project["package_version"] or project["cli"]["returncode"] == 0:
+                    project["state"] = "incomplete"
+                else:
+                    project["state"] = "venv_without_hf"
+
+    try:
+        target, shard1, shard2 = model_paths()
+        files = []
+        for key, name in (("shard1", shard1), ("shard2", shard2)):
+            path = target / name
+            exists = path.is_file()
+            actual = path.stat().st_size if exists else None
+            expected = EXPECTED_SIZES[key]
+            files.append({"key": key, "name": name, "path": str(path), "exists": exists,
+                          "actual_bytes": actual, "expected_bytes": expected,
+                          "valid": exists and actual == expected})
+        valid_count = sum(1 for item in files if item["valid"])
+        present_count = sum(1 for item in files if item["exists"])
+        model_state = "installed" if valid_count == 2 else ("partial_or_invalid" if present_count else "missing")
+        model = {"target": str(target), "state": model_state, "files": files,
+                 "total_expected_bytes": sum(EXPECTED_SIZES.values())}
+    except (OSError, DownloadError) as exc:
+        model = {"target": None, "state": "config_error", "error": str(exc), "files": []}
+
+    return {
+        "schema": "qwen4-hf-manager-v2",
+        "embedded_runtime": runtime_status(),
+        "project_venv": project,
+        "model": model,
+    }
+
+
+def uninstall_venv() -> dict:
+    """Remove only .venv/hf; never touch system Python, HF cache or model files."""
+    venv = hf_venv()
+    if not venv.exists():
+        return {"status": "already_absent", "path": str(venv)}
+    _assert_managed_venv(venv)
+    shutil.rmtree(venv)
+    return {"status": "removed", "path": str(venv)}
+
+
+def setup_venv(*, runner=subprocess.run, windows: bool | None = None) -> Path:
+    windows = (os.name == "nt") if windows is None else windows
+    if not windows:
+        raise DownloadError("HF embedded venv предназначен для Windows.")
+    runtime = runtime_status()
+    if not runtime["valid"]:
+        details = [*runtime.get("missing", []), *runtime.get("invalid", [])]
+        if not runtime.get("isolated_pth", False):
+            details.append("python313._pth isolation contract")
+        raise DownloadError("Embedded Python не прошёл проверку: " + ", ".join(details))
+    venv = hf_venv()
+    venv.parent.mkdir(parents=True, exist_ok=True)
+    created = not venv.exists()
+    if created:
+        create_embedded_venv(venv, windows=windows)
+    else:
+        _assert_managed_venv(venv)
+    try:
+        _validate_venv_runtime(venv, runner)
+        _ensure_pip(venv, runner=runner)
+        py = venv_python(venv)
+        result = _run_probe([str(py), "-I", "-B", "-m", "pip", "install",
+                             "--disable-pip-version-check", "--upgrade",
+                             "huggingface_hub", "hf_xet"], runner, timeout=1800)
+        if result.returncode != 0:
+            raise DownloadError(
+                "Установка huggingface_hub / hf_xet завершилась с ошибкой: "
+                + _stdout(result)[-2500:]
+            )
+        if not _python_package_version(py, runner):
+            raise DownloadError("huggingface_hub не обнаружен после установки.")
+        cli = _cli_probe(venv, runner)
+        if not cli["usable"]:
+            raise DownloadError("HF CLI не прошёл проверку через embedded HF venv: " + cli["summary"])
+        return HF_CLI_SCRIPT
+    except BaseException:
+        if created and venv.exists():
+            shutil.rmtree(venv, ignore_errors=True)
+        raise
+
+
+def reinstall_venv(*, runner=subprocess.run) -> dict:
+    """Replace only the managed embedded HF venv; restore it if reinstall fails."""
+    venv = hf_venv()
+    backup = None
+    if venv.exists():
+        _assert_managed_venv(venv)
+        backup = venv.with_name(f"{venv.name}.qwen4-backup-{time.time_ns()}")
+        os.replace(venv, backup)
+    try:
+        hf = setup_venv(runner=runner)
+    except BaseException:
+        if venv.exists():
+            shutil.rmtree(venv, ignore_errors=True)
+        if backup and backup.exists():
+            os.replace(backup, venv)
+        raise
+    if backup and backup.exists():
+        shutil.rmtree(backup)
+    return {"status": "reinstalled", "path": str(venv), "hf": str(hf)}
+
+
+def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
+            dry_run: bool, max_workers: int, venv: Path | None = None,
+            runner=subprocess.run) -> subprocess.CompletedProcess:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", repo_id):
+        raise DownloadError("repo-id должен иметь формат owner/repository")
+    if not patterns or any(not p or p.startswith(("/", "\\")) or "\\" in p or ":" in p or ".." in Path(p).parts for p in patterns):
+        raise DownloadError("Нужны безопасные относительные --include patterns")
+    if not 1 <= max_workers <= 8:
+        raise DownloadError("max-workers должен быть от 1 до 8")
+    venv = venv or hf_venv()
+    # huggingface_hub's `hf download --include` accepts one pattern per
+    # option occurrence. Passing `--include pattern1 pattern2` makes the
+    # second pattern a positional filename; the CLI then ignores --include
+    # entirely and downloads only that one explicitly named file. Repeat the
+    # option so every requested pattern remains a filter, never a filename.
+    command = [str(venv_python(venv)), "-I", "-B", str(HF_CLI_SCRIPT),
+               "download", repo_id]
+    for pattern in patterns:
+        command.extend(["--include", pattern])
+    command.extend(["--max-workers", str(max_workers)])
+    if dry_run:
+        command.append("--dry-run")
+    elif local_dir is not None:
+        command += ["--local-dir", str(local_dir)]
+    return runner(command, check=False)
+
+
+def download_current(*, execute: bool, overwrite: bool = False, max_workers: int = 2,
+                     venv: Path | None = None, runner=subprocess.run) -> dict:
+    target, shard1, shard2 = model_paths()
+    final1, final2 = target / shard1, target / shard2
+    present = [p.is_file() and p.stat().st_size == EXPECTED_SIZES[k]
+               for p, k in ((final1, "shard1"), (final2, "shard2"))]
+    if all(present) and not overwrite:
+        return {"status": "already_present", "target": str(target), "shards": [str(final1), str(final2)]}
+    if execute and any(p.exists() for p in (final1, final2)) and not overwrite:
+        raise DownloadError("В целевой папке уже есть неполная/неожиданная пара shard. Проверьте файлы; для явной замены используйте --overwrite.")
+    patterns = [f"{SOURCE_SUBDIR}/{shard1}", f"{SOURCE_SUBDIR}/{shard2}"]
+    if not execute:
+        result = _run_hf(REPO_ID, patterns, local_dir=None, dry_run=True, max_workers=max_workers,
+                         venv=venv, runner=runner)
+        if result.returncode != 0:
+            raise DownloadError(f"hf download --dry-run завершился с кодом {result.returncode}: {_stdout(result)[-2000:]}")
+        return {"status": "dry_run", "target": str(target), "patterns": patterns, "stdout": _stdout(result)}
+
+    target.mkdir(parents=True, exist_ok=True)
+    stage = target / ".hf-qwen4-download"
+    lock = target / ".hf-qwen4-download.lock"
+    if stage.exists() and (stage.is_symlink() or bool(getattr(stage, "is_junction", lambda: False)()) or not stage.is_dir()):
+        raise DownloadError(f"Небезопасный staging path: {stage}")
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        os.close(fd)
+    except FileExistsError as exc:
+        raise DownloadError(f"Похоже, другая загрузка уже выполняется или остался lock: {lock}. Удаляйте lock только после проверки, что hf download не работает.") from exc
+    try:
+        stage.mkdir(exist_ok=True)
+    except Exception:
+        lock.unlink(missing_ok=True)
+        raise
+    backups: list[tuple[Path, Path]] = []
+    installed: list[Path] = []
+    succeeded = False
+    try:
+        result = _run_hf(REPO_ID, patterns, local_dir=stage, dry_run=False,
+                         max_workers=max_workers, venv=venv, runner=runner)
+        if result.returncode != 0:
+            raise DownloadError(f"hf download завершился с кодом {result.returncode}: {_stdout(result)[-2000:]}")
+        source1, source2 = stage / SOURCE_SUBDIR / shard1, stage / SOURCE_SUBDIR / shard2
+        for key, path in (("shard1", source1), ("shard2", source2)):
+            if not path.is_file() or path.stat().st_size != EXPECTED_SIZES[key]:
+                actual = path.stat().st_size if path.is_file() else "missing"
+                raise DownloadError(f"Проверка {key} не пройдена: {path}; size={actual}; expected={EXPECTED_SIZES[key]}")
+        if overwrite:
+            backup_dir = stage / "previous"
+            backup_dir.mkdir()
+            for path in (final1, final2):
+                if path.exists():
+                    backup = backup_dir / path.name
+                    os.replace(path, backup)
+                    backups.append((backup, path))
+        for source, dest in ((source1, final1), (source2, final2)):
+            os.replace(source, dest)
+            installed.append(dest)
+        for key, path in (("shard1", final1), ("shard2", final2)):
+            if path.stat().st_size != EXPECTED_SIZES[key]:
+                raise DownloadError(f"Размер установленного {key} изменился после перемещения")
+        succeeded = True
+        return {"status": "downloaded", "target": str(target), "shards": [str(final1), str(final2)],
+                "bytes": sum(p.stat().st_size for p in (final1, final2)), "hf_output": _stdout(result)}
+    except BaseException:
+        for path in reversed(installed):
+            path.unlink(missing_ok=True)
+        for backup, original in reversed(backups):
+            if backup.exists():
+                os.replace(backup, original)
+        raise
+    finally:
+        lock.unlink(missing_ok=True)
+        if succeeded:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def download_custom(repo_id: str, patterns: list[str], target: Path, *, execute: bool,
+                    max_workers: int = 2, venv: Path | None = None,
+                    runner=subprocess.run) -> dict:
+    target = target.expanduser().resolve()
+    if not execute:
+        result = _run_hf(repo_id, patterns, local_dir=None, dry_run=True,
+                         max_workers=max_workers, venv=venv, runner=runner)
+        if result.returncode != 0:
+            raise DownloadError(f"hf download --dry-run завершился с кодом {result.returncode}")
+        return {"status": "dry_run", "target": str(target), "patterns": patterns, "stdout": _stdout(result)}
+    target.mkdir(parents=True, exist_ok=True)
+    result = _run_hf(repo_id, patterns, local_dir=target, dry_run=False,
+                     max_workers=max_workers, venv=venv, runner=runner)
+    if result.returncode != 0:
+        raise DownloadError(f"hf download завершился с кодом {result.returncode}: {_stdout(result)[-2000:]}")
+    return {"status": "downloaded", "target": str(target), "patterns": patterns, "stdout": _stdout(result)}
+
+
+def _require_embedded_main() -> None:
+    if os.name != "nt":
+        return
+    expected = BASE_PYTHON.resolve()
+    actual = Path(sys.executable).resolve()
+    if actual != expected:
+        raise DownloadError(
+            f"Запустите менеджер встроенным Python проекта: {expected}. "
+            "Системный Python намеренно не используется."
+        )
+    if sys.version_info[:3] != (3, 13, 3):
+        raise DownloadError("Ожидается embedded CPython 3.13.3.")
+    if not sys.flags.dont_write_bytecode:
+        raise DownloadError("Менеджер должен запускаться с флагом -B.")
+    if not sys.flags.isolated or "site" in sys.modules:
+        raise DownloadError("Базовый Embedded Python должен работать изолированно, без автозапуска site.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Проектный Hugging Face venv и загрузка моделей в LM Studio")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="проверить embedded runtime, HF venv и файлы модели")
+    sub.add_parser("install", aliases=["setup"], help="создать или обновить .venv/hf на основе embedded Python")
+    reinstall = sub.add_parser("reinstall", help="переустановить только .venv/hf")
+    reinstall.add_argument("--yes", action="store_true", help="подтвердить замену project HF venv")
+    uninstall = sub.add_parser("uninstall", help="удалить только .venv/hf")
+    uninstall.add_argument("--yes", action="store_true", help="подтвердить удаление project HF venv")
+    current = sub.add_parser("download-current", help="скачать оба IQ4_XS shard в ModelDirectory из config")
+    mode = current.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--execute", action="store_true")
+    current.add_argument("--overwrite", action="store_true")
+    current.add_argument("--max-workers", type=int, default=2)
+    custom = sub.add_parser("download-custom", help="скачать выбранные файлы произвольного HF repo")
+    custom.add_argument("--repo-id", required=True)
+    custom.add_argument("--include", action="append", required=True)
+    custom.add_argument("--target", type=Path, required=True)
+    mode2 = custom.add_mutually_exclusive_group(required=True)
+    mode2.add_argument("--dry-run", action="store_true")
+    mode2.add_argument("--execute", action="store_true")
+    custom.add_argument("--max-workers", type=int, default=2)
+    args = parser.parse_args(argv)
+    try:
+        _require_embedded_main()
+        if args.command == "status":
+            print(json.dumps(inspect_installation(), ensure_ascii=False, indent=2))
+        elif args.command in ("install", "setup"):
+            hf = setup_venv()
+            print(f"[PASS] Проектный HF CLI готов: {hf}")
+            print(f"Все HF-пакеты находятся только в {hf_venv()}")
+        elif args.command == "uninstall":
+            if not args.yes:
+                raise DownloadError("Для удаления project HF venv требуется --yes")
+            result = uninstall_venv()
+            print(f"[{result['status'].upper()}] {result['path']}")
+            print("Системный Python, HF cache и файлы моделей не затронуты.")
+        elif args.command == "reinstall":
+            if not args.yes:
+                raise DownloadError("Для переустановки project HF venv требуется --yes")
+            result = reinstall_venv()
+            print(f"[PASS] {result['status']}: {result['hf']}")
+        elif args.command == "download-current":
+            result = download_current(execute=args.execute, overwrite=args.overwrite,
+                                      max_workers=args.max_workers)
+            print(f"[{result['status'].upper()}] Target: {result['target']}")
+            for item in result.get("shards", []):
+                print(item)
+            if result.get("stdout"):
+                print(result["stdout"])
+        else:
+            result = download_custom(args.repo_id, args.include, args.target, execute=args.execute,
+                                     max_workers=args.max_workers)
+            print(f"[{result['status'].upper()}] Target: {result['target']}")
+            if result.get("stdout"):
+                print(result["stdout"])
+        return 0
+    except (OSError, ValueError, DownloadError, subprocess.SubprocessError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted. HF downloads can be resumed by running the same command again.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,5 +1,5 @@
 ﻿#!/usr/bin/env python3
-"""Qwen4 fixed 128K Dev2 CLI. Offline planning by default; live requires --execute."""
+"""Qwen4 fixed 128K Dev1 / adaptive v4 CLI. Offline planning by default; live requires --execute."""
 from __future__ import annotations
 import argparse, dataclasses, json, os, sys, tempfile, zipfile
 from pathlib import Path
@@ -10,9 +10,13 @@ from v3_runner import run_plan, read_run
 from v3_report import report, markdown
 from v3_final import final_plan, run_final, final_status, bundle_final
 from v3_audit import audit_final
+from v4_matrix import (probe_capabilities, build_screen_plan, build_combination_plan_from_run,
+                       build_refinement_from_run, build_screen_report, v4_report_markdown)
 
 PROJECT_ROOT=Path(__file__).resolve().parents[2]
 ROOT=PROJECT_ROOT/'data'/'dev1'
+sys.path.insert(0,str(PROJECT_ROOT/'tools'/'project_transfer'))
+from transfer_common import is_secret_path, known_secret_values, verify_zip
 
 
 def profile_arg(path):
@@ -37,13 +41,18 @@ def bundle_run(run_dir,out):
     read_run(root)
     out.parent.mkdir(parents=True,exist_ok=True)
     fd,temp=tempfile.mkstemp(prefix='.bundle-',suffix='.zip',dir=out.parent); os.close(fd)
+    expected=[]
     try:
         with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
             for p in sorted(root.rglob('*')):
                 if p.is_symlink(): raise ValueError('symlink in run output')
-                if p.is_file(): z.write(p,arcname=root.name+'/'+p.relative_to(root).as_posix())
-        with zipfile.ZipFile(temp) as z:
-            if z.testzip() is not None: raise RuntimeError('ZIP CRC verification failed')
+                if p.is_file():
+                    relative=p.relative_to(root).as_posix()
+                    if is_secret_path(relative): continue
+                    name=root.name+'/'+relative
+                    z.write(p,arcname=name); expected.append(name)
+        verify_zip(Path(temp),expected,allow_run_files=True,
+                   forbidden_values=known_secret_values(PROJECT_ROOT))
         os.replace(temp,out)
     finally:
         if os.path.exists(temp): os.unlink(temp)
@@ -59,6 +68,11 @@ def cli(argv=None):
     pilot=sub.add_parser('plan-pilot'); pilot.add_argument('--profile',type=Path); pilot.add_argument('--out',type=Path,required=True)
     v=sub.add_parser('plan-validate'); group=v.add_mutually_exclusive_group(required=True); group.add_argument('--profile',type=Path); group.add_argument('--screen-run',type=Path); v.add_argument('--out',type=Path,required=True)
     mtp=sub.add_parser('plan-mtp'); mtp.add_argument('--profile',type=Path,required=True); mtp.add_argument('--out',type=Path,required=True)
+    v4p=sub.add_parser('v4-probe',help='inspect pinned backend CLI capabilities; no model inference'); v4p.add_argument('--host',type=Path,default=ROOT/'host.json'); v4p.add_argument('--out',type=Path,default=ROOT/'capabilities.json')
+    v4s=sub.add_parser('v4-plan',help='create adaptive v4 screening plan; offline'); v4s.add_argument('--capabilities',type=Path,default=ROOT/'capabilities.json'); v4s.add_argument('--out',type=Path,default=ROOT/'plans'/'v4-screen.json'); v4s.add_argument('--budget',type=int,default=23)
+    v4c=sub.add_parser('v4-combine-plan',help='build bounded pairwise combinations from measured one-factor results; offline'); v4c.add_argument('run_dir',type=Path); v4c.add_argument('--out',type=Path,required=True); v4c.add_argument('--budget',type=int,default=8)
+    v4n=sub.add_parser('v4-refine-plan',help='select a passing screen candidate and build matched ABBA validation'); v4n.add_argument('run_dir',type=Path); v4n.add_argument('--candidate-index',type=int,default=1); v4n.add_argument('--out',type=Path,default=ROOT/'plans'/'v4-validation.json')
+    v4r=sub.add_parser('v4-report',help='build v4 screen report from a completed/partial run'); v4r.add_argument('run_dir',type=Path); v4r.add_argument('--out',type=Path,required=True)
     f=sub.add_parser('final-run',help='bounded final comparison; dry-run unless --execute'); f.add_argument('source',type=Path); f.add_argument('--mtp-depth',type=int,choices=(1,3),default=1); f.add_argument('--host',type=Path); f.add_argument('--execute',action='store_true'); f.add_argument('--resume',action='store_true'); f.add_argument('--retry-failed',action='store_true'); f.add_argument('--timeout',type=int,default=3600); f.add_argument('--run-name',default='final-128k')
     fs=sub.add_parser('final-status'); fs.add_argument('--run-name',default='final-128k')
     fb=sub.add_parser('final-bundle'); fb.add_argument('--run-name',default='final-128k'); fb.add_argument('--out',type=Path,required=True)
@@ -85,6 +99,27 @@ def cli(argv=None):
             candidate=Profile(**item['profile'])
         save(a.out,validate_stage(candidate))
     elif a.cmd=='plan-mtp': save(a.out,mtp_plan(profile_arg(a.profile)))
+    elif a.cmd=='v4-probe':
+        host=Host(**read_json(a.host)); obj=probe_capabilities(host); save(a.out,obj)
+        print('Backend capabilities inspected; no inference was started.')
+    elif a.cmd=='v4-plan':
+        obj=build_screen_plan(read_json(a.capabilities),a.budget); save(a.out,obj)
+        print('V4 screening cases:',len(obj['cases']),'MoE cache cases:',sum(1 for c in obj['cases'] if Profile(**c['profile']).moe_cache))
+    elif a.cmd=='v4-combine-plan':
+        obj=build_combination_plan_from_run(a.run_dir,a.budget); save(a.out,obj)
+        print('V4 combination-screen cases:',len(obj['cases']),'one-factor winners:',json.dumps(obj['evidence']['one_factor_winners'],ensure_ascii=False))
+    elif a.cmd=='v4-refine-plan':
+        obj=build_refinement_from_run(a.run_dir,a.candidate_index); save(a.out,obj)
+        print('Matched ABBA validation cases:',len(obj['cases']),'candidate:',obj['evidence']['candidate'])
+    elif a.cmd=='v4-report':
+        plan_obj,_,provenance,results=read_run(a.run_dir)
+        if plan_obj.get('stage') not in ('v4-screen','v4-combination-screen'): raise ValueError('v4-report requires a v4-screen or v4-combination-screen run')
+        obj=build_screen_report(plan_obj,results,run_provenance_sha256=provenance['provenance_sha256'])
+        md=a.out.with_suffix('.md')
+        if a.out.exists() or md.exists() or a.out.suffix.lower()!='.json': raise ValueError('choose unused .json output and matching .md path')
+        save(a.out,obj)
+        md.write_text(v4_report_markdown(obj),encoding='utf-8')
+        print(md.resolve())
     elif a.cmd in ('final-run','final-status','final-bundle'):
         if not valid_id(a.run_name): raise ValueError('invalid final run name')
         folder=ROOT/'runs'/a.run_name
@@ -128,8 +163,9 @@ def cli(argv=None):
     elif a.cmd=='report':
         md=a.out.with_suffix('.md')
         if md.exists() or a.out.exists() or a.out.suffix.lower()!='.json': raise ValueError('choose unused .json output and matching .md path')
-        obj,_,_,results=read_run(a.run_dir); r=report(obj,results); save(a.out,r)
-        md.write_text(markdown(r),encoding='utf-8'); print(md.resolve())
+        obj,_,prov,results=read_run(a.run_dir); is_v4=obj.get('stage') in ('v4-screen','v4-combination-screen')
+        r=build_screen_report(obj,results,run_provenance_sha256=prov['provenance_sha256']) if is_v4 else report(obj,results); save(a.out,r)
+        md.write_text(v4_report_markdown(r) if is_v4 else markdown(r),encoding='utf-8'); print(md.resolve())
     return 0
 
 if __name__=='__main__':

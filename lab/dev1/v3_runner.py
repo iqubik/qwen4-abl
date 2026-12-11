@@ -1,4 +1,4 @@
-"""Durable, isolated, strictly sequential Dev2 lab execution. Nothing runs without explicit CLI consent."""
+﻿"""Durable, isolated, strictly sequential Dev2 lab execution. Nothing runs without explicit CLI consent."""
 from __future__ import annotations
 import contextlib, dataclasses, json, os, re, time, traceback
 from pathlib import Path, PurePosixPath
@@ -109,13 +109,22 @@ def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow
     validate_plan(p); run_dir=Path(run_dir).resolve()
     if os.name!='nt' and not allow_non_windows: raise RuntimeError('live lab intended for target Windows host; mock tests are separate')
     if not integer(timeout) or not 30<=timeout<=14400: raise ValueError('timeout must be 30..14400 seconds')
-    if p['stage'] in ('screen','final','final-confirm') and host.expected_commit.lower()!=COMMIT: raise ValueError('historical v2 screen must use original backend; new backend is a separate paired validation branch')
+    if p['stage'] in ('screen','v4-screen','v4-combination-screen','final','final-confirm') and host.expected_commit.lower()!=COMMIT: raise ValueError('historical v2 screen must use original backend; new backend is a separate paired validation branch')
     if retry_failed and not resume: raise ValueError('retry-failed requires resume')
     with HostLock(Path(host.v2_root)/'data'/'state'/'qwen4-v3.lock'), Awake():
         host.assert_exclusive(); version,helptext=inspect_backend(host)
+        if p['stage'] in ('v4-screen','v4-combination-screen'):
+            caps=p.get('evidence',{}).get('capabilities',{})
+            if caps.get('backend_help_sha256')!=text_sha(helptext) or caps.get('backend_version')!=version.strip():
+                raise ValueError('v4 capability probe is stale or belongs to a different backend build; rerun v4-probe')
+            if caps.get('capabilities_sha256')!=p.get('evidence',{}).get('capabilities_sha256'):
+                raise ValueError('v4 capability record hash mismatch')
         # Avoid consuming the GPU while v2 active, including during long hash scan.
         printlog('Hashing backend, libraries and both model shards; no model inference started.')
-        prov=provenance(host,version,helptext); fingerprint=prov['provenance_sha256']; host.assert_exclusive()
+        prov=provenance(host,version,helptext); fingerprint=prov['provenance_sha256']
+        if p['stage']=='v4-combination-screen' and fingerprint!=p.get('evidence',{}).get('source_provenance_sha256'):
+            raise ValueError('combination-screen provenance does not match the source one-factor run; rebuild it from the same backend, model, code and driver state')
+        host.assert_exclusive()
         if run_dir.exists():
             if not resume: raise FileExistsError('run already exists; use --resume after inspecting state')
             oldp,meta,oldprov,_=read_run(run_dir,verify_artifacts=True)
@@ -141,7 +150,7 @@ def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow
                 folder=run_dir/'cases'/c['id']/f'attempt-{len(a)+1:04d}'
                 state['current']={'id':c['id'],'workload':c['workload'],'attempt':str(folder),'started':utc()}; checkpoint()
                 printlog(f'[{i}/{len(p["cases"])}] {c["id"]} | {c["workload"]} | {c["profile"]}')
-                result=execute_case(host,c,helptext,folder,fingerprint,timeout,allow_mtp3=p['stage'] in ('final','final-confirm') and p['evidence'].get('allow_mtp3') is True)
+                result=execute_case(host,c,helptext,folder,fingerprint,timeout,allow_mtp3=p['stage'] in ('final','final-confirm','v4-screen','v4-combination-screen','validate') and p['evidence'].get('allow_mtp3') is True)
                 state['completed'].append({'id':c['id'],'status':result['status'],'reused':False}); state['current']=None; checkpoint()
                 printlog(f'{c["id"]}: {result["status"]}'+(' — '+result['error'] if result['error'] else ''))
                 if result['status']=='FAILED': raise RuntimeError('technical failure; matrix stopped, evidence retained')

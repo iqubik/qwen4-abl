@@ -15,6 +15,10 @@ from v3_fixture import BUG,POLICY
 FLAGS='--model --alias --host --port --no-webui --jinja --no-context-shift --fit-ctx --api-key-file --slot-save-path --ctx-size --parallel --fit --fit-target --load-mode --lazy-mode --cache-type-k --cache-type-v --flash-attn --batch-size --ubatch-size --threads --threads-batch --spec-type --spec-draft-n-max --moe-cache-mib --verbose --metrics'
 
 
+class RequestError(ValueError):
+    """A malformed or unsupported request that should receive HTTP 400."""
+
+
 def template(body):
     return 'TOOLS:'+json.dumps(body.get('tools',[]),sort_keys=True)+'\n'+''.join(x['role']+':'+(x.get('content') or '')+'\n'+json.dumps(x.get('tool_calls',[]),sort_keys=True)+'\n' for x in body['messages'])+'assistant:'
 
@@ -32,6 +36,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def reply(self,obj,status=200):
         b=json.dumps(obj).encode(); self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b)
+    def request_body(self):
+        try:
+            length=int(self.headers.get('Content-Length',''))
+            if length<0 or length>8*1024*1024: raise ValueError('invalid request size')
+            value=json.loads(self.rfile.read(length))
+        except (ValueError,TypeError,UnicodeDecodeError,json.JSONDecodeError):
+            raise RequestError('request body must be valid JSON')
+        if not isinstance(value,dict): raise RequestError('request body must be a JSON object')
+        return value
+    @staticmethod
+    def validate_messages(body):
+        messages=body.get('messages')
+        if not isinstance(messages,list) or not messages: raise RequestError('messages must be a non-empty array')
+        for index,message in enumerate(messages):
+            if not isinstance(message,dict) or not isinstance(message.get('role'),str) or not message.get('role'):
+                raise RequestError(f'messages[{index}].role must be a non-empty string')
+            content=message.get('content')
+            if content is not None and not isinstance(content,str):
+                raise RequestError(f'messages[{index}].content must be a string or null')
+        if not isinstance(messages[0].get('content'),str): raise RequestError('messages[0].content must be a string')
+        return messages
+    @staticmethod
+    def validate_tools(body):
+        tools=body.get('tools',[])
+        if not isinstance(tools,list): raise RequestError('tools must be an array')
+        for index,tool in enumerate(tools):
+            function=tool.get('function') if isinstance(tool,dict) else None
+            if (not isinstance(tool,dict) or tool.get('type')!='function' or not isinstance(function,dict)
+                    or not isinstance(function.get('name'),str) or not function.get('name')
+                    or ('parameters' in function and not isinstance(function['parameters'],dict))):
+                raise RequestError(f'tools[{index}] must be a supported function tool')
+        return tools
+    @staticmethod
+    def validate_quality_case(messages,body):
+        start='BEGIN REGISTRY\n'; end='\nEND REGISTRY'
+        first=messages[0]['content']
+        last=messages[-1].get('content') or ''
+        conversation='\n'.join(message.get('content') or '' for message in messages)
+        if start not in first:
+            raise RequestError('unsupported text request: expected a supported smoke, tool, performance, or Quality Lab scenario')
+        registry_and_suffix=first.split(start,1)[1]
+        if end not in registry_and_suffix or 'END REGISTRY' not in conversation:
+            raise RequestError('Quality Lab request must contain a complete BEGIN REGISTRY / END REGISTRY block')
+        registry=registry_and_suffix.split(end,1)[0]
+        records=registry.count('\n')+1 if registry else 0
+        if records<300: raise RequestError('Quality Lab registry must contain at least 300 records')
+        if records>100000: raise RequestError('Quality Lab registry exceeds the 100000-record mock limit')
+        seed=body.get('seed')
+        if isinstance(seed,bool) or not isinstance(seed,int):
+            raise RequestError('Quality Lab request requires an integer seed')
+        try:
+            _,oracle=build(seed,records)
+        except (ValueError,TypeError,OverflowError) as exc:
+            raise RequestError(f'unsupported Quality Lab seed or registry: {exc}')
+        suffix=last.split('END REGISTRY\n',1)[-1]
+        keys=[key for key in oracle['expected'] if re.search(r'(?m)^'+re.escape(key)+r':',suffix)]
+        return oracle,keys
     def do_GET(self):
         if self.headers.get('Authorization')!='Bearer '+self.server.key: return self.reply({'error':'auth'},401)
         if self.path=='/health': return self.reply({'status':'ok'})
@@ -42,19 +103,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.reply({},404)
     def do_POST(self):
         if self.headers.get('Authorization')!='Bearer '+self.server.key: return self.reply({'error':'auth'},401)
-        body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if self.path=='/apply-template': return self.reply({'prompt':template(body)})
-        if self.path=='/tokenize': return self.reply({'tokens':tokens(body['content'])})
-        if self.path=='/slots/0?action=erase':
-            n=len(self.server.previous); self.server.previous=[]; return self.reply({'id_slot':0,'n_erased':n})
-        if self.path!='/v1/chat/completions': return self.reply({},404)
-        messages=body['messages']; first=messages[0]['content']; last=messages[-1]['content']; ts=tokens(template(body)); n=len(ts)
-        cache=common_prefix(self.server.previous,ts) if body['cache_prompt'] else 0; self.server.previous=ts
+        if self.path not in ('/apply-template','/tokenize','/slots/0?action=erase','/v1/chat/completions'):
+            return self.reply({'error':{'message':'unsupported endpoint','type':'invalid_request_error'}},404)
+        try:
+            body=self.request_body()
+            if self.path=='/apply-template':
+                self.validate_messages(body)
+                return self.reply({'prompt':template(body)})
+            if self.path=='/tokenize':
+                if not isinstance(body.get('content'),str): raise RequestError('content must be a string')
+                return self.reply({'tokens':tokens(body['content'])})
+            if self.path=='/slots/0?action=erase':
+                n=len(self.server.previous); self.server.previous=[]; return self.reply({'id_slot':0,'n_erased':n})
+            messages=self.validate_messages(body)
+            if not isinstance(body.get('cache_prompt'),bool): raise RequestError('cache_prompt must be a boolean')
+            tools=self.validate_tools(body)
+            first=messages[0]['content']; last=messages[-1].get('content') or ''
+            scenario=''
+            oracle=None; quality_keys=[]
+            if first=='Reply with OK.': scenario='smoke'
+            elif 'Analyze these modules and propose ten architectural improvements' in first: scenario='performance'
+            elif 'FINAL_LONG_DECODE:' in last: scenario='long-decode'
+            elif tools: scenario='tools'
+            else:
+                scenario='quality'
+                oracle,quality_keys=self.validate_quality_case(messages,body)
+            ts=tokens(template(body)); n=len(ts)
+            cache=common_prefix(self.server.previous,ts) if body['cache_prompt'] else 0
+        except RequestError as exc:
+            return self.reply({'error':{'message':str(exc),'type':'invalid_request_error'}},400)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            return self.reply({'error':{'message':'mock backend failed to validate the request','type':'server_error'}},500)
+        # Do not mutate cache/backend state until the complete supported scenario
+        # structure has been checked and any deterministic Quality Lab oracle built.
+        self.server.previous=ts
         calls=[]; finish='stop'; completion=16; text=''
-        if first=='Reply with OK.': text='OK'; completion=1
-        elif 'Analyze these modules and propose ten architectural improvements' in first: text='Synthetic response'; completion=192; finish='length'
-        elif 'FINAL_LONG_DECODE:' in last: text='Synthetic long decode'; completion=1536; finish='length'
-        elif body.get('tools'):
+        if scenario=='smoke': text='OK'; completion=1
+        elif scenario=='performance': text='Synthetic response'; completion=192; finish='length'
+        elif scenario=='long-decode': text='Synthetic long decode'; completion=1536; finish='length'
+        elif scenario=='tools':
             nt=len([m for m in messages if m['role']=='tool'])
             if nt==0: calls=[tc(0,'read_file',{'path':'src/policy.py'}),tc(1,'read_file',{'path':'docs/contract.md'})]; calls[1]['id']='call-doc'
             elif nt==2: calls=[tc(0,'replace_return',{'path':'src/policy.py','old_expression':BUG,'new_expression':POLICY})]
@@ -63,10 +152,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if calls: finish='tool_calls'
         else:
             # Test double deliberately uses deterministic oracle, not model inference.
-            records=first.split('BEGIN REGISTRY\n',1)[1].split('\nEND REGISTRY',1)[0].count('\n')+1
-            _,oracle=build(body['seed'],records); suffix=last.split('END REGISTRY\n',1)[-1]
-            keys=[k for k in oracle['expected'] if re.search(r'(?m)^'+re.escape(k)+r':',suffix)]
-            text=json.dumps({k:oracle['expected'][k] for k in keys})
+            text=json.dumps({key:oracle['expected'][key] for key in quality_keys})
         events=[]
         if calls:
             # Realistic split arguments and multiple tool calls in a single turn.

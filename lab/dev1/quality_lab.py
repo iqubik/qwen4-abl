@@ -160,17 +160,25 @@ def main():
     g=sub.add_parser('generate'); g.add_argument('--out',type=Path,required=True); g.add_argument('--records',type=int,default=2300); g.add_argument('--seed',type=int,action='append')
     s=sub.add_parser('score'); s.add_argument('manifest',type=Path); s.add_argument('response',type=Path); s.add_argument('--api-response',action='store_true'); s.add_argument('--out',type=Path)
     a=p.parse_args()
-    if a.cmd=='generate':
-        a.out.mkdir(parents=True,exist_ok=True)
-        for seed in a.seed or DEFAULT_SEEDS:
-            prompt,m=build(seed,a.records); folder=a.out/f'seed-{seed}'; folder.mkdir(exist_ok=True)
-            (folder/'prompt.txt').write_bytes(prompt.encode('utf-8')); dump(folder/'expected.json',m)
-            print(f'{folder}: {m["prompt_chars"]} characters; {len(m["expected"])} answers; tokens unmeasured')
-    else:
-        m=json.loads(a.manifest.read_text(encoding='utf-8-sig')); raw=a.response.read_text(encoding='utf-8-sig')
-        result=score_response(m,json.loads(raw)) if a.api_response else score(m,raw)
-        if a.out: dump(a.out,result)
-        print(json.dumps(result,ensure_ascii=False,indent=2))
-        raise SystemExit(0 if result.get('quality_gate_passed',result['passed']) else 1)
+    try:
+        if a.cmd=='generate':
+            if a.records<300: p.error('--records must be at least 300')
+            a.out.mkdir(parents=True,exist_ok=True)
+            for seed in a.seed or DEFAULT_SEEDS:
+                prompt,m=build(seed,a.records); folder=a.out/f'seed-{seed}'; folder.mkdir(exist_ok=True)
+                (folder/'prompt.txt').write_bytes(prompt.encode('utf-8')); dump(folder/'expected.json',m)
+                print(f'{folder}: {m["prompt_chars"]} characters; {len(m["expected"])} answers; tokens unmeasured')
+        else:
+            for label,path in (('manifest',a.manifest),('response',a.response)):
+                if not path.is_file(): p.error(f'{label} file does not exist or is not a file: {path}')
+            m=json.loads(a.manifest.read_text(encoding='utf-8-sig')); raw=a.response.read_text(encoding='utf-8-sig')
+            result=score_response(m,json.loads(raw)) if a.api_response else score(m,raw)
+            if a.out: dump(a.out,result)
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            raise SystemExit(0 if result.get('quality_gate_passed',result['passed']) else 1)
+    except SystemExit:
+        raise
+    except (OSError,ValueError,TypeError,KeyError,IndexError,json.JSONDecodeError) as exc:
+        p.error(f'Quality Lab could not process the request: {exc}')
 
 if __name__=='__main__': main()

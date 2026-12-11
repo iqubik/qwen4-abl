@@ -28,6 +28,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\core\common.ps1')
+. (Join-Path $PSScriptRoot 'benchmark-timing.ps1')
 
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
@@ -206,44 +207,32 @@ function Add-QwenSummary {
     $script:SummaryRows | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $summaryJson -Encoding UTF8
 }
 
-function Get-QwenTimingState {
-    param([string]$LogPath)
-    $tail = @(Get-Content -LiteralPath $LogPath -Tail 1000 -ErrorAction Stop)
-    $promptLinesFound = New-Object System.Collections.ArrayList
-    $evalLinesFound = New-Object System.Collections.ArrayList
-    $lastPromptIndex = -1; $lastEvalIndex = -1
-    for ($i = 0; $i -lt $tail.Count; $i++) {
-        if ($tail[$i] -match 'prompt eval time\s*=') {
-            $null = $promptLinesFound.Add([pscustomobject]@{ Index = $i; Line = [string]$tail[$i] })
-            $lastPromptIndex = $i
-        } elseif ($tail[$i] -match '\beval time\s*=') {
-            $null = $evalLinesFound.Add([pscustomobject]@{ Index = $i; Line = [string]$tail[$i] })
-            $lastEvalIndex = $i
-        }
+function Assert-QwenCaptureSource {
+    param(
+        [int]$ExpectedPid,
+        [long]$ExpectedProcessStartTicks,
+        [string]$ExpectedLogPath,
+        [long]$ExpectedLogCreationTicks,
+        $Cursor
+    )
+    $currentManaged = Get-QwenManagedServer
+    if (-not $currentManaged -or $currentManaged.PID -ne $ExpectedPid) {
+        throw 'The managed Qwen4 process changed while benchmark capture was active.'
     }
-    [pscustomobject]@{
-        PromptCount = $promptLinesFound.Count
-        EvalCount = $evalLinesFound.Count
-        LastPromptIndex = $lastPromptIndex
-        LastEvalIndex = $lastEvalIndex
-        LastPromptLine = if ($promptLinesFound.Count -gt 0) { $promptLinesFound[$promptLinesFound.Count - 1].Line } else { $null }
-        LastEvalLine = if ($evalLinesFound.Count -gt 0) { $evalLinesFound[$evalLinesFound.Count - 1].Line } else { $null }
+    $process = Get-Process -Id $ExpectedPid -ErrorAction Stop
+    if ($process.StartTime.ToUniversalTime().Ticks -ne $ExpectedProcessStartTicks) {
+        throw 'The Qwen4 process instance changed while benchmark capture was active.'
     }
-}
-
-function ConvertFrom-QwenTimingLine {
-    param([string]$Line)
-    if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
-    $pattern = '(?:prompt eval time|eval time)\s*=\s*(?<ms>[0-9]+(?:\.[0-9]+)?)\s*ms\s*/\s*(?<tokens>[0-9]+)\s*tokens\s*\(\s*(?<mspt>[0-9]+(?:\.[0-9]+)?)\s*ms per token,\s*(?<tps>[0-9]+(?:\.[0-9]+)?)\s*tokens per second'
-    $match = [regex]::Match($Line, $pattern)
-    if (-not $match.Success) { return $null }
-    $culture = [Globalization.CultureInfo]::InvariantCulture
-    [pscustomobject]@{
-        Milliseconds = [double]::Parse($match.Groups['ms'].Value, $culture)
-        Tokens = [int]$match.Groups['tokens'].Value
-        MillisecondsPerToken = [double]::Parse($match.Groups['mspt'].Value, $culture)
-        TokensPerSecond = [double]::Parse($match.Groups['tps'].Value, $culture)
-        RawLine = $Line
+    $currentLog = Get-QwenLatestLogPath
+    if (-not $currentLog -or -not [string]::Equals([IO.Path]::GetFullPath($currentLog), [IO.Path]::GetFullPath($ExpectedLogPath), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The server log path changed while benchmark capture was active.'
+    }
+    $item = Get-Item -LiteralPath $ExpectedLogPath -ErrorAction Stop
+    if ($item.CreationTimeUtc.Ticks -ne $ExpectedLogCreationTicks) {
+        throw 'The server log file was replaced while benchmark capture was active.'
+    }
+    if ($Cursor -and $item.Length -lt $Cursor.Offset) {
+        throw 'The server log was truncated while benchmark capture was active.'
     }
 }
 
@@ -489,14 +478,20 @@ if ($Mode -eq 'CaptureLatest') {
     }
     $logPath = Get-QwenLatestLogPath
     if (-not $logPath) { throw 'latest-log.txt does not point to an existing server log.' }
-    $state = Get-QwenTimingState -LogPath $logPath
-    if (-not $state.LastPromptLine -or -not $state.LastEvalLine) {
+    $process = Get-Process -Id $managed.PID -ErrorAction Stop
+    $processStartTicks = $process.StartTime.ToUniversalTime().Ticks
+    $logCreationTicks = (Get-Item -LiteralPath $logPath -ErrorAction Stop).CreationTimeUtc.Ticks
+    Assert-QwenCaptureSource -ExpectedPid $managed.PID -ExpectedProcessStartTicks $processStartTicks -ExpectedLogPath $logPath -ExpectedLogCreationTicks $logCreationTicks
+    $pairs = @(Get-QwenTimingPairsFromFile -LogPath $logPath)
+    if ($pairs.Count -eq 0) {
         throw 'The latest server log does not contain a complete prompt/decode timing pair yet. Use -Mode CaptureCurrent while inference is running.'
     }
+    $pair = $pairs[-1]
+    Assert-QwenCaptureSource -ExpectedPid $managed.PID -ExpectedProcessStartTicks $processStartTicks -ExpectedLogPath $logPath -ExpectedLogCreationTicks $logCreationTicks
 
     $slotContext = Get-QwenSlotContext
-    $promptTiming = ConvertFrom-QwenTimingLine -Line $state.LastPromptLine
-    $decodeTiming = ConvertFrom-QwenTimingLine -Line $state.LastEvalLine
+    $promptTiming = $pair.PromptTiming
+    $decodeTiming = $pair.DecodeTiming
     Add-QwenTelemetry -ContextSize ([int]$slotContext) -Stage 'capture-latest' | Out-Null
     $copiedLog = $null
     try { $copiedLog = Copy-QwenServerLogs -Label 'capture-latest' } catch { Write-RunLog "Could not copy the open server log; original remains at $logPath. $($_.Exception.Message)" 'WARN' }
@@ -512,6 +507,8 @@ if ($Mode -eq 'CaptureLatest') {
         PromptTargetTokens = $null
         PromptTokens = if ($promptTiming) { $promptTiming.Tokens } else { $null }
         CompletionTokens = if ($decodeTiming) { $decodeTiming.Tokens } else { $null }
+        SlotId = $pair.SlotId
+        TaskId = $pair.TaskId
         PromptMs = if ($promptTiming) { $promptTiming.Milliseconds } else { $null }
         PrefillTokensPerSec = if ($promptTiming) { $promptTiming.TokensPerSecond } else { $null }
         DecodeMs = if ($decodeTiming) { $decodeTiming.Milliseconds } else { $null }
@@ -529,7 +526,7 @@ if ($Mode -eq 'CaptureLatest') {
         Error = 'Only a final snapshot was collected; historical peak telemetry was not sampled during inference.'
     }
     Add-QwenSummary -Row $row
-    Set-Content -LiteralPath (Join-Path $runDir 'timing-lines.txt') -Value (@($state.LastPromptLine, $state.LastEvalLine) -join "`r`n") -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $runDir 'timing-lines.txt') -Value (@($pair.PromptLine, $pair.DecodeLine) -join "`r`n") -Encoding UTF8
     Save-QwenRunMetadata -RunMode $Mode -RunContexts @($slotContext)
     Write-RunLog "Captured latest completed timing pair: prompt=$($row.PromptTokens) tokens at $($row.PrefillTokensPerSec) tok/s; decode=$($row.CompletionTokens) tokens at $($row.DecodeTokensPerSec) tok/s." 'PASS'
     Write-Host "`nLatest timing pair saved to: $runDir" -ForegroundColor Green
@@ -544,39 +541,36 @@ if ($Mode -eq 'CaptureCurrent') {
     $logPath = Get-QwenLatestLogPath
     if (-not $logPath) { throw 'latest-log.txt does not point to an existing server log.' }
 
+    $process = Get-Process -Id $managed.PID -ErrorAction Stop
+    $processStartTicks = $process.StartTime.ToUniversalTime().Ticks
+    $logCreationTicks = (Get-Item -LiteralPath $logPath -ErrorAction Stop).CreationTimeUtc.Ticks
+    Assert-QwenCaptureSource -ExpectedPid $managed.PID -ExpectedProcessStartTicks $processStartTicks -ExpectedLogPath $logPath -ExpectedLogCreationTicks $logCreationTicks
+    $cursor = New-QwenTimingCursor -LogPath $logPath
     $slotContext = Get-QwenSlotContext
-    $baseline = Get-QwenTimingState -LogPath $logPath
-    $promptAlreadyLogged = ($baseline.LastPromptIndex -gt $baseline.LastEvalIndex)
-    if ($promptAlreadyLogged) {
-        $needPromptCount = $baseline.PromptCount
-        $needEvalCount = $baseline.EvalCount + 1
-        Write-RunLog 'A prompt-eval timing line is already present without its matching decode timing. Attaching to the in-flight decode.'
-    } else {
-        $needPromptCount = $baseline.PromptCount + 1
-        $needEvalCount = $baseline.EvalCount + 1
-        Write-RunLog 'Waiting for the next prompt-eval and decode timing pair from the active request.'
-    }
+    Write-RunLog 'Waiting for a complete prompt/decode pair from one slot and task.'
 
     Add-QwenTelemetry -ContextSize ([int]$slotContext) -Stage 'capture-current' | Out-Null
     $captureClock = [Diagnostics.Stopwatch]::StartNew()
-    $completed = $false
+    $capturedPair = $null
     while ($captureClock.Elapsed.TotalSeconds -lt $CaptureTimeoutSeconds) {
+        Assert-QwenCaptureSource -ExpectedPid $managed.PID -ExpectedProcessStartTicks $processStartTicks -ExpectedLogPath $logPath -ExpectedLogCreationTicks $logCreationTicks -Cursor $cursor
         Start-Sleep -Seconds $SampleIntervalSeconds
         Add-QwenTelemetry -ContextSize ([int]$slotContext) -Stage 'capture-current' | Out-Null
-        $state = Get-QwenTimingState -LogPath $logPath
-        if ($state.PromptCount -ge $needPromptCount -and $state.EvalCount -ge $needEvalCount) {
-            $completed = $true
+        Assert-QwenCaptureSource -ExpectedPid $managed.PID -ExpectedProcessStartTicks $processStartTicks -ExpectedLogPath $logPath -ExpectedLogCreationTicks $logCreationTicks -Cursor $cursor
+        $newPairs = @(Read-QwenTimingCursor -Cursor $cursor)
+        if ($newPairs.Count -gt 0) {
+            # Keep the first newly completed pair in event order, even when several
+            # requests finish between polls. Never reread a moving tail after this.
+            $capturedPair = $newPairs[0]
             break
         }
-        $proc = Get-Process -Id $managed.PID -ErrorAction SilentlyContinue
-        if (-not $proc) { throw "Managed server PID $($managed.PID) exited before timing data was written." }
     }
     $captureClock.Stop()
-    if (-not $completed) { throw "Timed out after $CaptureTimeoutSeconds seconds waiting for the active request to finish. Partial telemetry is saved in $runDir." }
+    if (-not $capturedPair) { throw "Timed out after $CaptureTimeoutSeconds seconds waiting for the active request to finish. Partial telemetry is saved in $runDir." }
 
-    $state = Get-QwenTimingState -LogPath $logPath
-    $promptTiming = ConvertFrom-QwenTimingLine -Line $state.LastPromptLine
-    $decodeTiming = ConvertFrom-QwenTimingLine -Line $state.LastEvalLine
+    Assert-QwenCaptureSource -ExpectedPid $managed.PID -ExpectedProcessStartTicks $processStartTicks -ExpectedLogPath $logPath -ExpectedLogCreationTicks $logCreationTicks -Cursor $cursor
+    $promptTiming = $capturedPair.PromptTiming
+    $decodeTiming = $capturedPair.DecodeTiming
     $finalTelemetry = Add-QwenTelemetry -ContextSize ([int]$slotContext) -Stage 'capture-current-final'
     $copiedLog = $null
     try { $copiedLog = Copy-QwenServerLogs -Label 'capture-current' } catch { Write-RunLog "Could not copy the open server log; original remains at $logPath. $($_.Exception.Message)" 'WARN' }
@@ -592,6 +586,8 @@ if ($Mode -eq 'CaptureCurrent') {
         PromptTargetTokens = $null
         PromptTokens = if ($promptTiming) { $promptTiming.Tokens } else { $null }
         CompletionTokens = if ($decodeTiming) { $decodeTiming.Tokens } else { $null }
+        SlotId = $capturedPair.SlotId
+        TaskId = $capturedPair.TaskId
         PromptMs = if ($promptTiming) { $promptTiming.Milliseconds } else { $null }
         PrefillTokensPerSec = if ($promptTiming) { $promptTiming.TokensPerSecond } else { $null }
         DecodeMs = if ($decodeTiming) { $decodeTiming.Milliseconds } else { $null }
@@ -609,7 +605,7 @@ if ($Mode -eq 'CaptureCurrent') {
         Error = $null
     }
     Add-QwenSummary -Row $row
-    $timingText = @($state.LastPromptLine, $state.LastEvalLine) -join "`r`n"
+    $timingText = @($capturedPair.PromptLine, $capturedPair.DecodeLine) -join "`r`n"
     Set-Content -LiteralPath (Join-Path $runDir 'timing-lines.txt') -Value $timingText -Encoding UTF8
     Save-QwenRunMetadata -RunMode $Mode -RunContexts @($slotContext)
     Write-RunLog "Captured current request: prompt=$($row.PromptTokens) tokens at $($row.PrefillTokensPerSec) tok/s; decode=$($row.CompletionTokens) tokens at $($row.DecodeTokensPerSec) tok/s."
@@ -691,6 +687,15 @@ foreach ($contextSize in $validContexts) {
             $promptHash = ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
         } finally { $sha.Dispose() }
 
+        $timingCursor = $null
+        $timingLogPath = [string]$serverInfo.ServerLog
+        if ($timingLogPath -and (Test-Path -LiteralPath $timingLogPath -PathType Leaf)) {
+            $timingProcess = Get-Process -Id ([int]$serverInfo.PID) -ErrorAction Stop
+            $timingLogCreationTicks = (Get-Item -LiteralPath $timingLogPath -ErrorAction Stop).CreationTimeUtc.Ticks
+            $timingCursor = New-QwenTimingCursor -LogPath $timingLogPath
+            # Matrix timing pairs must start after this request boundary. CaptureCurrent intentionally keeps pending prompts.
+            Reset-QwenTimingCursorPending -Cursor $timingCursor
+        }
         Write-RunLog "Sending benchmark prompt: target~$promptTargetTokens tokens, lines=$promptLines, max output=$MaxTokens."
         Add-QwenTelemetry -ContextSize $contextSize -Stage 'before-inference' -PromptLines $promptLines | Out-Null
         $requestResult = Invoke-QwenBenchmarkRequest -Prompt $prompt -ContextSize $contextSize -PromptLines $promptLines
@@ -708,17 +713,30 @@ foreach ($contextSize in $validContexts) {
             $decodeTps = $responseObject.timings.predicted_per_second
         }
 
-        $logPath = Get-QwenLatestLogPath
-        if ($logPath) {
-            $timingState = Get-QwenTimingState -LogPath $logPath
-            if (-not $promptMs -and $timingState.LastPromptLine) {
-                $promptTiming = ConvertFrom-QwenTimingLine -Line $timingState.LastPromptLine
-                if ($promptTiming) { $promptTokens = $promptTiming.Tokens; $promptMs = $promptTiming.Milliseconds; $prefillTps = $promptTiming.TokensPerSecond }
+        if ((-not $promptMs -or -not $decodeMs) -and $timingCursor) {
+            $timingPair = $null
+            $timingDeadline = [datetime]::UtcNow.AddSeconds([math]::Min(15, [int]$RequestTimeoutSeconds))
+            while (-not $timingPair -and [datetime]::UtcNow -lt $timingDeadline) {
+                Assert-QwenCaptureSource -ExpectedPid ([int]$serverInfo.PID) `
+                    -ExpectedProcessStartTicks $timingProcess.StartTime.ToUniversalTime().Ticks `
+                    -ExpectedLogPath $timingLogPath -ExpectedLogCreationTicks $timingLogCreationTicks `
+                    -Cursor $timingCursor
+                $timingPair = Get-QwenFirstTimingPairSinceCursor -Cursor $timingCursor
+                if (-not $timingPair) { Start-Sleep -Seconds 1 }
             }
-            if (-not $decodeMs -and $timingState.LastEvalLine) {
-                $decodeTiming = ConvertFrom-QwenTimingLine -Line $timingState.LastEvalLine
-                if ($decodeTiming) { $completionTokens = $decodeTiming.Tokens; $decodeMs = $decodeTiming.Milliseconds; $decodeTps = $decodeTiming.TokensPerSecond }
+            if (-not $timingPair) {
+                throw 'API timings were absent and no new complete timing pair appeared after this Matrix request; an older timing pair was not reused.'
             }
+            # Fallback is request-scoped: only events appended after the cursor
+            # was created for this request can supply both timing halves.
+            $promptTiming = $timingPair.PromptTiming
+            $decodeTiming = $timingPair.DecodeTiming
+            $promptTokens = $promptTiming.Tokens
+            $promptMs = $promptTiming.Milliseconds
+            $prefillTps = $promptTiming.TokensPerSecond
+            $completionTokens = $decodeTiming.Tokens
+            $decodeMs = $decodeTiming.Milliseconds
+            $decodeTps = $decodeTiming.TokensPerSecond
         }
 
         Add-QwenTelemetry -ContextSize $contextSize -Stage 'after-inference' -PromptLines $promptLines | Out-Null

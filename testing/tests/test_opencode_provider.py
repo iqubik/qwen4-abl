@@ -1,4 +1,4 @@
-import json, os, tempfile, threading, unittest
+import json, os, subprocess, sys, tempfile, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -130,6 +130,24 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(high['limit'], {'context': 32768, 'output': 8192})
         self.assertEqual(high['body']['chat_template_kwargs']['reasoning_effort'], 'high')
         self.assertEqual(len(list(self.root.glob('opencode.json.bak-*'))), 1)
+
+    def test_sync_cli_persists_config_and_second_sync_does_not_rewrite(self):
+        self.seed()
+        script = Path(__file__).resolve().parents[2] / 'integrations' / 'opencode' / 'sync_opencode.py'
+        command = [sys.executable, '-B', str(script), '--config', str(self.config),
+                   '--port', str(self.server.port), '--key-file', str(self.key), '--no-backup']
+        first = subprocess.run(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, encoding='utf-8', errors='replace', check=False)
+        self.assertEqual(first.returncode, 0, first.stdout)
+        self.assertIn('[changed]', first.stdout)
+        first_bytes = self.config.read_bytes()
+        first_mtime = self.config.stat().st_mtime_ns
+        second = subprocess.run(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding='utf-8', errors='replace', check=False)
+        self.assertEqual(second.returncode, 0, second.stdout)
+        self.assertIn('[up to date]', second.stdout)
+        self.assertEqual(self.config.read_bytes(), first_bytes)
+        self.assertEqual(self.config.stat().st_mtime_ns, first_mtime)
 
     def test_check_does_not_write(self):
         self.seed()

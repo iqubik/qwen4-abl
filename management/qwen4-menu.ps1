@@ -8,8 +8,15 @@ param(
 # Qwen4 local lab dispatcher. PowerShell 5.1 compatible; no external modules.
 $ErrorActionPreference = 'Stop'
 $script:Root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$script:Version = '1.2.4'
+$script:ProjectTemp = Join-Path $script:Root 'tmp\runtime'
+New-Item -ItemType Directory -Force -Path $script:ProjectTemp | Out-Null
+$env:QWEN_PROJECT_TEMP = $script:ProjectTemp
+$env:TEMP = $script:ProjectTemp
+$env:TMP = $script:ProjectTemp
+$env:TMPDIR = $script:ProjectTemp
+$script:Version = '1.2.5'
 $script:Advanced = $false
+. (Join-Path $PSScriptRoot '..\core\child_process.ps1')
 
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -360,6 +367,8 @@ function Get-EntryCatalog {
         @{ Id='analyze-matrix'; File='optimization/analyze_matrix.py'; Title='Анализ исторических результатов матрицы'; Group='ОПТИМИЗАЦИЯ'; Description='Offline screening; не запускает inference.'; Kind='AnalyzeMatrix'; Risk='ReadOnly'; Aliases=@('analyze','screening') },
         @{ Id='mock-server'; File='testing/harness/mock_server.py'; Title='Mock backend (только тестовый HTTP/SSE сервер)'; Group='ТЕСТИРОВАНИЕ'; Description='Синтетический сервер для проверки runner; не загружает модель и не измеряет GPU.'; Kind='MockServer'; Risk='MockServer'; Aliases=@('mock','mock-server','fake-backend') },
         @{ Id='opencode-sync'; File='integrations/opencode/sync_opencode.py'; Title='OpenCode: синхронизировать актуальную модель'; Group='ИНТЕГРАЦИИ / OPENCODE'; Description='Рабочий provider qwen4-abl: sync, check и verify по данным живого сервера.'; Kind='OpenCodeSync'; Risk='ConfigMutation'; Aliases=@('opencode','opencode-sync','sync-opencode','open-code-sync') },
+        @{ Id='hf-model-download'; File='tools/model_download/hf_model.py'; Title='Hugging Face: менеджер CLI и загрузка моделей'; Group='МОДЕЛИ / HUGGING FACE'; Description='Обнаружение system/project HF, install/reinstall/uninstall, dry-run и загрузка GGUF в LM Studio.'; Kind='HFDownload'; Risk='LongRunning'; Aliases=@('hf','huggingface','download-model','model-download') },
+        @{ Id='testgate'; File='testgate.bat'; Title='TestGate: Python tests + Menu SelfTest'; Group='ТЕСТИРОВАНИЕ'; Description='Полный локальный набор тестов и проверка PowerShell-меню; без запуска модели.'; Kind='TestGate'; Risk='LongRunning'; Aliases=@('test','tests','testgate') },
         @{ Id='capture-diff'; File='tools/project_transfer/capture_worktree_diff.py'; Title='Собрать diff.zip для передачи изменений'; Group='ПЕРЕДАЧА ПРОЕКТА'; Description='Git diff HEAD: staged, unstaged, новые файлы, бинарные изменения и дерево проекта; локальные данные исключены.'; Kind='ProjectTransfer'; Risk='ReadOnly'; Aliases=@('diff','diff.zip','capture-diff'); Order=1 },
         @{ Id='package-source'; File='tools/project_transfer/package_source_zip.py'; Title='Собрать source_дата-время.zip'; Group='ПЕРЕДАЧА ПРОЕКТА'; Description='Чистый снимок исходников с SHA256-манифестом и деревом; runtime, логи и секреты исключены.'; Kind='ProjectTransfer'; Risk='ReadOnly'; Aliases=@('source','source-zip','package-source'); Order=2 }
     )
@@ -376,7 +385,7 @@ function Get-EntryCatalog {
     }
 
     # Discover future PowerShell entry points, but never expose shared helpers or data files.
-    $excludedNames = @('common.ps1','lifecycle.ps1','qwen4-menu.ps1')
+    $excludedNames = @('common.ps1','lifecycle.ps1','qwen4-menu.ps1','benchmark-timing.ps1')
     $excludedDirectoryNames = @('.git','.venv','__pycache__','logs','benchmarks','runs','corpora','tests','test','core','config','data','archive','tmp')
     $knownPaths = @($entries | ForEach-Object { [IO.Path]::GetFullPath((Join-Path $script:Root $_.File)) })
     $files = @(Get-ChildItem -LiteralPath $script:Root -Filter '*.ps1' -File -Recurse -ErrorAction SilentlyContinue)
@@ -575,7 +584,8 @@ function Invoke-PowerShellEntry {
     }
 
     # Run every PowerShell entry point in a child process: several legacy scripts use `exit`,
-    # which would otherwise close this menu's own PowerShell session.
+    # which would otherwise close this menu's own PowerShell session. Capture the complete
+    # combined child output into a per-run project log while keeping live console output.
     $currentProcess = Get-Process -Id $PID -ErrorAction Stop
     $psExe = $currentProcess.Path
     if (-not $psExe -or -not (Test-Path -LiteralPath $psExe -PathType Leaf)) {
@@ -598,16 +608,16 @@ function Invoke-PowerShellEntry {
         }
     }
     $argumentLine = ($native -join ' ')
+    $logDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
+    New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
+    $logStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $childLog = Join-Path $logDirectory ($logStamp + '.powershell.log')
     Write-Host ''
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (ConvertTo-NativeArgument -Value $psExe) + ' ' + $argumentLine) -ForegroundColor DarkGray
     Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
-    # Do NOT use Start-Process -Wait: PowerShell waits for the whole child process tree,
-    # so a script that starts llama-server would block the menu until that server stops.
-    $process = Start-Process -FilePath $psExe -ArgumentList $argumentLine -WorkingDirectory $script:Root -NoNewWindow -PassThru
-    [void]$process.WaitForExit()
-    $exitCode = $process.ExitCode
-    $process.Dispose()
+    $exitCode = Invoke-LoggedNativeCommand -Executable $psExe -Arguments $native -LogPath $childLog -CommandLabel "$psExe $argumentLine"
+    Write-Host ('  stdout/stderr: ' + $childLog) -ForegroundColor DarkGray
     if ($exitCode -ne 0) {
         Write-Host ('Скрипт завершился с кодом ' + $exitCode) -ForegroundColor Red
     } else {
@@ -618,12 +628,22 @@ function Invoke-PowerShellEntry {
 }
 
 function Get-PythonCommand {
-    $py = Get-Command 'py.exe' -ErrorAction SilentlyContinue
-    if ($py) { return [pscustomobject]@{ Exe=$py.Source; Prefix=@('-3','-B') } }
-    $python = Get-Command 'python.exe' -ErrorAction SilentlyContinue
-    if (-not $python) { $python = Get-Command 'python' -ErrorAction SilentlyContinue }
-    if ($python) { return [pscustomobject]@{ Exe=$python.Source; Prefix=@('-B') } }
-    throw 'Python не найден. Установите Python 3.10+ и добавьте py.exe или python.exe в PATH.'
+    # The repository always uses its own embedded CPython. A machine-wide
+    # Python/py.exe may exist, but is deliberately neither detected nor used.
+    $python = Join-Path $script:Root 'core\python313\python.exe'
+    if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+        throw ('Embedded Python не найден: ' + $python + '. Проверьте содержимое core\python313.')
+    }
+    $probe = & $python -B -c "import sys; print('%d.%d.%d|%d|%d|%d' % (sys.version_info[0],sys.version_info[1],sys.version_info[2],sys.flags.dont_write_bytecode,sys.flags.isolated,int('site' in sys.modules)))" 2>&1
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        throw ('Embedded Python не прошёл запуск: ' + ($probe -join ' '))
+    }
+    $runtimeState = (($probe | Select-Object -Last 1) -as [string]).Trim()
+    if ($runtimeState -ne '3.13.3|1|1|0') {
+        throw ('Embedded Python имеет неожиданный режим. Ожидалось 3.13.3|-B|isolated|site-startup-disabled; получено: ' + $runtimeState)
+    }
+    return [pscustomobject]@{ Exe=$python; Prefix=@('-B'); Version='3.13.3' }
 }
 
 function Format-NativeCommand {
@@ -644,9 +664,32 @@ function Invoke-PythonScript {
     param([string]$Path, [string[]]$Arguments = @(), [int[]]$AllowedExitCodes = @(0))
     $python = Get-PythonCommand
     $all = @($python.Prefix) + @($Path) + @($Arguments)
-    & $python.Exe @all
-    $code = $LASTEXITCODE
+    $logDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
+    New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
+    $logStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $outputLog = Join-Path $logDirectory ($logStamp + '.stdout.log')
+    $code = Invoke-LoggedNativeCommand -Executable $python.Exe -Arguments $all -LogPath $outputLog `
+        -CommandLabel (Format-NativeCommand -Executable $python.Exe -Arguments $all)
+    Write-Host ('  stdout/stderr: ' + $outputLog) -ForegroundColor DarkGray
     if ($null -ne $code -and $code -ne 0 -and $AllowedExitCodes -notcontains [int]$code) { Write-Host ('Python завершился с кодом ' + $code) -ForegroundColor Red }
+}
+
+function Invoke-PythonCapture {
+    param([string]$Path, [string[]]$Arguments = @())
+    $python = Get-PythonCommand
+    $all = @($python.Prefix) + @($Path) + @($Arguments)
+    $logDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
+    New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
+    $logStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $outputLog = Join-Path $logDirectory ($logStamp + '.stdout.log')
+    "COMMAND: $(Format-NativeCommand -Executable $python.Exe -Arguments $all)`r`nSTARTED: $((Get-Date).ToString('o'))" |
+        Set-Content -LiteralPath $outputLog -Encoding UTF8
+    $output = @(& $python.Exe @all 2>&1)
+    $code = $LASTEXITCODE
+    if ($output.Count -gt 0) { Add-Content -LiteralPath $outputLog -Value $output -Encoding UTF8 }
+    Add-Content -LiteralPath $outputLog -Value "`r`nEXIT_CODE: $code" -Encoding UTF8
+    Write-Host ('  stdout/stderr: ' + $outputLog) -ForegroundColor DarkGray
+    return [pscustomobject]@{ Output=$output; ExitCode=$code; LogPath=$outputLog }
 }
 
 function Read-OutputPath {
@@ -654,6 +697,203 @@ function Read-OutputPath {
     $value = Read-RequiredText -Prompt $Prompt -Default $Default -PathCompletion
     if ([string]::IsNullOrWhiteSpace($value)) { return '' }
     return [Environment]::ExpandEnvironmentVariables($value)
+}
+
+function Invoke-V4PreparationWizard {
+    param([string]$ScriptPath, [string]$V3Directory)
+
+    $hostPath = Join-Path $V3Directory 'host.json'
+    $projectRoot = Split-Path -Parent (Split-Path -Parent $V3Directory)
+    $plansDirectory = Join-Path $V3Directory 'plans'
+    $probeDirectory = Join-Path $V3Directory 'capabilities'
+    New-Item -ItemType Directory -Force -Path $plansDirectory,$probeDirectory | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+    Write-Host ''
+    Write-Host '  QWEN4 ADAPTIVE V4 — ПОШАГОВАЯ ПОДГОТОВКА' -ForegroundColor Cyan
+    Write-Host '  Этот мастер создаёт локальную конфигурацию, проверяет backend и строит план.' -ForegroundColor DarkGray
+    Write-Host '  Сам по себе мастер НЕ загружает модель и НЕ запускает инференс до отдельного подтверждения EXECUTE.' -ForegroundColor Green
+
+    # Step 1: host.json is a local machine-path description, not a secret store.
+    Write-Host ''
+    Write-Host '  ШАГ 1/3 — host.json: локальные пути машины' -ForegroundColor Cyan
+    Write-Host '  В файле находятся путь к llama-server.exe, два GGUF shard, CUDA vendor, корень проекта, порты и GPU index.' -ForegroundColor DarkGray
+    Write-Host '  API-ключей и других секретов в host.json нет. Новый файл строится из config\qwen4.psd1.' -ForegroundColor DarkGray
+
+    $needCreateHost = $false
+    if (Test-Path -LiteralPath $hostPath -PathType Leaf) {
+        try { $hostData = Get-Content -LiteralPath $hostPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { $hostData = $null }
+        if ($null -eq $hostData) {
+            Write-Host ('  Существующий host.json не читается как JSON: ' + $hostPath) -ForegroundColor Yellow
+            if (-not (Read-YesNo -Prompt 'Сохранить его backup и создать новый из config?' -Default $false)) { return }
+            $needCreateHost = $true
+        } else {
+            Write-Host '  Найден существующий host.json:' -ForegroundColor Green
+            Write-Host ('    Backend: ' + $hostData.server) -ForegroundColor DarkGray
+            Write-Host ('    Shard 1: ' + $hostData.shard1) -ForegroundColor DarkGray
+            Write-Host ('    Shard 2: ' + $hostData.shard2) -ForegroundColor DarkGray
+            Write-Host ('    CUDA vendor: ' + $hostData.vendor) -ForegroundColor DarkGray
+            Write-Host ('    Project root: ' + $hostData.v2_root) -ForegroundColor DarkGray
+            Write-Host ('    Lab port / protected port: {0} / {1}; GPU index: {2}' -f $hostData.port,$hostData.guard_port,$hostData.gpu_index) -ForegroundColor DarkGray
+            if (-not (Read-YesNo -Prompt 'Использовать существующий host.json? Выбирайте N, если меняли backend или каталог модели.' -Default $true)) {
+                $needCreateHost = $true
+            }
+        }
+    } else {
+        $needCreateHost = $true
+    }
+
+    if ($needCreateHost) {
+        if (Test-Path -LiteralPath $hostPath -PathType Leaf) {
+            $backup = $hostPath + '.backup-' + $stamp
+            Move-Item -LiteralPath $hostPath -Destination $backup
+            Write-Host ('  Старый host.json сохранён: ' + $backup) -ForegroundColor Yellow
+        }
+        Write-Host '  Создаю host.json из текущего config/qwen4.psd1...' -ForegroundColor Cyan
+        Invoke-PythonScript -Path $ScriptPath -Arguments @('make-host','--out',$hostPath)
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $hostPath -PathType Leaf)) {
+            throw 'Не удалось создать host.json. Старый файл, если был, сохранён в backup.'
+        }
+        $hostData = Get-Content -LiteralPath $hostPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        Write-Host '  Новый host.json создан. Проверьте показанные пути:' -ForegroundColor Green
+        Write-Host ('    Backend: ' + $hostData.server) -ForegroundColor DarkGray
+        Write-Host ('    Shard 1: ' + $hostData.shard1) -ForegroundColor DarkGray
+        Write-Host ('    Shard 2: ' + $hostData.shard2) -ForegroundColor DarkGray
+        Write-Host ('    CUDA vendor: ' + $hostData.vendor) -ForegroundColor DarkGray
+        if (-not (Read-YesNo -Prompt 'Пути соответствуют вашей установленной LM Studio и модели?' -Default $true)) {
+            Write-Host 'Остановлено. Исправьте config/qwen4.psd1 или host.json и запустите мастер снова.' -ForegroundColor Yellow
+            return
+        }
+    }
+
+    $hostProjectRoot = [string]$hostData.v2_root
+    if (-not [string]::IsNullOrWhiteSpace($hostProjectRoot)) {
+        try {
+            $expectedRoot = [IO.Path]::GetFullPath($projectRoot).TrimEnd('\','/')
+            $actualRoot = [IO.Path]::GetFullPath($hostProjectRoot).TrimEnd('\','/')
+            if (-not [string]::Equals($expectedRoot,$actualRoot,[StringComparison]::OrdinalIgnoreCase)) {
+                Write-Host ('  host.json указывает на другой project root: ' + $actualRoot) -ForegroundColor Red
+                Write-Host ('  Текущий проект: ' + $expectedRoot) -ForegroundColor DarkGray
+                Write-Host '  Откажусь запускать probe с чужим root, чтобы не перепутать PID/lock scope.' -ForegroundColor Yellow
+                return
+            }
+        } catch { throw ('Не удалось нормализовать project root из host.json: ' + $_.Exception.Message) }
+    }
+
+    $missing = @()
+    $requiredPaths = @(
+        [pscustomobject]@{ Name='server'; Path=[string]$hostData.server },
+        [pscustomobject]@{ Name='shard1'; Path=[string]$hostData.shard1 },
+        [pscustomobject]@{ Name='shard2'; Path=[string]$hostData.shard2 },
+        [pscustomobject]@{ Name='vendor'; Path=[string]$hostData.vendor },
+        [pscustomobject]@{ Name='v2_root'; Path=[string]$hostData.v2_root }
+    )
+    foreach ($item in $requiredPaths) {
+        if ([string]::IsNullOrWhiteSpace($item.Path) -or -not (Test-Path -LiteralPath $item.Path)) {
+            $missing += ('{0}: {1}' -f $item.Name,$item.Path)
+        }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Host '  Не найдены обязательные пути:' -ForegroundColor Red
+        foreach ($item in $missing) { Write-Host ('    ' + $item) -ForegroundColor Red }
+        Write-Host '  Probe не сможет пройти. Исправьте config/qwen4.psd1 / host.json и повторите мастер.' -ForegroundColor Yellow
+        return
+    }
+
+    # Step 2: backend capability probe; --version/--help only, no model load/inference.
+    Write-Host ''
+    Write-Host '  ШАГ 2/3 — V4 capability probe' -ForegroundColor Cyan
+    Write-Host '  Будут вызваны только llama-server.exe --version и --help.' -ForegroundColor DarkGray
+    Write-Host '  Проверяются commit 59b7165, обязательные флаги, поддержка MTP и MoE cache. GGUF веса не загружаются; инференса нет.' -ForegroundColor DarkGray
+    $capabilitiesPath = Join-Path $probeDirectory ('v4-capabilities-' + $stamp + '.json')
+    Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-probe','--host',$hostPath,'--out',$capabilitiesPath)
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $capabilitiesPath -PathType Leaf)) {
+        throw 'Capability probe завершился ошибкой. План не создан; изучите сообщение backend выше.'
+    }
+    $caps = Get-Content -LiteralPath $capabilitiesPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Write-Host ('  Backend: ' + $caps.backend_version.Trim()) -ForegroundColor Green
+    Write-Host ('  MTP depth 1: ' + $caps.features.mtp_depth_1 + '; MTP depth 3: ' + $caps.features.mtp_depth_3) -ForegroundColor DarkGray
+    Write-Host ('  MoE Expert Cache: ' + $caps.features.moe_cache) -ForegroundColor DarkGray
+    Write-Host ('  Capability record: ' + $capabilitiesPath) -ForegroundColor DarkGray
+
+    # Step 3: offline plan construction.
+    Write-Host ''
+    Write-Host '  ШАГ 3/3 — построение screening-плана' -ForegroundColor Cyan
+    Write-Host '  Это офлайн-операция: она не запускает llama-server, не использует GPU и не меняет config/qwen4.psd1.' -ForegroundColor Green
+    Write-Host '  Один случай — один холодный запрос примерно на 109421 входной токен и 192 выходных токена.' -ForegroundColor DarkGray
+    Write-Host '  Screening ранжирует параметры; он не проверяет тёплые запросы, качество и полноценный OpenCode-сеанс.' -ForegroundColor DarkGray
+
+    $maxCases = 18
+    if ($caps.features.mtp_depth_1) { $maxCases++ }
+    if ($caps.features.mtp_depth_3) { $maxCases++ }
+    if ($caps.features.moe_cache) { $maxCases += 3 }
+    if ($maxCases -gt 23) { $maxCases = 23 }
+    $budgetChoices = @('8','12','18',[string]$maxCases) | Select-Object -Unique
+    $budget = Read-RequiredText -Prompt ('Число случаев, включая контроль (доступно максимум ' + $maxCases + ')') -Default ([string]$maxCases) -Candidates $budgetChoices -Required
+    $budgetNumber = 0
+    if (-not [int]::TryParse($budget,[ref]$budgetNumber) -or $budgetNumber -lt 1 -or $budgetNumber -gt $maxCases) { throw ('Бюджет должен быть от 1 до ' + $maxCases + '.') }
+    $planPath = Join-Path $plansDirectory ('v4-screen-' + $stamp + '.json')
+    Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-plan','--capabilities',$capabilitiesPath,'--budget',[string]$budgetNumber,'--out',$planPath)
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $planPath -PathType Leaf)) { throw 'Не удалось создать V4 screening plan.' }
+    $planData = Get-Content -LiteralPath $planPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $caseCount = @($planData.cases).Count
+    Write-Host ''
+    Write-Host ('  План готов: {0} случаев из доступных {1}.' -f $caseCount,$maxCases) -ForegroundColor Green
+    Write-Host ('  Файл плана: ' + $planPath) -ForegroundColor DarkGray
+    foreach ($caseItem in $planData.cases) {
+        $profile = $caseItem.profile
+        Write-Host ('    {0,-34} B={1,-4} U={2,-4} T={3,-2} MTP={4} MoE={5} Fit={6}' -f $caseItem.id,$profile.batch,$profile.ubatch,$profile.threads,$profile.mtp,$profile.moe_cache,$profile.fit_target) -ForegroundColor DarkGray
+    }
+    $baseMinutes = [math]::Ceiling($caseCount * 13.4)
+    $highMinutes = [math]::Ceiling($baseMinutes * 1.25)
+    Write-Host ('  Ориентир длительности: {0}–{1} минут (примерно {2:N1}–{3:N1} ч). Это грубая оценка по прошлому cold-прогону Q8 U256, не гарантия.' -f $baseMinutes,$highMinutes,($baseMinutes/60.0),($highMinutes/60.0)) -ForegroundColor Yellow
+    Write-Host '  UBatch 768/1024 и MoE cache могут быть остановлены memory guard. Не обходите защиту.' -ForegroundColor Yellow
+    Write-Host '  Рабочий config остаётся Q8/Q8 U256. Ни один screening-кандидат автоматически не становится production-профилем.' -ForegroundColor DarkGray
+
+    if (-not (Read-YesNo -Prompt 'Запустить этот screening сейчас на реальном backend/GPU?' -Default $false)) {
+        Write-Host ''
+        Write-Host '  План сохранён, инференс не запускался.' -ForegroundColor Green
+        Write-Host ('  Позже откройте Dev1 Lab → run и укажите: ' + $planPath) -ForegroundColor Cyan
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+        return
+    }
+
+    $snapshot = Get-ProcessSnapshot
+    if (-not $snapshot.ProcessScanAvailable -or $snapshot.AnyServer -or $snapshot.Exclusive.Count -gt 0) {
+        throw 'Live screening запрещён: остановите управляемый llama-server на 18082, legacy matrix и другие inference/optimizer процессы. Мастер ничего не запускал.'
+    }
+    $runName = Read-RequiredText -Prompt 'Имя запуска' -Default ('v4-screen-' + $stamp)
+    if ($runName -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$') { throw 'Недопустимое имя запуска.' }
+    $timeout = Read-RequiredText -Prompt 'Таймаут одного запроса, секунд' -Default '3600' -Candidates @('3600','5400','7200')
+    Write-Host ''
+    Write-Host '  LIVE RUN: для каждого случая будет отдельно запущен и остановлен принадлежащий лаборатории backend.' -ForegroundColor Yellow
+    Write-Host '  Перед стартом проверяются protected ports, backend/model/code provenance, свободная RAM/VRAM и telemetry.' -ForegroundColor DarkGray
+    Write-Host '  Результаты и checkpoint будут в data\dev1\runs\' -ForegroundColor DarkGray
+    $phrase = Read-MenuLine -Prompt 'Для запуска введите EXECUTE' -Candidates @('EXECUTE')
+    if ($phrase -cne 'EXECUTE') { Write-Host 'Live-запуск отменён. План сохранён.' -ForegroundColor Yellow; return }
+
+    $runArgs = @('run',$planPath,'--host',$hostPath,'--run-name',$runName,'--timeout',$timeout,'--execute')
+    Write-Host ''
+    Write-Host ('  Запускаю: ' + (Format-PythonCommand -Path $ScriptPath -Arguments $runArgs)) -ForegroundColor DarkGray
+    Invoke-PythonScript -Path $ScriptPath -Arguments $runArgs
+    $runCode = $LASTEXITCODE
+    $runDirectory = Join-Path (Join-Path $V3Directory 'runs') $runName
+    if ($runCode -ne 0) {
+        Write-Host ('  Runner остановился с кодом ' + $runCode + '. Checkpoint и evidence сохранены: ' + $runDirectory) -ForegroundColor Red
+        Write-Host '  После разбора причины используйте Dev1 Lab → run с тем же plan и --resume.' -ForegroundColor Yellow
+    } else {
+        Write-Host ('  Screening завершён. Run directory: ' + $runDirectory) -ForegroundColor Green
+        if (Read-YesNo -Prompt 'Сформировать V4 JSON/Markdown report сейчас?' -Default $true) {
+            $reports = Join-Path $V3Directory 'reports'
+            New-Item -ItemType Directory -Force -Path $reports | Out-Null
+            $reportPath = Join-Path $reports ('v4-screen-' + $stamp + '.json')
+            Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-report',$runDirectory,'--out',$reportPath)
+            if ($LASTEXITCODE -eq 0) { Write-Host ('  Отчёт: ' + $reportPath) -ForegroundColor Green }
+        }
+        Write-Host '  Следующий этап — измерить комбинации победителей разных измерений и лишь затем построить ABBA validation.' -ForegroundColor Cyan
+    }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
 function Invoke-V3LabMenu {
@@ -665,6 +905,7 @@ function Invoke-V3LabMenu {
         [pscustomobject]@{ Id='final-run'; Title='Финальная приёмка 128K (автоматический отбор и контроль)' },
         [pscustomobject]@{ Id='final-status'; Title='Статус финальной приёмки' },
         [pscustomobject]@{ Id='final-bundle'; Title='Экспорт финальной приёмки в ZIP' },
+        [pscustomobject]@{ Id='v4-wizard'; Title='V4: пошаговая подготовка и запуск screening' },
         [pscustomobject]@{ Id='make-host'; Title='Создать host.json (локальные пути, без секретов)' },
         [pscustomobject]@{ Id='import-v2'; Title='Импортировать архив/каталог результатов v2' },
         [pscustomobject]@{ Id='plan-screen'; Title='Построить screening-план' },
@@ -672,6 +913,11 @@ function Invoke-V3LabMenu {
         [pscustomobject]@{ Id='plan-pilot'; Title='Построить pilot-план' },
         [pscustomobject]@{ Id='plan-validate'; Title='Построить парный validation-план' },
         [pscustomobject]@{ Id='plan-mtp'; Title='Построить отдельный MTP-план' },
+        [pscustomobject]@{ Id='v4-probe'; Title='V4: проверить возможности установленного backend (без инференса)' },
+        [pscustomobject]@{ Id='v4-plan'; Title='V4: построить адаптивную матрицу оптимизации' },
+        [pscustomobject]@{ Id='v4-combine-plan'; Title='V4: построить комбинации из измеренных победителей' },
+        [pscustomobject]@{ Id='v4-refine-plan'; Title='V4: выбрать кандидата и построить ABBA validation' },
+        [pscustomobject]@{ Id='v4-report'; Title='V4: отчёт по adaptive screening' },
         [pscustomobject]@{ Id='show-plan'; Title='Показать состав плана' },
         [pscustomobject]@{ Id='run'; Title='Запустить план (dry-run по умолчанию)' },
         [pscustomobject]@{ Id='status'; Title='Статус / checkpoint запуска' },
@@ -691,6 +937,10 @@ function Invoke-V3LabMenu {
         if ($matches.Count -eq 1) { $command = $matches[0].Id }
     }
     if (-not $command) { Write-Host 'Неоднозначная/неизвестная команда.' -ForegroundColor Yellow; return }
+    if ($command -eq 'v4-wizard') {
+        Invoke-V4PreparationWizard -ScriptPath $scriptPath -V3Directory $v3Dir
+        return
+    }
 
     $cliArgs = @($command)
     $defaultOut = Join-Path $v3Dir 'plans\new-plan.json'
@@ -773,16 +1023,46 @@ function Invoke-V3LabMenu {
             $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\mtp.json')
             $cliArgs += @('--profile',$profile,'--out',$out)
         }
+        'v4-probe' {
+            $hostConfigPath = Read-RequiredText -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -PathCompletion -Required
+            $out = Read-OutputPath -Prompt 'Файл backend-capabilities' -Default (Join-Path $v3Dir 'capabilities.json')
+            $cliArgs += @('--host',$hostConfigPath,'--out',$out)
+        }
+        'v4-plan' {
+            $caps = Read-RequiredText -Prompt 'Файл capabilities.json' -Default (Join-Path $v3Dir 'capabilities.json') -PathCompletion -Required
+            $budget = Read-RequiredText -Prompt 'Бюджет screening (число случаев включая контроль; полный план — до 23)' -Default '23' -Candidates @('8','12','18','23')
+            $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir ('plans\v4-screen-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json'))
+            $cliArgs += @('--capabilities',$caps,'--budget',$budget,'--out',$out)
+        }
+        'v4-refine-plan' {
+            $runDir = Read-RequiredText -Prompt 'Каталог завершённого v4-screen либо v4-combination-screen запуска' -PathCompletion -Required
+            $candidate = Read-RequiredText -Prompt 'Номер кандидата из top-3 отчёта' -Default '1' -Candidates @('1','2','3')
+            $out = Read-OutputPath -Prompt 'Файл validation-плана' -Default (Join-Path $v3Dir ('plans\v4-validation-' + $candidate + '.json'))
+            $cliArgs += @($runDir,'--candidate-index',$candidate,'--out',$out)
+        }
+        'v4-combine-plan' {
+            $runDir = Read-RequiredText -Prompt 'Каталог завершённого one-factor v4-screen запуска' -PathCompletion -Required
+            $budgetText = Read-RequiredText -Prompt 'Бюджет комбинаций, включая контроль' -Default '8' -Candidates @('4','6','8','12') -Required
+            $budgetValue = 0
+            if (-not [int]::TryParse($budgetText,[ref]$budgetValue) -or $budgetValue -lt 2 -or $budgetValue -gt 23) { throw 'Бюджет комбинаций должен быть от 2 до 23.' }
+            $out = Read-OutputPath -Prompt 'Файл комбинационного плана' -Default (Join-Path $v3Dir ('plans\v4-combination-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json'))
+            $cliArgs += @($runDir,'--budget',[string]$budgetValue,'--out',$out)
+        }
+        'v4-report' {
+            $runDir = Read-RequiredText -Prompt 'Каталог v4-screen или v4-combination-screen запуска' -PathCompletion -Required
+            $out = Read-OutputPath -Prompt 'JSON отчёта' -Default (Join-Path $v3Dir 'reports\v4-screen.json')
+            $cliArgs += @($runDir,'--out',$out)
+        }
         'show-plan' {
             $plan = Read-RequiredText -Prompt 'Файл плана JSON' -PathCompletion -Required
             $cliArgs += $plan
         }
         'run' {
             $plan = Read-RequiredText -Prompt 'Файл плана JSON' -PathCompletion -Required
-            $host = Read-RequiredText -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -PathCompletion -Required
+            $hostConfigPath = Read-RequiredText -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -PathCompletion -Required
             $runName = Read-RequiredText -Prompt 'Имя запуска' -Default ('menu-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
             $timeout = Read-RequiredText -Prompt 'Таймаут одного запроса, секунд' -Default '3600' -Candidates @('1800','3600','5400')
-            $cliArgs += @($plan,'--host',$host,'--run-name',$runName,'--timeout',$timeout)
+            $cliArgs += @($plan,'--host',$hostConfigPath,'--run-name',$runName,'--timeout',$timeout)
             if (Read-YesNo -Prompt 'Возобновить существующий запуск?' -Default $false) { $cliArgs += '--resume' }
             if (Read-YesNo -Prompt 'Повторить FAILED cases? Только после разбора причин.' -Default $false) { $cliArgs += '--retry-failed' }
             if (Read-YesNo -Prompt 'Выполнить LIVE inference? По умолчанию только DRY RUN.' -Default $false) {
@@ -978,6 +1258,190 @@ function Invoke-ProjectTransferEntry {
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
+function Show-HFManagerStatus {
+    param($State)
+    Write-Host ''
+    Write-Host '  СОСТОЯНИЕ HUGGING FACE' -ForegroundColor Cyan
+    $runtime = $State.embedded_runtime
+    $project = $State.project_venv
+    $model = $State.model
+
+    $runtimeMark = if ($runtime.valid) {'PASS'} else {'FAIL'}
+    Write-Host ('  Embedded Python: [{0}] {1} (CPython {2})' -f $runtimeMark,$runtime.path,$runtime.version) -ForegroundColor $(if ($runtime.valid) {'Green'} else {'Red'})
+    if (-not $runtime.valid -and $runtime.missing) {
+        Write-Host ('    Отсутствуют: ' + ($runtime.missing -join ', ')) -ForegroundColor Red
+    }
+    Write-Host ('  Project HF venv: {0} — {1}' -f $project.state,$project.path) -ForegroundColor $(if ($project.state -eq 'ready') {'Green'} else {'Yellow'})
+    if ($project.python_version) { Write-Host ('    Python: ' + $project.python_version) -ForegroundColor DarkGray }
+    if ($project.package_version) { Write-Host ('    huggingface_hub: ' + $project.package_version) -ForegroundColor DarkGray }
+    if ($project.cli) { Write-Host ('    HF entry point: ' + $project.cli.path) -ForegroundColor DarkGray }
+    if ($project.error) { Write-Host ('    Причина: ' + $project.error) -ForegroundColor Yellow }
+
+    Write-Host ('  Модель: {0}' -f $model.state) -ForegroundColor $(if ($model.state -eq 'installed') {'Green'} else {'Yellow'})
+    if ($model.target) { Write-Host ('    Каталог LM Studio: ' + $model.target) -ForegroundColor DarkGray }
+    foreach ($file in $model.files) {
+        $actual = if ($null -eq $file.actual_bytes) {'нет файла'} else { '{0:N2} GiB' -f ($file.actual_bytes / 1GB) }
+        $mark = if ($file.valid) {'PASS'} else {'CHECK'}
+        Write-Host ('    [{0}] {1}: {2} / ожидается {3:N2} GiB' -f $mark,$file.name,$actual,($file.expected_bytes / 1GB)) -ForegroundColor $(if ($file.valid) {'Green'} else {'Yellow'})
+    }
+    Write-Host ''
+    Write-Host '  HF-пакеты находятся только в .venv\hf. Системный Python и его пакеты проект не обнаруживает и не изменяет.' -ForegroundColor DarkGray
+}
+
+function Invoke-HFDownloadMenu {
+    param($Entry)
+    $scriptPath = Join-Path $script:Root $Entry.File
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'hf_model.py не найден.' }
+    $statusResult = Invoke-PythonCapture -Path $scriptPath -Arguments @('status')
+    $statusOutput = @($statusResult.Output)
+    if ($statusResult.ExitCode -ne 0) { throw ('Не удалось определить состояние Hugging Face. Лог: ' + $statusResult.LogPath) }
+    try { $status = (($statusOutput | Out-String).Trim() | ConvertFrom-Json) }
+    catch { throw ('hf_model.py вернул некорректный status JSON. Лог: ' + $statusResult.LogPath) }
+
+    $commands = @(
+        [pscustomobject]@{ Id='status'; Title='Показать состояние embedded runtime, HF venv и модели' },
+        [pscustomobject]@{ Id='install'; Title='Установить / обновить HF в .venv проекта' },
+        [pscustomobject]@{ Id='reinstall'; Title='Переустановить HF venv начисто' },
+        [pscustomobject]@{ Id='uninstall'; Title='Удалить только HF venv проекта' },
+        [pscustomobject]@{ Id='download-current'; Title='Скачать текущую Qwen4 IQ4_XS в LM Studio' },
+        [pscustomobject]@{ Id='download-custom'; Title='Скачать выбранные файлы другого HF repository' }
+    )
+    Write-Host ''
+    Write-Host '  HUGGING FACE — ИЗОЛИРОВАННЫЙ МЕНЕДЖЕР МОДЕЛЕЙ' -ForegroundColor Cyan
+    Show-HFManagerStatus -State $status
+    for ($i=0; $i -lt $commands.Count; $i++) { Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title) }
+    $raw = Read-MenuLine -Prompt 'Действие (номер/имя, Esc — назад)' -Candidates @($commands | ForEach-Object { $_.Id })
+    if ([string]::IsNullOrWhiteSpace($raw)) { return }
+    $selected = $commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
+    if (-not $selected -and $raw -match '^\d+$' -and [int]$raw -ge 1 -and [int]$raw -le $commands.Count) { $selected = $commands[[int]$raw-1] }
+    if (-not $selected) { Write-Host 'Неизвестное действие.' -ForegroundColor Yellow; return }
+
+    if ($selected.Id -eq 'status') {
+        Show-HFManagerStatus -State $status
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
+    }
+
+    if (-not $status.embedded_runtime.valid) {
+        throw 'Embedded Python неполный. Проверьте core\python313; HF venv не создавался.'
+    }
+
+    if ($selected.Id -eq 'install') {
+        Write-Host ''
+        Write-Host '  Будет создано / обновлено только .venv\hf.' -ForegroundColor Cyan
+        Write-Host '  Используется core\python313. huggingface_hub, hf_xet и их зависимости останутся внутри репозитория в .venv\hf.' -ForegroundColor DarkGray
+        Write-Host '  Системный Python, его пакеты, другие окружения, HF cache и модели не проверяются и не изменяются.' -ForegroundColor DarkGray
+        Write-Host '  При первой установке bootstrap pip будет загружен с bootstrap.pypa.io через PowerShell.' -ForegroundColor DarkGray
+        $verb = if ($status.project_venv.state -eq 'ready') {'обновить'} else {'установить'}
+        if (-not (Read-YesNo -Prompt ('Подтвердить: ' + $verb + ' проектный HF venv?') -Default $false)) { return }
+        Invoke-PythonScript -Path $scriptPath -Arguments @('install')
+        if ($LASTEXITCODE -eq 0) { Write-Host '[PASS] Изолированный HF venv готов.' -ForegroundColor Green }
+        else { Write-Host ('[FAIL] Установка завершилась с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
+    }
+
+    if ($selected.Id -eq 'reinstall') {
+        Write-Host '  Будет заменён только распознанный .venv\hf.' -ForegroundColor Yellow
+        Write-Host '  Перед установкой старое окружение переименуется в backup; при ошибке оно будет восстановлено.' -ForegroundColor DarkGray
+        Write-Host '  Скачанные модели, HF cache, embedded runtime и системный Python не затрагиваются.' -ForegroundColor DarkGray
+        $phrase = Read-MenuLine -Prompt 'Для переустановки введите REINSTALL HF VENV' -Candidates @('REINSTALL HF VENV')
+        if ($phrase -cne 'REINSTALL HF VENV') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+        Invoke-PythonScript -Path $scriptPath -Arguments @('reinstall','--yes')
+        if ($LASTEXITCODE -eq 0) { Write-Host '[PASS] HF venv переустановлен.' -ForegroundColor Green }
+        else { Write-Host ('[FAIL] Переустановка завершилась с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
+    }
+
+    if ($selected.Id -eq 'uninstall') {
+        if (-not $status.project_venv.exists) { Write-Host 'Проектный .venv\hf уже отсутствует.' -ForegroundColor Green; [void](Read-MenuLine -Prompt 'Нажмите Enter'); return }
+        Write-Host ('  Будет удалён только: ' + $status.project_venv.path) -ForegroundColor Yellow
+        Write-Host '  Не будут удалены: core\python313, системный Python, HF cache, скачанные модели и остальные файлы проекта.' -ForegroundColor DarkGray
+        $phrase = Read-MenuLine -Prompt 'Для удаления введите REMOVE HF VENV' -Candidates @('REMOVE HF VENV')
+        if ($phrase -cne 'REMOVE HF VENV') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+        Invoke-PythonScript -Path $scriptPath -Arguments @('uninstall','--yes')
+        if ($LASTEXITCODE -eq 0) { Write-Host '[PASS] Проектный HF venv удалён.' -ForegroundColor Green }
+        else { Write-Host ('[FAIL] Удаление завершилось с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
+    }
+
+    if ($status.project_venv.state -in @('invalid_directory','unsafe_symlink','invalid_runtime')) {
+        throw ('Каталог .venv\hf не прошёл проверку безопасности: ' + $status.project_venv.state + '. Автоматическое удаление запрещено; используйте диагностику.')
+    }
+    if ($status.project_venv.state -ne 'ready') {
+        Write-Host '  HF CLI ещё не готов. Сначала будет создано или восстановлено изолированное окружение .venv\hf.' -ForegroundColor Yellow
+        if (-not (Read-YesNo -Prompt 'Установить / обновить HF venv сейчас?' -Default $true)) { return }
+        Invoke-PythonScript -Path $scriptPath -Arguments @('install')
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить проектный HF venv.' }
+        $statusResult = Invoke-PythonCapture -Path $scriptPath -Arguments @('status')
+        $statusOutput = @($statusResult.Output)
+        if ($statusResult.ExitCode -ne 0) { throw ('Не удалось повторно проверить HF venv. Лог: ' + $statusResult.LogPath) }
+        $status = (($statusOutput | Out-String).Trim() | ConvertFrom-Json)
+        if ($status.project_venv.state -ne 'ready') { throw ('HF venv после установки не готов: ' + $status.project_venv.state) }
+    }
+
+    $hfArgs = @()
+    if ($selected.Id -eq 'download-current') {
+        $hfArgs = @('download-current','--dry-run','--max-workers','2')
+        Write-Host ''
+        Write-Host ('  Репозиторий: ' + 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF') -ForegroundColor DarkGray
+        Write-Host ('  Целевой каталог: ' + $status.model.target) -ForegroundColor DarkGray
+        Write-Host '  Загружаются два shard из UD-IQ4_XS; после проверки размеров они размещаются непосредственно в ModelDirectory.' -ForegroundColor DarkGray
+        if ($status.model.state -eq 'installed') {
+            Write-Host '  Оба shard уже присутствуют и имеют ожидаемые размеры.' -ForegroundColor Green
+            if (-not (Read-YesNo -Prompt 'Повторно скачать и заменить оба shard? Старые файлы будут сохранены для отката до завершения установки.' -Default $false)) { return }
+            $hfArgs += '--overwrite'
+        } elseif ($status.model.state -eq 'partial_or_invalid') {
+            Write-Host '  Найдена неполная или неверная пара shard. Без явного согласия файлы не будут заменяться.' -ForegroundColor Yellow
+            if (-not (Read-YesNo -Prompt 'Разрешить заменить найденные файлы только после полной загрузки и проверки обоих новых shard?' -Default $false)) { return }
+            $hfArgs += '--overwrite'
+        }
+    } else {
+        $repo = Read-RequiredText -Prompt 'HF repo-id (owner/repository)' -Required
+        $includeText = Read-RequiredText -Prompt 'Include patterns через ; (например UD-IQ4_XS/*.gguf;mmproj-BF16.gguf)' -Required
+        $targetDefault = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.lmstudio\models') ($repo.Split('/')[0])) ($repo.Split('/')[1])
+        $target = Read-RequiredText -Prompt 'Целевой каталог LM Studio' -Default $targetDefault -PathCompletion -Required
+        $hfArgs = @('download-custom','--repo-id',$repo,'--target',$target,'--max-workers','2','--dry-run')
+        foreach ($pattern in ($includeText -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $hfArgs += @('--include',$pattern) }
+    }
+
+    Write-Host ''
+    Write-Host '  ШАГ 1/2: Hugging Face dry-run.' -ForegroundColor Cyan
+    Write-Host '  Используется только Python из .venv\hf; глобальный hf CLI не ищется.' -ForegroundColor DarkGray
+    Write-Host '  Проверяется доступность файлов и параметры запроса. GGUF пока не скачиваются.' -ForegroundColor DarkGray
+    Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
+    if ($LASTEXITCODE -ne 0) { Write-Host 'Dry-run завершился ошибкой; загрузка не запускалась.' -ForegroundColor Red; [void](Read-MenuLine -Prompt 'Нажмите Enter'); return }
+    Write-Host ''
+    Write-Host '  ШАГ 2/2: реальная загрузка.' -ForegroundColor Yellow
+    Write-Host '  Ctrl+C может прервать загрузку; повторный запуск использует resume Hugging Face.' -ForegroundColor DarkGray
+    $confirm = Read-MenuLine -Prompt 'Для начала реальной загрузки введите DOWNLOAD' -Candidates @('DOWNLOAD')
+    if ($confirm -cne 'DOWNLOAD') { Write-Host 'Загрузка отменена.' -ForegroundColor Yellow; return }
+    $hfArgs = @($hfArgs | Where-Object { $_ -ne '--dry-run' }) + '--execute'
+    Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
+    if ($LASTEXITCODE -ne 0) { Write-Host ('Загрузчик завершился с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
+    else { Write-Host 'Загрузка завершена.' -ForegroundColor Green }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Invoke-TestGateEntry {
+    param($Entry)
+    $path = Join-Path $script:Root 'testgate.bat'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'testgate.bat не найден в корне проекта.' }
+    Write-Host ''
+    Write-Host '  TESTGATE: Python tests, затем PowerShell Menu SelfTest. Модель не запускается.' -ForegroundColor Cyan
+    if (-not (Read-YesNo -Prompt 'Запустить полный TestGate?' -Default $false)) { return }
+    $testLogDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
+    New-Item -ItemType Directory -Force -Path $testLogDirectory | Out-Null
+    $testLog = Join-Path $testLogDirectory ((Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.testgate.log')
+    $code = Invoke-LoggedNativeCommand -Executable $path -LogPath $testLog -CommandLabel $path
+    Write-Host ('  stdout/stderr: ' + $testLog) -ForegroundColor DarkGray
+    if ($code -eq 0) { Write-Host '[PASS] TestGate завершён.' -ForegroundColor Green }
+    else { Write-Host ('[FAIL] TestGate exit code: ' + $code) -ForegroundColor Red }
+    [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
 function Invoke-Entry {
     param($Entry)
     $snapshot = Get-ProcessSnapshot
@@ -994,6 +1458,8 @@ function Invoke-Entry {
         'AnalyzeMatrix' { Invoke-AnalyzeMatrix -Entry $Entry; return }
         'MockServer' { Invoke-MockServerMenu -Entry $Entry; return }
         'OpenCodeSync' { Invoke-OpenCodeSyncMenu -Entry $Entry; return }
+        'HFDownload' { Invoke-HFDownloadMenu -Entry $Entry; return }
+        'TestGate' { Invoke-TestGateEntry -Entry $Entry; return }
         'ProjectTransfer' { Invoke-ProjectTransferEntry -Entry $Entry; return }
         default { Invoke-PowerShellEntry -Entry $Entry; return }
     }
@@ -1130,6 +1596,7 @@ try {
         $choices = @('S','A','H','Q') + @($entries | ForEach-Object { $_.Id }) + @($entries | ForEach-Object { $_.Aliases })
         $selection = Read-MenuLine -Prompt 'Выбор (номер/имя, Tab — автодополнение)' -Candidates $choices -Default $Filter
         if ([string]::IsNullOrWhiteSpace($selection)) { continue }
+        try {
         switch -Regex ($selection.Trim()) {
             '^(?i:q|quit|exit|выход)$' { break }
             '^(?i:h|help|справка)$' { Show-Help; continue }
@@ -1151,12 +1618,17 @@ try {
             }
         }
         if ($selection.Trim() -match '^(?i:q|quit|exit|выход)$') { break }
+        } catch [System.OperationCanceledException] {
+            Write-Host 'Действие отменено. Возврат в главное меню.' -ForegroundColor Yellow
+        } catch {
+            Write-Host ('Действие не выполнено: ' + $_.Exception.Message) -ForegroundColor Red
+            Write-Host 'Исправьте ввод и выберите пункт ещё раз.' -ForegroundColor Yellow
+        }
     }
 } catch [System.OperationCanceledException] {
     Write-Host 'Операция отменена.' -ForegroundColor Yellow
 } catch {
     Write-Host ''
     Write-Host ('ОШИБКА: ' + $_.Exception.Message) -ForegroundColor Red
-    Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
     [void](Read-MenuLine -Prompt 'Нажмите Enter для выхода')
 }

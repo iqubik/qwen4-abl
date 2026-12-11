@@ -1,9 +1,9 @@
-"""Isolated llama-server ownership, Windows memory/awake guard and evidence collection.
+﻿"""Isolated llama-server ownership, Windows memory/awake guard and evidence collection.
 Never adopts or kills an existing process. The only process that may be terminated is our Popen child.
 """
 from __future__ import annotations
 import contextlib, csv, ctypes, dataclasses, io, json, os, platform, re, secrets, shutil, socket, subprocess, tempfile, threading, time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from v3_core import *
 from v3_api import Client, ProtocolError
 
@@ -54,10 +54,45 @@ class Host:
         if self.port in (18081,18082): raise ValueError('lab port cannot be a reserved production port')
         if type(self.gpu_index) is not int or not 0<=self.gpu_index<=15: raise ValueError('GPU index')
     @classmethod
-    def default(cls):
-        root=Path.home()/'.lmstudio'; back=root/'extensions'/'backends'
-        d=root/'models'/'SC117'/'Qwen4-35B-A3B-abliterated-UD-GGUF'; name='Qwen4-35B-A3B-abliterated-UD-IQ4_XS-'
-        return cls(str(back/'llama.cpp-win-x86_64-nvidia-cuda-avx2-2.86.1'/'llama-server.exe'),str(d/(name+'00001-of-00002.gguf')),str(d/(name+'00002-of-00002.gguf')),str(back/'vendor'/'win-llama-cuda-vendor-v2'),str(Path(__file__).resolve().parents[2]))
+    def default(cls, project_root=None):
+        """Build a host template from the project's actual PSD1 paths.
+
+        The host file is runtime-local and contains paths/ports only, no secrets.
+        Reading the same config as the server launcher prevents make-host from
+        silently drifting when the LM Studio backend or model directory changes.
+        """
+        root = Path(project_root or Path(__file__).resolve().parents[2]).resolve()
+        config = root / 'config' / 'qwen4.psd1'
+        if not config.is_file():
+            raise ValueError(f'project config not found: {config}')
+        text = config.read_text(encoding='utf-8-sig')
+
+        def value(name):
+            match = re.search(r'^\s*' + re.escape(name) + r'\s*=\s*"([^"]*)"', text, re.M)
+            if not match:
+                raise ValueError(f'{name} missing from {config}')
+            raw = re.sub(r'%([^%]+)%', lambda m: os.environ.get(m.group(1), m.group(0)), match.group(1))
+            if re.search(r'%[^%]+%', raw):
+                raise ValueError(f'unresolved environment variable in {name}: {raw}')
+            return raw
+
+        backend = value('BackendDirectory')
+        vendor = value('CudaVendorDirectory')
+        model_dir = value('ModelDirectory')
+        shard1, shard2 = value('Shard1'), value('Shard2')
+        if Path(shard1).name != shard1 or Path(shard2).name != shard2 or shard1 == shard2:
+            raise ValueError('invalid GGUF shard names in project config')
+
+        def join_config_path(base, *parts):
+            # Preserve Windows drive/backslash paths when tests or offline tools
+            # inspect a Windows PSD1 from a non-Windows host.
+            if re.match(r'^[A-Za-z]:[\/]', base) or '\\' in base:
+                return str(PureWindowsPath(base).joinpath(*parts))
+            return str(Path(base).expanduser().joinpath(*parts))
+
+        return cls(join_config_path(backend, 'llama-server.exe'),
+                   join_config_path(model_dir, shard1), join_config_path(model_dir, shard2),
+                   join_config_path(vendor), str(root))
     def verify_paths(self):
         for name in ('server','shard1','shard2'):
             p=Path(getattr(self,name))
@@ -327,7 +362,7 @@ class OwnedServer:
         if initial['free_ram_gib']<8 or gpu['memory.free']<min(8192,gpu['memory.total']*.75):
             raise UnsafeMemory('insufficient pre-launch free RAM/VRAM; close other model processes manually')
         atomic_json(self.folder/'prelaunch.json',{'memory':initial,'gpu':gpu})
-        self.keydir=tempfile.TemporaryDirectory(prefix='qwen4-v3-key-')
+        self.keydir=tempfile.TemporaryDirectory(prefix='qwen4-v3-key-',dir=project_temp_dir())
         key=secrets.token_urlsafe(32); keypath=Path(self.keydir.name)/'key.txt'; keypath.write_text(key,encoding='ascii')
         if os.name!='nt': keypath.chmod(0o600)
         cmd=command(self.host,self.profile,self.help,keypath,allow_mtp3=self.allow_mtp3,slot_dir=self.folder/'slots')
@@ -354,7 +389,9 @@ class OwnedServer:
                     atomic_json(self.folder/'startup.json',{'pid':self.proc.pid,'health':health,'slot':self.client.slot(),'time':utc()}); return self.client
             except UnsafeMemory: raise
             except (OSError,ProtocolError,ValueError) as e: last=str(e)
-            time.sleep(.5)
+            # Health is loopback-only; avoid a 500 ms blind delay while keeping
+            # the same 240 s startup deadline and fail-closed checks.
+            time.sleep(.1)
         raise TimeoutError('server did not become ready: '+str(last))
     def close(self):
         owned=self.proc is not None

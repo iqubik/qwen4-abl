@@ -1,4 +1,4 @@
-"""Shared, versioned data contracts for the isolated 128K lab (stdlib only)."""
+﻿"""Shared, versioned data contracts for the isolated 128K lab (stdlib only)."""
 from __future__ import annotations
 import dataclasses, hashlib, json, math, os, re, tempfile
 from datetime import datetime, timezone
@@ -11,6 +11,22 @@ COMMIT = '59b7165'
 KV = {'q8_0', 'q5_0', 'q4_0'}
 REFERENCE_PROMPT = 109421
 REFERENCE_HASH = '8f89421bf5f42e16236bd5e49e3b88aeea93acc001610ead00b36eafb6444cb3'
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def project_temp_dir(namespace='runtime'):
+    # Project-owned temporary directory; never use the OS temp root.
+    override = os.environ.get('QWEN_PROJECT_TEMP')
+    if override:
+        path = Path(override).expanduser().resolve()
+        if not path.is_relative_to((PROJECT_ROOT / 'tmp').resolve()):
+            raise ValueError('QWEN_PROJECT_TEMP must stay inside the repository tmp directory')
+    else:
+        if not re.fullmatch(r'[A-Za-z0-9_.-]{1,40}', namespace):
+            raise ValueError('invalid project temp namespace')
+        path = PROJECT_ROOT / 'tmp' / namespace
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def utc():
@@ -141,7 +157,7 @@ def plan(stage, cases, evidence=None):
 
 
 def validate_plan(obj):
-    if obj.get('schema') != SCHEMA or obj.get('context') != CONTEXT or obj.get('stage') not in ('screen','validate','pilot','mtp','probe','final','final-confirm'): raise ValueError('incompatible plan')
+    if obj.get('schema') != SCHEMA or obj.get('context') != CONTEXT or obj.get('stage') not in ('screen','v4-screen','v4-combination-screen','validate','pilot','mtp','probe','final','final-confirm'): raise ValueError('incompatible plan')
     if obj.get('plan_sha256') != digest({k:v for k,v in obj.items() if k!='plan_sha256'}): raise ValueError('plan digest mismatch')
     if not isinstance(obj.get('cases'),list) or not 1 <= len(obj['cases']) <= 80: raise ValueError('invalid case count')
     ids=set(); keys=set()

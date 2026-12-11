@@ -1,17 +1,97 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import json
+import io
+import os
 import subprocess
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from capture_worktree_diff import capture_diff
 from package_source_zip import create_source_zip
+from package_evidence import create_evidence_zip
+from v3_final import bundle_final
+from transfer_common import verify_zip
 
 
 class ProjectTransferTest(unittest.TestCase):
+    def test_evidence_bundle_excludes_secret_paths_and_refuses_token_content(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "run"
+            (source / "secrets").mkdir(parents=True)
+            (source / "report.md").write_text("safe result\n", encoding="utf-8")
+            (source / "secrets" / "token.txt").write_text("ignored secret path", encoding="utf-8")
+            fake = "Bearer " + ("nested-fake-token-" + "x" * 32)
+            (source / "opencode.json.pre-acceptance.bak").write_text(fake, encoding="utf-8")
+            nested_bytes = io.BytesIO()
+            with zipfile.ZipFile(nested_bytes, "w") as nested:
+                nested.writestr("inner.txt", fake)
+            (source / "nested.zip").write_bytes(nested_bytes.getvalue())
+            output = root / "safe-results.zip"
+            result = create_evidence_zip(source, output, root)
+            self.assertEqual(result["files"], 1)
+            with zipfile.ZipFile(output) as archive:
+                self.assertEqual(set(archive.namelist()), {"report.md", "EVIDENCE_MANIFEST.json"})
+
+            forged = root / "forged-nested.zip"
+            with zipfile.ZipFile(forged, "w") as archive:
+                archive.writestr("nested.data", nested_bytes.getvalue())
+            with self.assertRaisesRegex(ValueError, "Nested archive"):
+                verify_zip(forged, ["nested.data"], allow_run_files=True)
+
+            utf16_source = root / "utf16-run"
+            utf16_source.mkdir()
+            utf16_source.joinpath("report.txt").write_bytes(("Authorization: " + fake).encode("utf-16"))
+            with self.assertRaisesRegex(ValueError, "Secret-like credential content"):
+                create_evidence_zip(utf16_source, root / "utf16-unsafe.zip", root)
+            self.assertFalse((root / "utf16-unsafe.zip").exists())
+
+            source2 = root / "unsafe-run"
+            source2.mkdir()
+            source2.joinpath("stdout.log").write_text("Authorization: Bearer " + ("b" * 32), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "Secret-like credential content"):
+                create_evidence_zip(source2, root / "unsafe.zip", root)
+            self.assertFalse((root / "unsafe.zip").exists())
+
+    def test_v3_final_bundle_excludes_secret_paths_and_checks_content(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "run"
+            (root / "secrets").mkdir(parents=True)
+            (root / "report.md").write_text("finished evidence\n", encoding="utf-8")
+            (root / "secrets" / "token.txt").write_text("local only", encoding="ascii")
+            output = Path(temp) / "run.zip"
+            bundle_final(root, output)
+            with zipfile.ZipFile(output) as archive:
+                self.assertEqual(archive.namelist(), ["run/report.md"])
+
+            root.joinpath("report.md").write_text("Bearer " + ("C" * 32), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "Secret-like credential content"):
+                bundle_final(root, Path(temp) / "unsafe.zip")
+
+    def test_source_export_refuses_credential_values_in_safe_named_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "README.md").write_text("Authorization: Bearer " + ("A" * 32), encoding="utf-8")
+            output = root / "source_test.zip"
+            with self.assertRaisesRegex(ValueError, "Secret-like credential content"):
+                create_source_zip(root, output)
+            self.assertFalse(output.exists())
+
+    def test_source_export_checks_known_secret_files_without_printing_values(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "data" / "secrets").mkdir(parents=True)
+            secret = "third-party-token-value-" + ("x" * 20)
+            (root / "data" / "secrets" / "external.txt").write_text(secret, encoding="ascii")
+            (root / "README.md").write_text("diagnostic=" + secret, encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "Secret-like credential content") as caught:
+                create_source_zip(root, root / "source_test.zip")
+            self.assertNotIn(secret, str(caught.exception))
+
     def test_source_export_excludes_runtime_secrets_and_generated_artifacts(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "qwen4-abl"
@@ -29,6 +109,7 @@ class ProjectTransferTest(unittest.TestCase):
             (root / "data" / "dev1" / "host.json").write_text('{"local":"host"}', encoding="utf-8")
             (root / "data" / "secrets" / "api-key.txt").write_text("SECRET API KEY", encoding="utf-8")
             (root / "diff.zip").write_bytes(b"not source")
+            (root / "python313-runtime.zip").write_bytes(b"EMBEDDED RUNTIME HANDOFF - MUST NOT EXPORT")
             (root / ".git" / "config").write_text("git internals", encoding="utf-8")
 
             output = root / "source_test.zip"
@@ -48,6 +129,82 @@ class ProjectTransferTest(unittest.TestCase):
                 manifest = json.loads(archive.read("SOURCE_MANIFEST.json"))
                 self.assertEqual(manifest["files_count"], 3)
                 self.assertTrue(all(len(item["sha256"]) == 64 for item in manifest["files"]))
+
+
+    def test_project_tmp_is_ignored_from_exports_but_keeps_agents_guidance(self):
+        from transfer_common import is_excluded_directory, is_generated_path, tree_inventory_lines
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "README.md").write_text("source", encoding="utf-8")
+            (root / "tmp" / "testgate" / "run-1").mkdir(parents=True)
+            (root / "tmp" / "testgate" / "run-1" / "testgate.log").write_text("test output", encoding="utf-8")
+            (root / "tmp" / "runtime").mkdir(parents=True)
+            (root / "tmp" / "runtime" / "private.tmp").write_text("temporary", encoding="utf-8")
+            (root / "tmp" / "AGENTS.md").write_text("maintainer guidance", encoding="utf-8")
+            self.assertTrue(is_generated_path("tmp/testgate/run-1/testgate.log"))
+            self.assertTrue(is_excluded_directory("tmp/testgate"))
+            self.assertFalse(is_generated_path("tmp/AGENTS.md"))
+            tree = "".join(tree_inventory_lines(root))
+            self.assertIn('"tmp/AGENTS.md"', tree)
+            self.assertNotIn("testgate.log", tree)
+            self.assertNotIn("private.tmp", tree)
+            output = root / "source_test.zip"
+            create_source_zip(root, output)
+            with zipfile.ZipFile(output) as archive:
+                names = set(archive.namelist())
+                self.assertIn("tmp/AGENTS.md", names)
+                self.assertNotIn("tmp/testgate/run-1/testgate.log", names)
+
+    def test_python313_handoff_archive_is_not_in_source_or_tree_inventory(self):
+        from transfer_common import is_generated_path, tree_inventory_lines
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "README.md").write_text("source", encoding="utf-8")
+            (root / "python313-runtime.zip").write_bytes(b"runtime payload")
+            tree = "".join(tree_inventory_lines(root))
+            self.assertTrue(is_generated_path("python313-runtime.zip"))
+            self.assertNotIn("python313-runtime.zip", tree)
+            output = root / "source_test.zip"
+            create_source_zip(root, output)
+            with zipfile.ZipFile(output) as archive:
+                self.assertNotIn("python313-runtime.zip", archive.namelist())
+                self.assertNotIn("python313-runtime.zip", archive.read("SOURCE_TREE_INDEX.txt").decode("utf-8"))
+
+    def test_source_export_excludes_embedded_runtime_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "qwen4-abl"
+            runtime = root / "core" / "python313"
+            (runtime / "Lib" / "site-packages" / "sample_pkg").mkdir(parents=True)
+            (runtime / "python313._pth").write_text("python313.zip\n", encoding="utf-8")
+            (runtime / "README_RUNTIME.md").write_text("runtime docs", encoding="utf-8")
+            (runtime / "python.cat").write_bytes(b"catalog")
+            (runtime / "python.exe").write_bytes(b"embedded exe")
+            (runtime / "python313.dll").write_bytes(b"embedded dll")
+            (runtime / "python313.zip").write_bytes(b"embedded stdlib")
+            (runtime / "_ssl.pyd").write_bytes(b"embedded extension")
+            (runtime / "unexpected.whl").write_bytes(b"not runtime payload")
+            (runtime / "model.gguf").write_bytes(b"not a runtime component")
+            (runtime / "Lib" / "site-packages" / "sample_pkg" / "__init__.py").write_text("VALUE=1\\n", encoding="utf-8")
+            (root / ".venv" / "hf" / "Lib" / "site-packages").mkdir(parents=True)
+            (root / ".venv" / "hf" / "Lib" / "site-packages" / "huggingface_hub.py").write_text("private env", encoding="utf-8")
+            (root / "other").mkdir()
+            (root / "other" / "python.exe").write_bytes(b"not runtime")
+            (root / "README.md").write_text("docs", encoding="utf-8")
+
+            output = root / "source_test.zip"
+            create_source_zip(root, output)
+            with zipfile.ZipFile(output) as archive:
+                names = set(archive.namelist())
+                tree = archive.read("SOURCE_TREE_INDEX.txt").decode("utf-8")
+            self.assertEqual({name for name in names if name.startswith("core/python313/")},
+                             {"core/python313/python313._pth", "core/python313/README_RUNTIME.md"})
+            self.assertIn('DIR\t"core/python313/Lib"\t[runtime contents omitted]', tree)
+            self.assertNotIn("sample_pkg", tree)
+            self.assertNotIn("huggingface_hub.py", tree)
+            self.assertNotIn("core/python313/unexpected.whl", names)
+            self.assertNotIn("core/python313/model.gguf", names)
+            self.assertNotIn(".venv/hf/Lib/site-packages/huggingface_hub.py", names)
+            self.assertNotIn("other/python.exe", names)
 
     def test_diff_export_contains_tracked_untracked_and_binary_changes_but_not_runtime(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -71,6 +228,7 @@ class ProjectTransferTest(unittest.TestCase):
             (root / "data" / "state").mkdir(parents=True)
             (root / "data" / "logs").mkdir(parents=True)
             (root / "previous.zip").write_bytes(b"DO NOT EXPORT ZIP")
+            (root / "python313-runtime.zip").write_bytes(b"EMBEDDED RUNTIME HANDOFF - MUST NOT EXPORT")
             (root / "data" / "state" / "latest-log.txt").write_text("DO NOT EXPORT", encoding="utf-8")
             (root / "data" / "logs" / "private.log").write_text("DO NOT EXPORT LOG", encoding="utf-8")
 
@@ -84,17 +242,109 @@ class ProjectTransferTest(unittest.TestCase):
                 self.assertIn(b"new source.py", patch)
                 self.assertIn(b"new binary.dat", patch)
                 self.assertIn(b"GIT binary patch", patch)
-                for forbidden in (b"DO NOT EXPORT", b"PRIVATE LOG BODY", b"previous.zip", b"latest-log.txt"):
+                for forbidden in (b"DO NOT EXPORT", b"PRIVATE LOG BODY", b"previous.zip", b"latest-log.txt", b"python313-runtime.zip", b"EMBEDDED RUNTIME HANDOFF"):
                     self.assertNotIn(forbidden, patch)
                 status = archive.read("status.txt").decode("utf-8")
                 self.assertIn("tracked.txt", status)
                 self.assertIn("new source.py", status)
                 self.assertNotIn("latest-log.txt", status)
                 self.assertNotIn("previous.zip", status)
+                self.assertNotIn("python313-runtime.zip", status)
                 tree = archive.read("WORKTREE_TREE.md").decode("utf-8")
                 self.assertIn('"data/logs"', tree)
                 self.assertNotIn("private.log", tree)
                 self.assertNotIn("latest-log.txt", tree)
+                self.assertNotIn("python313-runtime.zip", tree)
+
+    def test_diff_excludes_project_temp_payload_but_keeps_tmp_agents(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            (root / "README.md").write_text("readme\n", encoding="utf-8")
+            (root / "tmp").mkdir()
+            (root / "tmp" / "AGENTS.md").write_text("guidance before\n", encoding="utf-8")
+            (root / "tmp" / "testgate").mkdir()
+            (root / "tmp" / "testgate" / "old.log").write_text("old log\n", encoding="utf-8")
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Transfer Test")
+            git("add", "README.md", "tmp/AGENTS.md")
+            git("add", "-f", "tmp/testgate/old.log")
+            git("commit", "-qm", "baseline")
+            (root / "tmp" / "AGENTS.md").write_text("guidance after\n", encoding="utf-8")
+            (root / "tmp" / "testgate" / "old.log").write_text("changed log\n", encoding="utf-8")
+            (root / "tmp" / "testgate" / "new.log").write_text("new log\n", encoding="utf-8")
+            output = root / "diff.zip"
+            capture_diff(root, output)
+            with zipfile.ZipFile(output) as archive:
+                patch = archive.read("diff.patch")
+                status = archive.read("status.txt").decode("utf-8")
+                tree = archive.read("WORKTREE_TREE.md").decode("utf-8")
+            self.assertIn(b"tmp/AGENTS.md", patch)
+            self.assertNotIn(b"old log", patch)
+            self.assertNotIn(b"changed log", patch)
+            self.assertNotIn(b"new log", patch)
+            self.assertIn("tmp/AGENTS.md", status)
+            self.assertNotIn("testgate/old.log", status)
+            self.assertNotIn("old.log", tree)
+
+    def test_diff_excludes_tracked_staged_and_untracked_embedded_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            def put(name: str, data: bytes) -> None:
+                p = root / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Transfer Test")
+            put("core/python313/python313._pth", b"old config\n")
+            put("core/python313/README_RUNTIME.md", b"old docs\n")
+            payloads = ["core/python313/python.exe", "core/python313/python313.dll",
+                        "core/python313/python313.zip", "core/python313/_ssl.pyd",
+                        "core/python313/python.cat", "core/python313/Lib/site-packages/pkg/tracked.py",
+                        ".venv/hf/Lib/site-packages/pkg/tracked.py"]
+            for name in payloads:
+                put(name, b"VENDOR_OLD_MARKER\n")
+            git("add", "-f", ".")
+            git("commit", "-qm", "baseline")
+            for name in payloads:
+                put(name, b"VENDOR_NEW_MARKER\n")
+            git("add", "-f", "core/python313/python.exe", ".venv/hf/Lib/site-packages/pkg/tracked.py")
+            (root / "core/python313/_ssl.pyd").unlink()
+            put("core/python313/Lib/site-packages/pkg/new.py", b"VENDOR_UNTRACKED_MARKER\n")
+            put("core/python313/new_extension.pyd", b"VENDOR_UNTRACKED_MARKER\n")
+            put(".venv/hf/Lib/site-packages/pkg/new.py", b"VENDOR_UNTRACKED_MARKER\n")
+            put("core/python313/python313._pth", b"new config\n")
+            git("add", "core/python313/python313._pth")
+            put("core/python313/README_RUNTIME.md", b"new docs\n")
+            put("new_source.py", b"print('new')\n")
+            output = root / "diff.zip"
+            result = capture_diff(root, output)
+            self.assertEqual(result["changed_records"], 3)
+            self.assertEqual(result["untracked_patched"], 1)
+            with zipfile.ZipFile(output) as archive:
+                patch = archive.read("diff.patch")
+                self.assertIn(b"+new config", patch)
+                self.assertIn(b"+new docs", patch)
+                self.assertIn(b"new_source.py", patch)
+                for member in ("diff.patch", "status.txt", "status.json", "stat.txt", "diff-check.txt", "untracked-paths.txt"):
+                    data = archive.read(member)
+                    self.assertNotIn(b"VENDOR_", data, member)
+                    for name in payloads:
+                        self.assertNotIn(name.encode(), data, member)
+                    self.assertNotIn(b"new_extension.pyd", data, member)
+                    self.assertNotIn(b"site-packages", data, member)
+                tree = archive.read("WORKTREE_TREE.md").decode("utf-8")
+                self.assertIn('"core/python313/Lib"', tree)
+                self.assertNotIn("pkg/tracked.py", tree)
 
     def test_transfer_exports_default_to_project_root(self):
         transfer = Path(__file__).resolve().parents[2] / "tools" / "project_transfer"
@@ -110,10 +360,20 @@ class ProjectTransferTest(unittest.TestCase):
         self.assertIn("Id='package-source'", menu)
         self.assertIn("'ProjectTransfer' { Invoke-ProjectTransferEntry", menu)
         self.assertIn("if ($failures.Count -gt 0) { exit 1 } else { exit 0 }", menu)
+        self.assertIn("Id='testgate'", menu)
+        self.assertIn("'TestGate' { Invoke-TestGateEntry", menu)
         root = Path(__file__).resolve().parents[2]
         gate = (root / "testgate.bat").read_text(encoding="utf-8-sig")
-        self.assertIn("py -3 -B testing/run_tests.py", gate)
-        self.assertIn("powershell -NoProfile -ExecutionPolicy Bypass -File .\\management\\qwen4-menu.ps1 -SelfTest", gate)
+        self.assertIn('set "QWEN_PY=%~dp0core\\python313\\python.exe"', gate)
+        self.assertIn('set "QWEN_BOOT_TEMP=%~dp0tmp\\testgate\\bootstrap"', gate)
+        self.assertIn('set "TEMP=%QWEN_BOOT_TEMP%"', gate)
+        self.assertIn('"%QWEN_PY%" -B testing\\testgate.py', gate)
+        self.assertNotIn('testing\\run_tests.py', gate)
+        runner = (root / "testing" / "testgate.py").read_text(encoding="utf-8")
+        self.assertIn("sys.version_info[:3] != (3, 13, 3)", runner)
+        self.assertIn("python-tests.log", runner)
+        self.assertIn("powershell-selftest.log", runner)
+        self.assertIn("[TESTGATE LOG]", runner)
 
 
 if __name__ == "__main__":

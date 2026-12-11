@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from transfer_common import (
     is_excluded_directory,
+    known_secret_values,
     sha256_file,
     source_skip_reason,
     tree_inventory_lines,
@@ -118,6 +119,8 @@ def create_source_zip(root: Path, output: Path, *, max_file_mib: int = DEFAULT_M
             "data/state including latest-log.txt": "excluded except .gitkeep placeholders",
             "data/logs, data/benchmarks, data/dev1 runtime payloads": "excluded except .gitkeep placeholders",
             "git metadata": "excluded",
+            "embedded Python": "only core/python313/python313._pth and README_RUNTIME.md included",
+            "virtual environments and site-packages": "excluded",
             "symlinks": "not followed",
             "large_files": f"files larger than {max_file_mib} MiB excluded",
         },
@@ -138,7 +141,7 @@ def create_source_zip(root: Path, output: Path, *, max_file_mib: int = DEFAULT_M
                 archive.write(path, arcname=name)
             archive.writestr(TREE_NAME, tree_before.encode("utf-8"))
             archive.writestr(MANIFEST_NAME, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-        verify_zip(temporary, expected)
+        verify_zip(temporary, expected, forbidden_values=known_secret_values(root))
         # Verify the bytes actually stored in the ZIP against the precomputed SHA256 manifest.
         with zipfile.ZipFile(temporary, "r") as check:
             stored_manifest = json.loads(check.read(MANIFEST_NAME))

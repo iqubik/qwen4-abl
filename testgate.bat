@@ -1,4 +1,4 @@
-﻿@echo off
+@echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0" || exit /b 1
 chcp 65001 >nul
@@ -8,26 +8,32 @@ echo ========================================
 echo  QWEN4 LOCAL LAB - TEST GATE
 echo ========================================
 echo.
-echo [1/2] Python offline/unit/integration tests...
-py -3 -B testing/run_tests.py
-set "PY_RC=%ERRORLEVEL%"
-if not "%PY_RC%"=="0" (
-    echo [FAIL] Python tests exited with code %PY_RC%.
-	pause
-    exit /b %PY_RC%
+set "QWEN_PY=%~dp0core\python313\python.exe"
+set "QWEN_BOOT_TEMP=%~dp0tmp\testgate\bootstrap"
+if not exist "%QWEN_PY%" (
+    echo [FAIL] Embedded Python not found: "%QWEN_PY%"
+    echo Check core\python313 runtime files.
+    pause
+    exit /b 2
 )
-
-echo.
-echo [2/2] PowerShell menu self-test...
-powershell -NoProfile -ExecutionPolicy Bypass -File .\management\qwen4-menu.ps1 -SelfTest
-set "PS_RC=%ERRORLEVEL%"
-if not "%PS_RC%"=="0" (
-    echo [FAIL] PowerShell self-test exited with code %PS_RC%.
-	pause
-    exit /b %PS_RC%
+if not exist "%QWEN_BOOT_TEMP%" mkdir "%QWEN_BOOT_TEMP%" >nul 2>&1
+if not exist "%QWEN_BOOT_TEMP%" (
+    echo [FAIL] Cannot create project temp directory: "%QWEN_BOOT_TEMP%"
+    pause
+    exit /b 3
 )
+set "QWEN_PROJECT_TEMP=%QWEN_BOOT_TEMP%"
+set "TEMP=%QWEN_BOOT_TEMP%"
+set "TMP=%QWEN_BOOT_TEMP%"
+set "TMPDIR=%QWEN_BOOT_TEMP%"
 
+"%QWEN_PY%" -B testing\testgate.py
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo [FAIL] TEST GATE exited with code %RC%.
+) else (
+    echo [PASS] TEST GATE completed successfully.
+)
 echo.
-echo [PASS] TEST GATE: all checks passed.
 pause
-exit /b 0
+exit /b %RC%

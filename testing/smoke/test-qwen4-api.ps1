@@ -1,8 +1,40 @@
 ﻿[CmdletBinding()]
-param([switch]$TestTools)
+param(
+    [switch]$TestTools,
+    [switch]$ContractSelfTest
+)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
+
+function Test-QwenTextSmokeMessage {
+    param([Parameter(Mandatory)]$Message)
+    $toolCallsProperty = $Message.PSObject.Properties['tool_calls']
+    $hasToolCalls = $false
+    if ($null -ne $toolCallsProperty) {
+        $toolCallsValue = $toolCallsProperty.Value
+        if ($null -ne $toolCallsValue) {
+            $hasToolCalls = @($toolCallsValue).Count -gt 0
+        }
+    }
+    return ([string]$Message.content -ceq 'QWEN4-ABLITERATED-OK' -and -not $hasToolCalls)
+}
+
+if ($ContractSelfTest) {
+    $cases = @(
+        @{ Name = 'missing'; Message = [pscustomobject]@{ content = 'QWEN4-ABLITERATED-OK' }; Expected = $true },
+        @{ Name = 'empty-array'; Message = [pscustomobject]@{ content = 'QWEN4-ABLITERATED-OK'; tool_calls = @() }; Expected = $true },
+        @{ Name = 'null'; Message = [pscustomobject]@{ content = 'QWEN4-ABLITERATED-OK'; tool_calls = $null }; Expected = $true },
+        @{ Name = 'one-call'; Message = [pscustomobject]@{ content = 'QWEN4-ABLITERATED-OK'; tool_calls = @([pscustomobject]@{ id = '1' }) }; Expected = $false },
+        @{ Name = 'multiple-calls'; Message = [pscustomobject]@{ content = 'QWEN4-ABLITERATED-OK'; tool_calls = @([pscustomobject]@{ id = '1' }, [pscustomobject]@{ id = '2' }) }; Expected = $false }
+    )
+    foreach ($case in $cases) {
+        $actual = Test-QwenTextSmokeMessage -Message $case.Message
+        if ($actual -ne $case.Expected) { throw "Text API contract failed for $($case.Name): expected $($case.Expected), got $actual." }
+    }
+    Write-Host 'Text API contract self-test PASS.' -ForegroundColor Green
+    exit 0
+}
 
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
@@ -37,7 +69,7 @@ if (-not $TestTools) {
     $result = Invoke-QwenApi -Uri "$base/v1/chat/completions" -ApiKey $apiKey -Method POST -Body $body -TimeoutSec 600
     if ($result.model -cne $alias -or @($result.choices).Count -ne 1 -or $result.choices[0].finish_reason -ne 'stop') { throw 'Invalid text completion model/choices/finish reason.' }
     $message = $result.choices[0].message
-    if ([string]$message.content -cne 'QWEN4-ABLITERATED-OK' -or $message.tool_calls) { throw 'Text smoke: exact answer or protocol mismatch.' }
+    if (-not (Test-QwenTextSmokeMessage -Message $message)) { throw 'Text smoke: exact answer or protocol mismatch.' }
     Write-Host ""
     Write-Host "Assistant response:"
     if (($message.PSObject.Properties.Name -contains "reasoning_content") -and $message.reasoning_content) {

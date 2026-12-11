@@ -1,95 +1,325 @@
 ﻿# Qwen4 Local Lab
 
-Локальный рабочий набор для управления `llama-server` с Qwen4 Abliterated, диагностики, API smoke-тестов, фиксированной 128K-приёмки, экспериментов с KV cache, Dev1 Lab и интеграции с OpenCode.
+Локальная лаборатория для запуска Qwen4-35B-A3B Abliterated через `llama-server`, управления сервером, измерения производительности на фиксированном контексте 128K, проверки качества, оптимизации параметров и работы с coding-agent клиентами.
 
-Главная точка входа — **`qwen4-menu.bat`** в корне. Остальные исполняемые компоненты разложены по назначению; runtime-файлы, логи, результаты прогонов и секреты хранятся отдельно от исходников.
+Главная точка входа — `qwen4-menu.bat` в корне проекта. Меню запускает пользовательские инструменты, а runtime-данные, логи, планы, результаты и секреты хранятся отдельно в `data/`.
 
-## Быстрый старт и замена старой плоской папки
+## 1. Внешнее программное обеспечение
 
-Это полный новый layout, а не overlay-патч. ZIP не удаляет старые файлы при распаковке поверх существующей папки, поэтому заменяйте дерево целиком.
+Проект рассчитан на Windows 10/11 x64.
 
-1. В старом меню остановите матрицу, если она ещё работает, затем остановите управляемый Qwen4 server. Не переносите папку с активным сервером: старый процесс иначе останется без нового PID/state tracking.
-2. Переименуйте старую папку проекта в резервную, например `qwen4-abl-backup`.
-3. Распакуйте архив в родительский каталог так, чтобы новая папка проекта снова называлась `qwen4-abl`.
-4. Если хотите сохранить старый API key, скопируйте его из резервной папки в `data/secrets/api-key.txt`. Иначе новый ключ будет создан автоматически при старте.
-5. Требуется Windows 10/11, Windows PowerShell 5.1 или PowerShell 7. Для Python-инструментов нужен Python 3.10+.
-6. Проверьте пути и параметры в `config/qwen4.psd1`:
-   - каталог установленного CUDA backend LM Studio;
-   - каталог GGUF и имена двух shard-файлов;
-   - CUDA vendor directory;
-   - host, port и параметры запуска.
-7. Запустите `qwen4-menu.bat`.
-8. В меню сначала выполните `Проверка backend / GGUF`, затем запустите сервер и проверьте его статус, диагностику и API smoke test.
+| Приложение | Роль в рабочем окружении | Официальный сайт |
+|---|---|---|
+| **LM Studio** | Устанавливает и обслуживает локальный llama.cpp CUDA backend, который использует серверный launcher проекта. | [lmstudio.ai/download](https://lmstudio.ai/download) |
+| **LM Studio Bionic** | Отдельное agent-приложение LM Studio для работы с локальными моделями, документами и кодом. Это самостоятельное приложение, не замена установленному LM Studio runtime. | [Bionic — официальный сайт](https://lmstudio.ai/) · [документация Bionic](https://lmstudio.ai/docs/bionic) |
+| **OpenCode** | Coding-agent клиент. В проекте есть собственный provider `qwen4-abl`, синхронизация конфигурации и verify/chat. | [opencode.ai](https://opencode.ai/) |
 
-При первом запуске сервер создаёт API-ключ в `data/secrets/api-key.txt`, если `UseApiKey = $true`. Сам ключ в этот исходный архив не включён. После запуска сервера используйте меню OpenCode → `sync`, чтобы рабочий коннектор зарегистрировал актуальный model ID и context window.
+LM Studio runtime необходим для используемого в проекте расположения backend и CUDA vendor libraries. Bionic и OpenCode — клиентские приложения: сам `llama-server` может работать независимо от них, но соответствующие пользовательские интеграции требуют установленного клиента.
 
-## Корень проекта
+Дополнительно:
 
-В корне находятся четыре файла:
+- Embedded CPython 3.13.3 в `core/python313/`. Системный Python, если он установлен у пользователя, проектом не обнаруживается и не используется;
+- NVIDIA GPU, совместимый драйвер CUDA и `nvidia-smi`;
+- установленный через LM Studio llama.cpp CUDA backend с поддержкой Qwen4 и требуемых CLI-параметров.
 
-- `README.md` — документация и карта проекта;
-- `qwen4-menu.bat` — Windows launcher;
-- `testgate.bat` — единый локальный TestGate;
-- `.gitignore` — правила исключения секретов, runtime-данных и экспортов.
+## 2. Установка и первый запуск
 
-Рабочая папка может быть Git-репозиторием. `.git` не включается в source ZIP. Сборка `diff.zip` требует Git и запускается только из корня репозитория; сборка source ZIP от Git не зависит.
+1. Установите LM Studio и скачайте/установите подходящий llama.cpp CUDA backend.
+2. Установите Bionic и/или OpenCode, если планируете использовать эти интерфейсы.
+3. Распакуйте проект в `%USERPROFILE%\.lmstudio\qwen4-abl` либо в другой рабочий каталог.
+4. Проверьте `config/qwen4.psd1`: backend directory, CUDA vendor directory, `ModelDirectory`, имена двух GGUF shard, порт и параметры.
+5. Если модель ещё не установлена, используйте меню **МОДЕЛИ / HUGGING FACE** — описание ниже.
+6. Запустите `qwen4-menu.bat`.
+7. Выполните **Проверка backend / GGUF**, затем **Статус сервера** и API smoke test.
+8. Для OpenCode откройте **ИНТЕГРАЦИИ / OPENCODE → sync**, затем `check` и `verify`.
 
-## Структура
+При первом запуске сервер создаёт API-ключ в `data/secrets/api-key.txt`, если `UseApiKey = $true`. Секреты не хранятся в исходниках и не должны попадать в архивы или отчёты.
+
+## 3. Hugging Face: проверка, установка и загрузка моделей
+
+Откройте главное меню → **МОДЕЛИ / HUGGING FACE**. Это менеджер, а не только команда скачивания: он показывает, что уже установлено, где именно находится HF CLI и в каком состоянии файлы модели.
+
+### Что проверяется при входе в меню
+
+Менеджер проверяет три независимых состояния:
+
+1. **Embedded Python** — целостность `core/python313` и запуск именно проектного CPython 3.13.3.
+2. **Project HF venv** — изолированное окружение `.venv/hf`. В нём находятся `huggingface_hub`, `hf_xet` и их зависимости. Оно создаётся на основе embedded runtime.
+3. **Файлы модели** — оба GGUF shard из `config/qwen4.psd1`. Проверяется не только наличие, но и точное ожидаемое количество байт.
+
+Системный Python, `py.exe`, системный HF CLI, pipx и Conda не опрашиваются, не используются и не изменяются. Наличие или отсутствие этих установок на компьютере пользователя не влияет на проект.
+
+### Действия в меню
+
+| Пункт | Что делает | Что не затрагивает |
+|---|---|---|
+| **Status** | Проверяет embedded runtime, `.venv/hf`, версию `huggingface_hub` и оба GGUF shard. | Ничего не устанавливает и не скачивает. |
+| **Install / Update** | Создаёт `.venv/hf` на основе embedded Python либо обновляет `huggingface_hub` и `hf_xet` внутри него. При первой установке получает официальный bootstrap pip. | Системный Python, другие окружения, HF cache и файлы моделей. |
+| **Reinstall** | Временно переименовывает `.venv/hf` в backup, создаёт его заново; при ошибке восстанавливает старое окружение. | Embedded runtime, системный Python, HF cache и файлы моделей. |
+| **Uninstall** | Удаляет только распознанный `.venv/hf`. Перед удалением требуется ввести `REMOVE HF VENV`. | Embedded runtime, системный Python, другие окружения, HF cache и скачанные модели. |
+| **Download current Qwen4** | Загружает два `UD-IQ4_XS` shard в `ModelDirectory` из конфигурации. | Другие модели и существующие shard без отдельного подтверждения замены. |
+| **Download custom** | Загружает выбранные файлы другого `owner/repository` в указанный каталог LM Studio. | Другие репозитории и файлы вне указанного каталога. |
+
+**Важно про удаление.** Пункт **Uninstall** удаляет только `.venv/hf` внутри репозитория. Embedded runtime `core/python313`, системные установки Python, другие venv, HF cache и скачанные модели остаются нетронутыми. Если на компьютере уже установлен системный HF CLI, проект его намеренно игнорирует.
+
+### Как проверить загрузчик, не скачивая 32 ГБ
+
+1. Запустите `qwen4-menu.bat`.
+2. Откройте **МОДЕЛИ / HUGGING FACE**. На первом экране увидите состояние embedded runtime, `.venv/hf` и модели.
+3. Если `Project HF venv: ready`, CLI готов. Если окружение отсутствует или неполное, выберите **Install / Update**. Если оно повреждено, используйте **Reinstall**. Системные Python и HF CLI не участвуют.
+4. Выберите **Download current Qwen4**. Сначала выполняется `hf download --dry-run`: проверяется доступность файлов в репозитории и параметры запроса, но сами GGUF не скачиваются.
+5. Если dry-run успешен, появится отдельное подтверждение. Только ввод `DOWNLOAD` запускает реальную загрузку.
+6. После завершения снова откройте Status: оба shard должны иметь состояние `PASS`, а модель — `installed`.
+
+Текущий репозиторий: [SC117/Qwen4-35B-A3B-abliterated-UD-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF). Загружаются только два файла из `UD-IQ4_XS/`; после полной загрузки и проверки точных размеров они перемещаются в корень `ModelDirectory`, как ожидает launcher. Ожидаемый общий размер — около 29,8 GiB.
+
+Если загрузка прервётся, повторите то же действие: Hugging Face Hub поддерживает resume в staging-каталоге `.hf-qwen4-download`. При неполной/неверной паре существующих shard менеджер сначала покажет состояние и потребует отдельного подтверждения замены. Старые файлы сохраняются для отката до успешной публикации новой пары.
+
+### Дополнительный CLI
+
+Для диагностики без меню доступны команды из корня проекта:
+
+```powershell
+# Состояние embedded runtime, HF venv и GGUF shard
+.\core\python313\python.exe -B .\tools\model_download\hf_model.py status
+
+# Установка/обновление только в .venv/hf
+.\core\python313\python.exe -B .\tools\model_download\hf_model.py install
+
+# Переустановка только project venv (требует явного --yes)
+.\core\python313\python.exe -B .\tools\model_download\hf_model.py reinstall --yes
+
+# Удаление только project venv (требует явного --yes)
+.\core\python313\python.exe -B .\tools\model_download\hf_model.py uninstall --yes
+```
+
+Для скачивания CLI предлагает сначала `--dry-run`, затем `--execute`. Предпочтительный пользовательский путь — меню: оно показывает состояние embedded runtime и проектного HF venv и объясняет последствия каждого действия. Все команды Python запускаются с `-B`.
+
+## 4. Рабочая модель и конфигурация
+
+Текущая модель:
+
+`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` → `UD-IQ4_XS` → два GGUF shard.
+
+Основной backend — установленный LM Studio llama.cpp CUDA backend. В конфигурации закреплены alias `qwen4-abliterated-ud-iq4-xs`, loopback endpoint и отдельный порт проекта.
+
+### Текущий рабочий профиль
+
+Это выбранный оператором рабочий профиль, а не утверждение о найденном глобальном оптимуме:
+
+| Параметр | Значение |
+|---|---:|
+| Context | `131072` |
+| Batch | `512` |
+| UBatch | `256` |
+| Threads | `6` |
+| K cache | `q8_0` |
+| V cache | `q8_0` |
+| MTP | OFF |
+| Flash Attention | ON |
+| Fit | ON, автоматический |
+| Load / Lazy | mmap / on |
+
+Конфигурация: `config/qwen4.psd1`. Исторический baseline Q8/Q8 U128 хранится отдельно и не переписывается. Рабочий профиль зафиксирован в `optimization/baselines/working-profile-q8_0-128k-u256.json`.
+
+Эксперименты не должны автоматически менять постоянную конфигурацию. Переключение профиля — отдельное операторское решение с backup и diff.
+
+## 5. Главное меню
+
+Запуск:
+
+```powershell
+.\qwen4-menu.bat
+```
+
+Меню поддерживает номер, ID или часть названия, Tab autocomplete и безопасные подтверждения:
+
+- `Y/n` — безопасное действие, Enter означает Yes;
+- `y/N` — изменение состояния, конфигурации, серверный или длительный запуск, Enter означает No;
+- Esc отменяет вопрос.
+
+Основные группы и инструменты:
+
+| Группа | Инструмент | Для чего нужен |
+|---|---|---|
+| Управление сервером | Start / Stop / Status / Rotate API key | Управление только принадлежащим проекту `llama-server`, проверка состояния и ключа. |
+| Диагностика | Backend / GGUF preflight | Проверка путей, backend, CUDA vendor и файлов модели. |
+| Тестирование | API smoke / tool smoke | Короткая проверка генерации и tool-call на живом сервере. |
+| Тестирование | **TestGate** | Запускает `core/python313/python.exe -B testing/testgate.py`; тот сохраняет логи, запускает Python suite и затем PowerShell Menu SelfTest. Не запускает модель. |
+| Приёмка / Матрица 128K | Legacy matrix / status | Старая фиксированная матрица и просмотр её статуса; исторические результаты сохраняются. |
+| Dev1 Lab | Import v2, screening, validation, final-run, audit, report, bundle | Импорт доказательств, построение планов, последовательные прогоны, проверка и упаковка результатов. |
+| Dev1 Lab / V4 | Guided wizard, capability probe, adaptive plan, run, report, refinement | Пошаговая подготовка и запуск адаптивной оптимизации Q8/Q8 U256. |
+| Quality Lab | Generate / score | Создание воспроизводимого корпуса и строгая проверка ответов модели. |
+| Optimization | Analyze matrix / benchmark | Анализ уже сохранённых измерений и отдельные legacy эксперименты. |
+| Интеграции / OpenCode | Sync / Check / Verify / Verify-chat | Обновление provider `qwen4-abl`, сверка модели и живого API. |
+| Модели / Hugging Face | Status / Install / Reinstall / Uninstall / Download | Управление HF CLI только в `.venv/hf` на основе embedded Python; загрузка моделей в LM Studio. |
+| Тестирование | Mock backend | Синтетический HTTP/SSE backend для тестирования runner; не является Qwen4 и не измеряет GPU. |
+
+### TestGate
+
+В корне находится `testgate.bat`. Его можно запустить напрямую или через пункт **ТЕСТИРОВАНИЕ → TestGate**.
+
+```powershell
+.\testgate.bat
+```
+
+`testgate.bat` запускает `testing/testgate.py`, который последовательно выполняет Python suite и PowerShell Menu SelfTest. Вывод обоих этапов показывается в консоли и сохраняется в отдельной папке каждого прогона:
+
+```text
+ tmp/testgate/YYYYMMDD-HHMMSS-PID/
+ ├── testgate.log
+ ├── python-tests.log
+ ├── python-test-timings.json
+ ├── powershell-selftest.log
+ └── temp/                 # временные файлы текущего прогона
+```
+
+В Python suite перед запуском каждого теста выводится `[TEST START]` с его полным именем. После завершения выводится `[TEST DONE]` с результатом и временем. Долгие integration/entrypoint тесты через 5 секунд, а затем раз в 10 секунд показывают `[HEARTBEAT]` с именем выполняемого теста и прошедшим временем. Это позволяет отличить медленный тест от зависшего процесса.
+
+В конце Python suite печатается сумма времени отдельно для `unit`, `integration` и `entrypoint`, а также `TOP 10 SLOWEST TESTS`. Машиночитаемые измерения сохраняются в `python-test-timings.json`: там есть длительность каждого теста, статус, категория, итоги категорий и TOP-10. Категории назначаются явно по тестовым модулям; новый модуль без категории блокирует запуск до явного назначения.
+
+Границы категорий: `unit` — изолированная логика и проверки данных; `integration` — взаимодействие модулей, файловой системы, Git, локального HTTP/SSE и дочерних процессов; `entrypoint` — запуск реальных пользовательских CLI-команд и проверка их выходных артефактов.
+
+В конце TestGate цветом выводит абсолютные пути к `testgate.log`, каталогу прогона и `python-test-timings.json`. Для передачи аудита достаточно `testgate.log`; JSON нужен для отдельного анализа длительности.
+
+Все временные файлы наших тестов и runtime-компонентов направляются в `tmp/` внутри репозитория через `QWEN_PROJECT_TEMP`, `TEMP`, `TMP` и `TMPDIR`. `testing/run_tests.py` отказывается работать, если `QWEN_PROJECT_TEMP` указывает за пределы `tmp/`. Системный `%TEMP%` не используется. `tmp/AGENTS.md` сохраняется как документация; сгенерированные файлы и логи из `tmp/` исключены из Git, Source ZIP и Diff ZIP.
+
+Python suite не ограничивается проверкой функций по отдельности:
+
+- запускает `--help` у каждого зарегистрированного в меню Python entrypoint под тем же `sys.executable`, которым запущен TestGate; это ловит ошибки импорта и запуска;
+- выполняет CLI smoke для `make-host`, Source Maker и Diff Maker, включая создание и проверку ZIP;
+- выполняет Dev1 runner process integration через синтетический HTTP/SSE mock backend на Windows и POSIX: запуск/остановка дочернего процесса, ownership, resume, telemetry gates и MTP evidence; реальные веса, llama-server и GPU для этого не используются;
+- тест загрузчика использует маленькие фиктивные shard-файлы и аварийно откажется создавать тестовый файл больше 1 MiB.
+
+Эти проверки не скачивают модели и не заменяют реальный inference acceptance. Menu SelfTest проверяет PowerShell AST зарегистрированных entry points, дубли ID и корректное завершение процесса.
+
+## 6. Adaptive Optimization Matrix v4
+
+V4 — следующий этап поиска оптимума. Рабочий reference: **Q8/Q8, Batch 512, UBatch 256, Threads 6, MTP OFF**. Это текущая рабочая конфигурация, но не заявление о найденном глобальном оптимуме. Reference измеряется заново в той же серии, что и кандидаты.
+
+Для обычного использования не нужно вручную вызывать `make-host`, `v4-probe` и `v4-plan` по отдельности. Откройте **Dev1 Lab → V4: пошаговая подготовка и запуск screening**. Мастер последовательно проведёт все подготовительные этапы и объяснит, что делает каждый из них.
+
+### Что делает мастер
+
+**Шаг 1 — host.json.** Это локальная карта путей: `llama-server.exe`, два GGUF shard, CUDA vendor directory, корень проекта, отдельный порт лаборатории `18083`, защищённый рабочий порт `18082` и индекс GPU. Секретов в файле нет.
+
+- Если `data/dev1/host.json` отсутствует, мастер создаст его из актуального `config/qwen4.psd1`.
+- Если файл уже существует, мастер покажет пути и спросит, использовать ли его. Ответ `N` сохраняет старый файл в backup и создаёт новый.
+- Затем проверяется наличие backend, обоих shard, vendor directory и корня проекта. Если путь не найден, мастер останавливается до probe.
+
+**Шаг 2 — capability probe.** Запускаются только `llama-server.exe --version` и `llama-server.exe --help`. Модельные веса не загружаются, инференс не выполняется. Проверяются закреплённый commit `59b7165`, обязательные CLI-флаги, поддержка MTP и MoE Expert Cache. Результат сохраняется в уникальный файл под `data/dev1/capabilities/`. Если backend обновлён или его возможности отличаются, план строится по новому probe.
+
+**Шаг 3 — v4-plan.** Это офлайн-построение плана: GPU и сервер не запускаются, `config/qwen4.psd1` не изменяется. Мастер спрашивает число случаев, включая контрольный профиль: 8, 12, 18 или полный доступный набор (до 23). Полный набор зависит от возможностей backend: неподдерживаемые MTP/MoE варианты исключаются автоматически.
+
+Перед сохранением мастер показывает все профили и грубую оценку времени. Полная серия — ориентировочно 5–6,5 часов по длительности предыдущего cold-прогона Q8 U256; фактическое время зависит от запуска backend и каждого профиля. Все случаи выполняются последовательно.
+
+### Что входит в screening
+
+Каждый случай сохраняет контекст 131072 и использует один холодный запрос примерно на 109421 входной токен и 192 выходных токена. Проверяются:
+
+| Направление | Значения |
+|---|---|
+| Batch / UBatch | 512/384, 512/512, 1024/256, 1024/512, 1024/768, 1024/1024, 2048/512, 2048/1024 |
+| MTP | Depth 1 и 3, если разрешены capability probe и backend gate |
+| MoE Expert Cache | 256, 512, 1024 MiB, если backend распознаёт параметр |
+| Fit target | 768, 1280, 1536, 2048 MiB |
+| CPU threads | 4, 8, 12 |
+| Batch threads | 6, 12 |
+
+UBatch 768/1024 и Expert Cache могут упереться в доступную память; runner обязан остановить небезопасный случай через существующий memory guard. Не обходите этот guard.
+
+### Запуск реальной матрицы
+
+После построения плана мастер отдельно спрашивает, запускать ли screening сейчас. Если ответить `N`, план останется сохранённым в `data/dev1/plans/`; позже его можно выбрать через **Dev1 Lab → run**. Никакого инференса в этом случае не происходит.
+
+Если ответить `Y`, мастер:
+
+1. Проверит, что процессный scan доступен и нет работающих серверов, legacy matrix или конкурирующих inference/optimizer процессов.
+2. Спросит имя запуска и таймаут одного запроса (3600, 5400 или 7200 секунд).
+3. Покажет итоговую команду и потребует вручную ввести `EXECUTE`.
+4. Запустит случаи последовательно. Каждый случай использует принадлежащий лаборатории backend на порту 18083; перед запуском проверяются protected ports, backend/model/code provenance, RAM/VRAM и telemetry.
+5. Сохранит checkpoint и evidence под `data/dev1/runs/<имя-запуска>`.
+
+При технической ошибке runner останавливается, сохраняет состояние и не маскирует ошибку как PASS. После разбора причины тот же план можно возобновить через **Dev1 Lab → run** с параметром resume. По завершении мастер может сформировать JSON/Markdown report.
+
+**Границы результата:** screening — это ранжирование, а не production acceptance. Каждый профиль получает один cold performance run; warm workload, точное качество и реальная OpenCode-сессия здесь не проверяются. Оценка mixed time экстраполирует короткий decode до 4096 токенов и является эвристикой, а не измеренным временем агентской работы. MTP-кандидаты проходят полноценную проверку только на следующем этапе.
+
+### Этап 3. Adaptive refinement / ABBA validation
+
+После one-factor screen `v4-combine-plan` использует измеренные результаты, выбирает лучший прошедший профиль в каждом доступном измерении и строит ограниченный набор парных комбинаций. При малом бюджете первый этап равномерно распределяет случаи по Batch/UBatch, MTP, MoE Cache, Fit Target и потокам.
+
+Запустите комбинационный план через обычный `run` с явным `--execute`, затем создайте `v4-report`. Только после завершённого combination-screen `v4-refine-plan` выбирает одного из трёх лучших измеренных кандидатов и создаёт 12 парных случаев:
+
+- рабочий reference Q8/Q8 U256 и кандидат;
+- последовательность ABBA на двух seed (281 и holdout 593);
+- три workload: warm multi-turn, near-capacity exact quality и sandboxed code repair/tool workflow.
+
+План можно создать отдельно для кандидата №1, №2 или №3. Затем `show-plan`, DRY RUN, явное `EXECUTE`, `status` и `report`.
+
+Даже положительный результат не меняет `config/qwen4.psd1` автоматически. Две парные серии — ограниченное свидетельство, не статистическая эквивалентность. Перед сменой рабочего профиля остаются реальный OpenCode CLI verify/chat, длительная нагрузка, restart/recovery и ручная проверка provenance.
+
+## 7. Dev1 Lab: основные команды
+
+Все команды доступны из меню **DEV1 LAB**. Для нового цикла v4 используйте пункт **V4: пошаговая подготовка и запуск screening**; он сам создаст или проверит `host.json`, выполнит capability probe и построит план. Отдельные команды оставлены для диагностики и ручного управления.
+
+- `make-host` — создать локальный `host.json` из актуального `config/qwen4.psd1`; файл содержит пути backend/model/vendor и параметры лаборатории, но не секреты. Существующий файл не перезаписывается автоматически.
+- `import-v2` — импортировать завершённую историческую матрицу; проверяет целостность и пригодность доказательств.
+- `plan-screen` / `plan-validate` / `plan-mtp` — legacy планы v3.
+- `v4-probe` / `v4-plan` / `v4-combine-plan` / `v4-refine-plan` — capability probe, one-factor screen, построение комбинаций из результатов и ABBA validation.
+- `run` — dry-run по умолчанию; live требует `--execute` и подтверждения через меню.
+- `status` — состояние runner и checkpoint.
+- `report` / `v4-report` — offline анализ завершённых результатов.
+- `final-audit` — независимое воспроизведение доказательств без GPU.
+- `bundle` / `final-bundle` — упаковка завершённых результатов.
+
+Результаты, планы, host configuration, corpora и логи Dev1 хранятся в `data/dev1/`. Не помещайте их в публичные исходники.
+
+## 8. OpenCode integration
+
+В `integrations/opencode/` находятся:
+
+- `opencode_provider.py` — provider `qwen4-abl`;
+- `sync_opencode.py` — `sync` и `check` конфигурации;
+- `verify_opencode.py` — сверка с живым сервером и короткий chat verify.
+
+Синхронизация обновляет model ID и context window по данным сервера и создаёт backup конфигурации. `verify-chat` выполняет реальный inference-запрос и поэтому не должен запускаться параллельно с матрицей или другим inference.
+
+## 9. Структура проекта и runtime
+
+Все Python-команды меню, TestGate и вспомогательных BAT запускаются через `core/python313/python.exe -B`. Системный Python пользователя может быть установлен, но проект его не обнаруживает и не использует. HF-зависимости изолированы в игнорируемом `.venv/hf`.
+
 
 ```text
 qwen4-abl/
 ├── README.md
 ├── qwen4-menu.bat
 ├── testgate.bat
-├── diff.zip                    # генерируемый diff-экспорт; игнорируется Git
-├── source_YYYYMMDD-HHMMSS.zip  # генерируемый source-экспорт; игнорируется Git
-├── .gitignore
-├── tools/project_transfer/
-│   ├── capture_worktree_diff.bat
-│   ├── capture_worktree_diff.py
-│   ├── package_source_zip.bat
-│   ├── package_source_zip.py
-│   └── transfer_common.py
-├── config/
-│   └── qwen4.psd1
+├── config/qwen4.psd1
 ├── core/
 │   ├── common.ps1
-│   └── lifecycle.ps1
+│   ├── lifecycle.ps1
+│   └── python313/          # committed embedded CPython 3.13.3 runtime
 ├── management/
 │   ├── qwen4-menu.ps1
 │   ├── server/
-│   │   ├── start-qwen4-abliterated.ps1
-│   │   ├── stop-qwen4-abliterated.ps1
-│   │   ├── status-qwen4-abliterated.ps1
-│   │   └── rotate-api-key.ps1
 │   └── diagnostics/
-│       └── diagnose-qwen4.ps1
 ├── testing/
+│   ├── testgate.py          # orchestrator + per-run logs under tmp/testgate/
+│   ├── run_tests.py         # offline/unit/integration suite
 │   ├── smoke/
-│   │   ├── test-backend.ps1
-│   │   └── test-qwen4-api.ps1
 │   ├── acceptance/matrix/
-│   │   ├── launch-qwen4-matrix.ps1
-│   │   ├── run-qwen4-matrix.ps1
-│   │   ├── status-qwen4-matrix.ps1
-│   │   └── references/
 │   ├── harness/
-│   │   └── mock_server.py
-│   ├── tests/
-│   └── run_tests.py
+│   └── tests/
 ├── optimization/
-│   ├── benchmark-qwen4.ps1
-│   ├── optimize-qwen4.ps1
-│   ├── analyze_matrix.py
 │   └── baselines/
 ├── lab/dev1/
 │   ├── lab.py
-│   ├── quality_lab.py
-│   └── v3_*.py
+│   ├── v3_*.py
+│   └── v4_matrix.py
 ├── integrations/opencode/
-│   ├── opencode_provider.py
-│   ├── sync_opencode.py
-│   └── verify_opencode.py
+├── tools/model_download/
+│   ├── hf_model.py
+│   └── hf_cli.py
 └── data/
     ├── state/
     ├── logs/
@@ -98,242 +328,27 @@ qwen4-abl/
     └── dev1/
 ```
 
-### Назначение каталогов
-
-| Каталог | Назначение |
+| Путь | Содержимое |
 |---|---|
-| `config/` | Основная конфигурация запуска Qwen4. |
-| `core/` | Общие PowerShell-функции, разрешение путей, API, идентификация процессов и lifecycle. |
-| `management/` | Главное интерактивное меню, управление сервером и диагностика. |
-| `testing/smoke/` | Быстрые проверки backend и HTTP API. |
-| `testing/acceptance/matrix/` | Последовательная матрица приёмки 128K и её неизменяемые reference-файлы. |
-| `testing/harness/` | Синтетический mock backend для тестирования runner; не является Qwen4 и не измеряет GPU. |
-| `testing/tests/` | Автоматические offline/unit/integration tests. |
-| `optimization/` | Бенчмаркинг, KV-эксперименты и offline-анализ результатов. |
-| `optimization/baselines/` | Зафиксированные performance baselines. |
-| `lab/dev1/` | Исходники Dev1 Lab: планировщик, API, host, runner, workloads и отчёты. |
-| `integrations/opencode/` | Рабочий Python-коннектор OpenCode `qwen4-abl`. |
-| `tools/project_transfer/` | Сбор Git diff и чистого source ZIP для передачи проекта на аудит. |
-| `data/` | Runtime-данные: PID, логи, результаты, секреты и состояние Dev1 Lab. Не смешиваются с кодом. |
-
-## Главное меню
-
-Запускайте из корня:
-
-```powershell
-.\qwen4-menu.bat
-```
-
-Меню умеет:
-
-- находить точки входа и показывать их по функциональным группам;
-- принимать номер, ID или часть названия;
-- дополнять Tab названия команд, допустимые значения и пути;
-- читать верхнеуровневые параметры PowerShell-скриптов и задавать вопросы по их параметрам;
-- проверять конкурирующие процессы и блокировать опасный параллельный запуск;
-- запускать PowerShell-команды в дочернем процессе, чтобы `exit` в скрипте не закрывал само меню;
-- собирать `diff.zip` и timestamped `source_YYYYMMDD-HHMMSS.zip` через отдельную группу `ПЕРЕДАЧА ПРОЕКТА`.
-
-### Подтверждения
-
-Используется стандартная английская нотация:
-
-- `Y/n` — безопасное действие: Enter означает **Yes**;
-- `y/N` — изменение состояния, конфигурации, сервера или длительный запуск: Enter означает **No**.
-
-Esc отменяет текущий вопрос. Не заменяйте эти обозначения русскими `Д/Н`: они специально приведены к привычной для CLI-конвенции.
-
-Полезные режимы launcher:
-
-```powershell
-.\qwen4-menu.bat -ListOnly
-.\qwen4-menu.bat -SelfTest
-```
-
-`-SelfTest` разбирает AST параметров всех зарегистрированных PowerShell entry points, проверяет дубли ID и возвращает ненулевой process exit code при ошибке. Это проверка меню и синтаксического разбора, не запуск модели.
-
-## Конфигурация и runtime-пути
-
-Основная конфигурация: `config/qwen4.psd1`.
-
-В ней задаются backend, vendor, GGUF shards, alias, endpoint, context, batch, threads, KV cache, mmap/lazy mode, fit и API-key settings. Относительные пути разрешаются от корня проекта, а не от каталога конкретного скрипта.
-
-Текущий вручную выбранный рабочий профиль после просмотра Final Acceptance:
-
-- `ContextSize = 131072`;
-- `BatchSize = 512`, `UBatchSize = 256`, `Threads = 6`;
-- `CacheTypeK = q8_0`, `CacheTypeV = q8_0`;
-- `FitMode = on`, `LoadMode = mmap`, `LazyMode = on`;
-- GPU layer count оставлен автоматическому `--fit`;
-- ручной tensor override не задан;
-- MTP остаётся выключенным, пока не запрошен явно.
-
-Общие пути runtime:
-
-| Данные | Путь |
-|---|---|
-| API key | `data/secrets/api-key.txt` |
-| Mock-only key | `data/secrets/mock-api-key.txt` |
-| Server PID и matrix PID | `data/state/` |
-| Указатель на последний log | `data/state/latest-log.txt` |
-| Server logs | `data/logs/` |
-| Benchmark / matrix runs и их ZIP | `data/benchmarks/` |
-| Dev1 host config, планы, runs и corpora | `data/dev1/` |
-| Экспорт diff для аудита | `diff.zip` (корень проекта) |
-| Полный снимок исходников | `source_YYYYMMDD-HHMMSS.zip` (корень проекта) |
-
-Файлы из `data/` не являются исходниками. Они создаются во время работы и исключены из поставляемого кода, кроме пустых `.gitkeep` для структуры каталогов.
-
-### Перенос существующего API key
-
-Секрет из старой плоской папки `api-key.txt` намеренно не включён в архив. Если требуется сохранить прежний ключ, до запуска сервера скопируйте его в `data/secrets/api-key.txt`. Если старый ключ не нужен, ничего копировать не требуется: сервер создаст новый. После смены ключа синхронизируйте OpenCode через меню.
-
-## Управление сервером
-
-Основные точки входа находятся в `management/server/`:
-
-- `start-qwen4-abliterated.ps1` — проверка файлов, backend preflight, генерация/чтение ключа, безопасный restart и запуск сервера;
-- `stop-qwen4-abliterated.ps1` — останавливает только подтверждённый процесс этого пакета;
-- `status-qwen4-abliterated.ps1` — health, PID, контекст, RAM/VRAM, pagefile и endpoint;
-- `rotate-api-key.ps1` — останавливает управляемый сервер, меняет ключ и очищает пользовательскую переменную окружения.
-
-Общие функции находятся в `core/common.ps1` и `core/lifecycle.ps1`. Все серверные скрипты используют единые пути через `Get-QwenPaths`; не создавайте локальные копии `common.ps1` в функциональных папках.
-
-## Тестирование и приёмка
-
-### Быстрые smoke tests
-
-Через меню доступны:
-
-- backend/GGUF preflight;
-- короткий API generation test;
-- отдельный tool-call smoke test.
-
-### Фиксированная матрица 128K
-
-Матрица находится в `testing/acceptance/matrix/`. Контекст всех inference-профилей фиксирован на `131072`. Reference-файлы лежат отдельно в `references/`.
-
-Запуск из меню: **Приёмка / Матрица 128K → Запустить матрицу 128K (в фоне)**.
-
-Результаты, telemetry, server logs и ZIP сохраняются в `data/benchmarks/`. Статус можно посмотреть из меню или командой:
-
-```powershell
-.\qwen4-menu.bat
-```
-
-Выберите `Статус матрицы и текущего случая`.
-
-### Автоматические Python tests
-
-Из корня проекта:
-
-```powershell
-py -3 -B testing/run_tests.py
-powershell -NoProfile -ExecutionPolicy Bypass -File .\management\qwen4-menu.ps1 -SelfTest
-```
-
-Либо запустите обе проверки одной командой: `testgate.bat`. TestGate останавливается на первой ошибке и возвращает ненулевой код.
-
-Тесты используют стандартную библиотеку Python и локальные mock fixtures. Они не требуют загрузки Qwen4 и не запускают реальный GPU inference. В suite входят тесты Dev1 API/core/fixture/runner/report, quality corpus, matrix analysis, OpenCode connector и layout проекта.
-
-## Оптимизация
-
-`optimization/` содержит:
-
-- `benchmark-qwen4.ps1` — захват последней пары timing, текущего сервера или старый режим Matrix;
-- `optimize-qwen4.ps1` — контролируемый KV cache эксперимент с baseline, telemetry и rollback;
-- `analyze_matrix.py` — offline screening результатов матрицы;
-- `baselines/baseline-q8_0-128k.json` — исторический Q8/Q8 U128 reference; не перезаписывать;
-- `baselines/working-profile-q8_0-128k-u256.json` — evidence для выбранного оператором рабочего Q8/Q8 U256.
-
-Текущий конфиг установлен на Q8/Q8 U256. Выбор сделан оператором после анализа `final-128k`: кандидат прошёл собственный screening и long-tools case, но автоматический парный gate остался `KEEP_REFERENCE`, поскольку контрольный Q8/U128 не прошёл финальный JSON-only gate. Это ручное решение о рабочем профиле, а не утверждение, что automated gate или production approval прошли. Исторический reference U128 сохранён отдельно.
-
-Результаты новых запусков пишутся в `data/benchmarks/` и `data/dev1/`. Экспорты для передачи проекта (`diff.zip`, `source_YYYYMMDD-HHMMSS.zip`) создаются в корне проекта и исключены из Git через `.gitignore`.
-
-## Dev1 Lab
-
-`lab/dev1/` содержит отдельный экспериментальный harness:
-
-- offline import/screening/planning;
-- probe, pilot, validation и отдельный MTP plan;
-- host/backend provenance и integrity checks;
-- строго последовательный runner, telemetry, resume и report.
-
-Команды запускаются через пункт Dev1 Lab в меню. Live inference требует отдельного подтверждения `--execute` и дополнительного ввода `EXECUTE`. По умолчанию `run` — DRY RUN. Dev1 Lab проверяет PID матрицы в `data/state/matrix-runner.pid` и не должен конкурировать с v2 сервером/матрицей.
-
-`testing/harness/mock_server.py` — только синтетический тестовый сервер для проверки протокола и runner. Его результаты не являются измерениями Qwen4.
-
-## Финальная приёмка 128K после завершённой v2
-
-В меню **DEV1 LAB → final-run** укажите ZIP или каталог завершённой матрицы v2. Существующий архив данных не включён в исходники. Сначала остановите production/v2 llama-server (18082) и исходный сервер (18081), не запускайте OpenCode-запросы параллельно. По умолчанию host берётся из фактической папки проекта и известных путей LM Studio; при отличиях используйте `make-host` и отредактируйте `data/dev1/host.json`.
-
-Контекст всех профилей 131072, backend commit 59b7165, batch 512, threads 6, fit 1024, mmap/lazy, Flash Attention ON. Проверяются Q8/Q8 U128 (новый контроль на новой нагрузке), Q8/Q8 U256, Q4/Q4 U256, Q4/Q8 U256, Q4/Q4 U256 MTP1 или явно выбранный MTP3. Старые 109421-токенные performance запросы не повторяются. Q8/U256 необходим, чтобы отделить эффект ubatch от квантования KV.
-
-Первый этап: короткий полный sandboxed tool/coding roundtrip на каждом профиле, затем один калиброванный корпус 123000 ±128 входных токенов; четыре точных ответа retrieval/reasoning, измерение переиспользования кеша, отдельная 1536-токенная генерация в тёплом контексте. Время и качество считаются отдельно. Второй этап запускается автоматически только для прошедшего кандидата: Q8 контроль и выбранный профиль получают одинаковый независимый 110000-токенный coding/tool corpus (оставляется запас под результаты инструментов). При отсутствии допустимого кандидата второй этап пропускается. Техническая ошибка останавливает прогон с сохранением доказательств, успешные случаи при `--resume` не повторяются.
-
-Команды из корня (PowerShell; `--execute` явно разрешает инференс):
-
-```powershell
-python -B lab/dev1/lab.py final-run "C:\path\to\completed-v2.zip"
-python -B lab/dev1/lab.py final-run "C:\path\to\completed-v2.zip" --mtp-depth 3 --execute
-python -B lab/dev1/lab.py final-status
-```
-
-Для завершённых старых запусков используйте read-only аудит (выходной JSON вне каталога запуска):
-
-```powershell
-python -B lab/dev1/lab.py final-audit "data/dev1/runs/final-128k" --historical "C:\path\to\completed-v2.zip" --out "data/dev1/final-128k-audit.json"
-```
-
-Он проверяет сохранённые артефакты, воспроизводит SSE, счётчики и verdict без запуска GPU. Старый `KEEP_REFERENCE` сохраняется; `REFERENCE_CONTROL_FAILED` означает несостоявшееся парное сравнение, не отклонение кандидата. Markdown-ограждения диагностируются отдельно, но не проходят строгий JSON-gate. Импорт v2 сверяет финал, checkpoint и сырые данные и фиксирует content SHA-256. После обновления кода старые live-run нельзя продолжать с `--resume`: provenance изменилось. Сохраняйте старый архив и используйте новый run-name для нового эксперимента.
-
-Первая команда только печатает план. Вторая использует экспериментальный MTP3 на подтверждённом историческом backend; без `--mtp-depth 3` используется MTP1. Сохраните тот же путь, MTP depth и `--run-name` при resume. `--resume --retry-failed` разрешено только после разбора FAILED. В меню live-run запускается отдельным процессом; статус — `final-status`, а stdout/stderr в `data/dev1/launch-logs/`.
-
-Отчёт `data/dev1/runs/final-128k/final-report.json` и `.md`, итоговый архив `data/dev1/exports/final-128k.zip`. Отдельные сырые артефакты, SHA-256, frozen corpora и телеметрия сохраняются в run-каталоге. Для этого запуска автоматический результат остался `KEEP_REFERENCE`: контроль Q8/U128 провалил финальный JSON-only gate, хотя кандидат Q8/U256 прошёл собственный screening и независимый long-tools case. Поэтому автоматическое парное сравнение не считается пройденным. После просмотра результатов оператор отдельно выбрал Q8/Q8 U256 как рабочий профиль и изменил `config/qwen4.psd1`; доказательства и ограничение решения сохранены в `optimization/baselines/working-profile-q8_0-128k-u256.json`. Фактический OpenCode CLI verify/chat, длительная реальная нагрузка и проверка рестарта остаются отдельными проверками.
-
-## Передача проекта на аудит
-
-В меню есть два read-only экспорта (группа `ПЕРЕДАЧА ПРОЕКТА`):
-
-- `capture-diff` создаёт `diff.zip` в корне проекта. В него входят изменения tracked-файлов относительно `HEAD` (staged + unstaged), новые неигнорируемые файлы, binary patch, Git status/stat, диагностика whitespace и path-only дерево рабочего дерева. В отличие от обычного `git diff`, untracked-файлы добавляются явно.
-- `package-source` создаёт уникальный `source_YYYYMMDD-HHMMSS.zip` в корне проекта: полный чистый снимок исходников, `SOURCE_TREE_INDEX.txt` и `SOURCE_MANIFEST.json` с SHA256 каждого включённого файла.
-
-CLI-обёртки находятся в `tools/project_transfer/`. `capture_worktree_diff.bat` требует Git for Windows; `package_source_zip.bat` работает без Git. Оба используют `py -3 -B`.
-
-Оба экспортёра исключают `.git`, секреты, `data/state/latest-log.txt`, PID, локальные логи, `data/state`, `data/logs`, `data/benchmarks`, `data/dev1` runtime payloads, кэши и веса модели. В tree index показываются имена runtime-каталогов, но не их содержимое. Diff ZIP может содержать реальные изменения кода/конфигурации: перед отправкой просмотрите `diff.patch` и `WORKTREE_TREE.md`. Source ZIP предназначен для воспроизводимого обзора исходников; локальные host.json, планы, run evidence и секреты в него не входят.
-
-Оба архива — `diff.zip` и `source_YYYYMMDD-HHMMSS.zip` — создаются в корне проекта и явно добавлены в `.gitignore` (`/diff.zip`, `/source_*.zip`). Повторная упаковка не захватывает предыдущие ZIP и не создаёт рекурсивный рост.
-
-`data/state/latest-log.txt` явно добавлен в `.gitignore`. Если он уже был ранее добавлен в Git index, правило ignore само по себе не прекращает отслеживание. Проверьте `git ls-files --error-unmatch data/state/latest-log.txt`; если команда находит файл, один раз выполните `git rm --cached -- data/state/latest-log.txt` (локальный файл останется на диске).
-
-## OpenCode: рабочий коннектор qwen4-abl
-
-Используется Python-коннектор из `integrations/opencode/`:
-
-- `opencode_provider.py` — общий код probe, построения provider block, безопасного JSONC parsing/writing и verify;
-- `sync_opencode.py` — идемпотентная регистрация актуального model ID и context window из живого сервера;
-- `verify_opencode.py` — сверка конфигурации OpenCode с работающим сервером; `--chat` добавляет короткий inference smoke.
-
-В меню доступны:
-
-- `sync` — записать/обновить provider block с backup;
-- `check` — только проверить расхождения, без записи;
-- `verify` — сверить model ID и context;
-- `verify-chat` — то же плюс короткий chat-запрос.
-
-Коннектор принимает только явные HTTP loopback endpoints (`127.0.0.1`/`localhost` с портом, путь `/v1`); не следует редиректам и не использует системный HTTP proxy. `verify-chat` проверяет idle slot, ожидаемый model ID, точный `OK` и `stop`, но это прямой API smoke, а не запуск OpenCode CLI.
-
-Коннектор использует provider ID `qwen4-abl` и общий ключ `data/secrets/api-key.txt`. При наличии JSONC-комментариев коннектор отказывается переписывать файл, если явно не разрешена потеря комментариев. Существующая конфигурация OpenCode не заменяется целиком: обновляется только принадлежащий коннектору provider block.
-
-Старая альтернативная реализация `qwen4-direct` (`setup-opencode.ps1`) удалена из проекта, чтобы не было двух конкурирующих способов подключения. Актуальная интеграция — только Python-коннектор `qwen4-abl`.
-
-## Что намеренно не включено в архив
-
-- API keys и любые секреты;
-- `server.pid`, `matrix-runner.pid`, `data/state/latest-log.txt`;
-- ранее созданные `diff.zip` и `source_*.zip` в корне проекта;
-- накопленные логи и результаты benchmark/matrix;
-- `__pycache__`, `.pyc`, временные файлы;
-- старая нерабочая интеграция OpenCode `qwen4-direct`.
-
-Это не потеря исходников: runtime-состояние будет создано заново при первом запуске, а исходные baseline/reference JSON сохранены в `optimization/baselines/` и `testing/acceptance/matrix/references/`.
+| `data/secrets/` | API keys; не передавать и не коммитить. |
+| `data/state/` | PID, lock files и runtime state. |
+| `data/logs/` | Логи управляемого сервера и диагностик. |
+| `data/benchmarks/` | Результаты legacy benchmark/matrix. |
+| `data/dev1/` | Host config, планы, corpora, прогоны, телеметрия и отчёты Dev1. |
+| `.venv/hf/` | Изолированное окружение HF CLI на базе embedded Python; исключено из Git и source ZIP. |
+
+`data/` содержит локальные runtime-данные и не является частью чистого исходного кода. `data/state/latest-log.txt` — локальный указатель на последний лог; он игнорируется и не должен переноситься как исходник.
+
+## 10. Диагностика и безопасность
+
+- Не запускайте две матрицы или два benchmark одновременно.
+- Не запускайте live Dev1, пока занят production server, legacy matrix или защищённый порт.
+- Не завершайте процессы по одному PID без проверки принадлежности проекту.
+- Не обходите memory guard, telemetry guard или quality gate.
+- Не изменяйте исторические baseline-файлы; новые результаты сохраняйте в новых run directories.
+- После обновления backend повторите capability probe и создайте новый план.
+- Если загрузка HF прервана, повторите то же действие в меню: Hugging Face Hub поддерживает возобновление из staging-каталога.
+
+## 11. Лицензия
+
+См. `LICENSE` проекта и лицензионные условия загружаемых моделей и внешнего программного обеспечения. Лицензии модели, LM Studio/Bionic и OpenCode регулируются их соответствующими правообладателями.

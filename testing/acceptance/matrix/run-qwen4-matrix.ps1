@@ -1334,7 +1334,14 @@ if (-not $script:FatalStop) {
 $finalReport = Write-MatrixFinalReport
 $resultsBundle = Join-Path $benchRoot "$runId-results.zip"
 try {
-    Compress-Archive -Path (Join-Path $runDir '*') -DestinationPath $resultsBundle -CompressionLevel Optimal -Force -ErrorAction Stop
+    $bundleScript = Join-Path $paths.ProjectRoot 'tools\project_transfer\package_evidence.py'
+    $embeddedPython = Join-Path $paths.ProjectRoot 'core\python313\python.exe'
+    if (-not (Test-Path -LiteralPath $bundleScript -PathType Leaf)) { throw 'Evidence ZIP packager is missing.' }
+    if (-not (Test-Path -LiteralPath $embeddedPython -PathType Leaf)) { throw 'Embedded Python is missing; refusing unchecked results bundle.' }
+    $bundleOutput = & $embeddedPython -I -B $bundleScript --source $runDir --output $resultsBundle --project-root $paths.ProjectRoot 2>&1
+    $bundleExit = $LASTEXITCODE
+    $bundleOutput | ForEach-Object { Write-MatrixLog ([string]$_) $(if ($bundleExit -eq 0) { 'INFO' } else { 'ERROR' }) }
+    if ($bundleExit -ne 0) { throw "Evidence ZIP packager returned exit code $bundleExit." }
     Add-Content -LiteralPath (Join-Path $runDir 'report.md') -Value "`r`n- Results bundle: $resultsBundle" -Encoding UTF8
     if ($finalReport) {
         $finalReport | Add-Member -NotePropertyName ResultsBundlePath -NotePropertyValue $resultsBundle -Force

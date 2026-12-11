@@ -251,14 +251,20 @@ def bundle_final(root,out):
     root=Path(root); out=Path(out); out.parent.mkdir(parents=True,exist_ok=True)
     if out.exists(): raise FileExistsError(out)
     if out.resolve().is_relative_to(root.resolve()): raise ValueError('bundle must be outside run')
+    from transfer_common import is_secret_path, known_secret_values, verify_zip
+    expected=[]
     fd,tmp=tempfile.mkstemp(prefix='.final-',suffix='.zip',dir=out.parent); os.close(fd)
     try:
         with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
             for f in sorted(root.rglob('*')):
                 if f.is_symlink(): raise ValueError('symlink in run output')
-                if f.is_file(): z.write(f,root.name+'/'+f.relative_to(root).as_posix())
-        with zipfile.ZipFile(tmp) as z:
-            if z.testzip() is not None: raise RuntimeError('ZIP CRC verification failed')
+                if f.is_file():
+                    relative=f.relative_to(root).as_posix()
+                    if is_secret_path(relative): continue
+                    name=root.name+'/'+relative
+                    z.write(f,name); expected.append(name)
+        verify_zip(Path(tmp),expected,allow_run_files=True,
+                   forbidden_values=known_secret_values(Path(__file__).resolve().parents[2]))
         os.replace(tmp,out)
     finally:
         if os.path.exists(tmp): os.unlink(tmp)

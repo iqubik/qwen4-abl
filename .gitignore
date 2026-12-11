@@ -25,5 +25,8 @@ data/dev1/*
 # Python caches and virtual environments
 __pycache__/
 *.py[cod]
-.venv/
-venv/
+/.venv/
+
+# Project-owned temporary files and TestGate run logs
+/tmp/*
+!/tmp/AGENTS.md

@@ -1,6 +1,13 @@
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from quality_lab import build, score, score_response, sha
+
+ROOT = Path(__file__).resolve().parents[2]
 
 class QualityTest(unittest.TestCase):
     @classmethod
@@ -35,5 +42,14 @@ class QualityTest(unittest.TestCase):
         self.assertTrue(score_response(self.m,r)['quality_gate_passed'])
         r['usage']['prompt_tokens']=500; self.assertFalse(score_response(self.m,r)['quality_gate_passed'])
         r['usage']['prompt_tokens']=109000; r['choices'][0]['finish_reason']='length'; self.assertFalse(score_response(self.m,r)['quality_gate_passed'])
+    def test_cli_missing_paths_are_user_errors_without_traceback(self):
+        result=subprocess.run([sys.executable,'-B',str(ROOT/'lab'/'dev1'/'quality_lab.py'),'score',
+                               str(ROOT/'tmp'/'definitely-missing-manifest.json'),
+                               str(ROOT/'tmp'/'definitely-missing-response.json')],
+                              cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                              text=True,encoding='utf-8',errors='replace',check=False)
+        self.assertEqual(result.returncode,2,result.stdout)
+        self.assertIn('manifest file does not exist',result.stdout)
+        self.assertNotIn('Traceback',result.stdout)
 
 if __name__=='__main__': unittest.main()
