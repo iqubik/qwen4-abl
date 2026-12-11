@@ -77,7 +77,6 @@ if (-not $SkipBackendCheck) {
     } else {
         & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1")
     }
-    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Backend preflight failed." }
 }
 
 New-Item -ItemType Directory -Force -Path $paths.StateDirectory, $paths.LogDirectory | Out-Null

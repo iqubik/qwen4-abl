@@ -60,17 +60,64 @@ function Add-QwenTimingEvents {
     return $pairs.ToArray()
 }
 
+function Open-QwenTimingReadStream {
+    param([Parameter(Mandatory)][string]$Path)
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    try {
+        return [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read, $share)
+    } catch {
+        throw "Cannot read server timing log '$Path' while it is in use: $($_.Exception.Message)"
+    }
+}
+
+function Read-QwenTimingFileBytes {
+    param([Parameter(Mandatory)][string]$Path)
+    $stream = Open-QwenTimingReadStream -Path $Path
+    $memory = New-Object System.IO.MemoryStream
+    try {
+        $stream.CopyTo($memory)
+        return ,$memory.ToArray()
+    } finally {
+        $stream.Dispose()
+        $memory.Dispose()
+    }
+}
+
+function Copy-QwenTimingLogEvidence {
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$DestinationPath
+    )
+    $parent = Split-Path -Parent $DestinationPath
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    $source = Open-QwenTimingReadStream -Path $SourcePath
+    $destination = $null
+    try {
+        $destination = [System.IO.File]::Open($DestinationPath,
+            [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::Read)
+        $source.CopyTo($destination)
+    } finally {
+        if ($destination) { $destination.Dispose() }
+        $source.Dispose()
+    }
+    return $DestinationPath
+}
+
 function Get-QwenTimingPairsFromFile {
     param([Parameter(Mandatory)][string]$LogPath)
     $pending = @{}
-    $lines = [System.IO.File]::ReadAllLines($LogPath, [System.Text.Encoding]::UTF8)
+    $bytes = Read-QwenTimingFileBytes -Path $LogPath
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    $lines = @($text -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
     return @(Add-QwenTimingEvents -Lines $lines -PendingByTask $pending)
 }
 
 function New-QwenTimingCursor {
     param([Parameter(Mandatory)][string]$LogPath)
     $item = Get-Item -LiteralPath $LogPath -ErrorAction Stop
-    $bytes = [System.IO.File]::ReadAllBytes($item.FullName)
+    $bytes = Read-QwenTimingFileBytes -Path $item.FullName
     $lastNewline = [Array]::LastIndexOf($bytes, [byte]10)
     $completeLength = $lastNewline + 1
     $pendingBytes = New-Object byte[] ($bytes.Length - $completeLength)
@@ -102,9 +149,7 @@ function Read-QwenTimingCursor {
         throw 'The server log was truncated while CaptureCurrent was waiting.'
     }
 
-    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
-    $stream = [System.IO.File]::Open($Cursor.Path, [System.IO.FileMode]::Open,
-        [System.IO.FileAccess]::Read, $share)
+    $stream = Open-QwenTimingReadStream -Path $Cursor.Path
     $memory = New-Object System.IO.MemoryStream
     try {
         if ($stream.Length -lt $Cursor.Offset) {
@@ -156,4 +201,16 @@ function Get-QwenFirstTimingPairSinceCursor {
     $pairs = @(Read-QwenTimingCursor -Cursor $Cursor)
     if ($pairs.Count -eq 0) { return $null }
     return $pairs[0]
+}
+
+function Get-QwenSlotContextValue {
+    param([Parameter(Mandatory)]$Response)
+    $slot = $Response
+    while ($slot -is [System.Array]) {
+        if ($slot.Count -eq 0) { return $null }
+        $slot = $slot[0]
+    }
+    $context = $slot.PSObject.Properties['n_ctx']
+    if ($context) { return [int]$context.Value }
+    return $null
 }

@@ -3,6 +3,7 @@ param([switch]$EnableMtp)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
+. (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
 
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
@@ -58,54 +59,32 @@ if ($runtimeDll) {
     Write-Warning "cudart64_110.dll not found in configured LM Studio folders. The backend may use a different runtime layout."
 }
 
-$versionText = (& $paths.Server --version 2>&1 | Out-String).Trim()
-$helpText = (& $paths.Server --help 2>&1 | Out-String)
-if ([string]::IsNullOrWhiteSpace($helpText)) {
-    throw "Could not read llama-server --help. Check the backend executable and DLL dependencies."
+$versionResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--version')
+Write-Host 'llama-server --version stdout:'
+Write-Host $versionResult.StdOut
+Write-Host 'llama-server --version stderr:'
+Write-Host $versionResult.StdErr
+if ($versionResult.ExitCode -ne 0) {
+    throw "llama-server --version exited with code $($versionResult.ExitCode)."
 }
-
-$requiredOptions = @(
-    "--ctx-size", "--cache-type-k", "--cache-type-v", "--jinja",
-    "--no-webui", "--parallel", "--batch-size", "--ubatch-size",
-    "--threads", "--load-mode", "--lazy-mode", "--fit", "--fit-target",
-    "--verbose"
-)
-$missing = @()
-foreach ($option in $requiredOptions) {
-    if ($helpText.IndexOf($option, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        $missing += $option
-    }
+$helpResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--help')
+Write-Host 'llama-server --help stdout:'
+Write-Host $helpResult.StdOut
+Write-Host 'llama-server --help stderr:'
+Write-Host $helpResult.StdErr
+if ($helpResult.ExitCode -ne 0) {
+    throw "llama-server --help exited with code $($helpResult.ExitCode)."
 }
-if ($EnableMtp) {
-    foreach ($option in @("--spec-type", "--spec-draft-n-max")) {
-        if ($helpText.IndexOf($option, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
-            $missing += $option
-        }
-    }
-}
-if ($missing.Count -gt 0) {
-    throw ("Backend is missing required options: " + ($missing -join ", "))
-}
-
-$apiKeyFileSupported = $helpText.IndexOf("--api-key-file", [StringComparison]::OrdinalIgnoreCase) -ge 0
-$apiKeyEnvSupported = $helpText.IndexOf("LLAMA_API_KEY", [StringComparison]::OrdinalIgnoreCase) -ge 0
+$versionText = ($versionResult.StdOut + "`n" + $versionResult.StdErr).Trim()
+$helpText = $helpResult.StdOut + "`n" + $helpResult.StdErr
+$contract = Assert-QwenBackendPreflightContract -VersionText $versionText `
+    -HelpText $helpText -MinimumBuild ([int]$config.MinimumLlamaCppBuild) `
+    -EnableMtp:$EnableMtp
+$buildInfo = $contract.BuildInfo
+$apiKeyFileSupported = $contract.ApiKeyFileSupported
+$apiKeyEnvSupported = $contract.ApiKeyEnvSupported
 if (-not $apiKeyFileSupported -and -not $apiKeyEnvSupported) {
     Write-Warning "Backend help did not advertise --api-key-file or LLAMA_API_KEY. API authentication will need separate review."
-}
-
-# This LM Studio build reports local build 1, but commit 59b7165 maps to upstream b12973.
-$commitMatch = [regex]::Match($versionText, "(?i)\bcommit\s+([0-9a-f]{7,40})")
-$commit = if ($commitMatch.Success) { $commitMatch.Groups[1].Value.ToLowerInvariant() } else { "" }
-$knownCommitBuilds = @{ "59b7165" = 12973 }
-$buildInfo = "unknown (commit not mapped)"
-if ($commit -and $knownCommitBuilds.ContainsKey($commit)) {
-    $effectiveBuild = [int]$knownCommitBuilds[$commit]
-    $buildInfo = "upstream-equivalent b$effectiveBuild (commit $commit)"
-    if ($effectiveBuild -lt [int]$config.MinimumLlamaCppBuild) {
-        throw "Backend b$effectiveBuild is older than required b$($config.MinimumLlamaCppBuild)."
-    }
-} else {
-    Write-Warning "Could not map this backend commit to an upstream build. Actual model load remains the compatibility test."
 }
 
 Write-Host ""

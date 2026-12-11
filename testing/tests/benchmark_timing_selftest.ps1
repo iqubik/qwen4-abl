@@ -11,6 +11,27 @@ function Get-TestLine([int]$Slot, [int]$Task, [string]$Kind, [int]$Tokens) {
     return "slot print_timing: id $Slot | task $Task | $metric = 100.0 ms / $Tokens tokens ( 1.0 ms per token, 10.0 tokens per second)"
 }
 
+function New-OpenTestWriter([string]$Path, [byte[]]$InitialBytes) {
+    $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Create,
+        [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    if ($InitialBytes.Length -gt 0) {
+        $stream.Write($InitialBytes, 0, $InitialBytes.Length)
+        $stream.Flush()
+    }
+    return $stream
+}
+
+function Write-TestBytes($Stream, [string]$Text) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+    $Stream.Write($bytes, 0, $bytes.Length)
+    $Stream.Flush()
+}
+
+function Write-TestRawBytes($Stream, [byte[]]$Bytes) {
+    $Stream.Write($Bytes, 0, $Bytes.Length)
+    $Stream.Flush()
+}
+
 $testRoot = Join-Path (Join-Path $root 'tmp\tests') ('qwen-timing-selftest-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 try {
@@ -25,6 +46,9 @@ try {
     Assert-Equal $latestPairs[0].TaskId 10 'CaptureLatest task identity'
     Assert-Equal $latestPairs[0].PromptTiming.Tokens 10 'CaptureLatest prompt tokens'
     Assert-Equal $latestPairs[0].DecodeTiming.Tokens 5 'CaptureLatest decode tokens'
+    $nestedSlots = New-Object object[] 1
+    $nestedSlots[0] = @([pscustomobject]@{ n_ctx = 131072 })
+    Assert-Equal (Get-QwenSlotContextValue -Response $nestedSlots) 131072 'slot context from nested API array'
 
     $cursorPath = Join-Path $testRoot 'current.log'
     @(
@@ -57,6 +81,72 @@ try {
     $initialPartialPath = Join-Path $testRoot 'initial-partial.log'
     $initialPrompt = Get-TestLine 2 31 'prompt eval time' 31
     $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+    # Keep one writer open with FileShare.Read throughout each test. This matches
+    # Start-Process stderr redirection and reproduces the original sharing failure.
+    $openPath = Join-Path $testRoot 'open-writer.log'
+    $openInitial = ((Get-TestLine 5 90 'prompt eval time' 90) + "`n" +
+        (Get-TestLine 5 90 'eval time' 9) + "`n" +
+        (Get-TestLine 5 91 'prompt eval time' 91) + "`n")
+    $openWriter = New-OpenTestWriter $openPath ([System.Text.Encoding]::UTF8.GetBytes($openInitial))
+    try {
+        $legacyRejected = $false
+        try { $null = [System.IO.File]::ReadAllLines($openPath, [System.Text.Encoding]::UTF8) }
+        catch [System.IO.IOException] { $legacyRejected = $true }
+        Assert-Equal $legacyRejected $true 'open-writer fixture reproduces the original exclusive-read failure'
+        $openPairs = @(Get-QwenTimingPairsFromFile -LogPath $openPath)
+        Assert-Equal $openPairs.Count 1 'BT-01 CaptureLatest reads while the writer is open'
+        Assert-Equal $openPairs[0].TaskId 90 'BT-01 selected completed task'
+        $openCursor = New-QwenTimingCursor -LogPath $openPath
+        Assert-Equal $openCursor.Offset ([long](Get-Item -LiteralPath $openPath).Length) 'BT-02 cursor opens while writer is active'
+        Write-TestBytes $openWriter ((Get-TestLine 5 91 'eval time' 8) + "`n" +
+            (Get-TestLine 5 92 'prompt eval time' 92) + "`n" +
+            (Get-TestLine 5 92 'eval time' 7) + "`n" +
+            (Get-TestLine 5 93 'prompt eval time' 93) + "`n")
+        $openPairs = @(Read-QwenTimingCursor -Cursor $openCursor)
+        Assert-Equal $openPairs.Count 2 'BT-03 cursor reads appends while writer is active'
+        Assert-Equal $openPairs[0].TaskId 91 'BT-06 first completion between polls'
+        Assert-Equal $openPairs[1].TaskId 92 'BT-06 second completion between polls'
+        Assert-Equal $openPairs[1].DecodeTiming.Tokens 7 'BT-07 latest unfinished prompt does not replace a completed pair'
+
+        $copyPath = Join-Path $testRoot 'evidence\open-copy.log'
+        Copy-QwenTimingLogEvidence -SourcePath $openPath -DestinationPath $copyPath | Out-Null
+        $sourceBytes = [Convert]::ToBase64String((Read-QwenTimingFileBytes -Path $openPath))
+        $copyBytes = [Convert]::ToBase64String((Read-QwenTimingFileBytes -Path $copyPath))
+        Assert-Equal $copyBytes $sourceBytes 'BT-08 open server log copied to evidence'
+    } finally {
+        $openWriter.Dispose()
+    }
+    Remove-Item -LiteralPath $openPath,(Join-Path $testRoot 'evidence\open-copy.log') -Force
+
+    $utf8OpenPath = Join-Path $testRoot 'open-utf8-partial.log'
+    $utf8Prompt = 'diagnostic-ø-' + (Get-TestLine 6 94 'prompt eval time' 94) + "`n"
+    $utf8PromptBytes = [System.Text.Encoding]::UTF8.GetBytes($utf8Prompt)
+    $splitAt = [Array]::IndexOf($utf8PromptBytes, [byte]0xC3) + 1
+    $utf8Writer = New-OpenTestWriter $utf8OpenPath `
+        ([byte[]]$utf8PromptBytes[0..($splitAt - 1)])
+    try {
+        $utf8Cursor = New-QwenTimingCursor -LogPath $utf8OpenPath
+        $utf8Tail = [System.Text.Encoding]::UTF8.GetBytes(
+            (Get-TestLine 6 94 'eval time' 6) + "`n")
+        $utf8Append = New-Object byte[] ($utf8PromptBytes.Length - $splitAt + $utf8Tail.Length)
+        [Array]::Copy($utf8PromptBytes, $splitAt, $utf8Append, 0, $utf8PromptBytes.Length - $splitAt)
+        [Array]::Copy($utf8Tail, 0, $utf8Append, $utf8PromptBytes.Length - $splitAt, $utf8Tail.Length)
+        Write-TestRawBytes $utf8Writer $utf8Append
+        $utf8Pairs = @(Read-QwenTimingCursor -Cursor $utf8Cursor)
+        Assert-Equal $utf8Pairs.Count 1 'BT-04 partial line is completed without replay'
+        Assert-Equal $utf8Pairs[0].TaskId 94 'BT-05 split UTF-8 bytes preserve timing event'
+        Assert-Equal $utf8Pairs[0].PromptLine $utf8Prompt.TrimEnd("`n") 'BT-05 split UTF-8 sequence is reconstructed'
+    } finally {
+        $utf8Writer.Dispose()
+    }
+    Remove-Item -LiteralPath $utf8OpenPath -Force
+
+    $missingError = $null
+    try { $null = Get-QwenTimingPairsFromFile -LogPath (Join-Path $testRoot 'missing.log') }
+    catch { $missingError = $_.Exception.Message }
+    Assert-Equal ($missingError -match 'Cannot read server timing log') $true 'BT-09 missing log reports a clear read error'
+
     [System.IO.File]::WriteAllText($initialPartialPath, $initialPrompt.Substring(0, 20), $utf8)
     $initialPartialCursor = New-QwenTimingCursor -LogPath $initialPartialPath
     Add-Content -LiteralPath $initialPartialPath -NoNewline `

@@ -238,10 +238,8 @@ function Assert-QwenCaptureSource {
 
 function Get-QwenSlotContext {
     try {
-        $slots = @(Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 8)
-        if ($slots.Count -gt 0 -and $slots[0].PSObject.Properties.Name -contains 'n_ctx') {
-            return [int]$slots[0].n_ctx
-        }
+        $slots = Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 8
+        return Get-QwenSlotContextValue -Response $slots
     } catch {}
     return $null
 }
@@ -252,10 +250,11 @@ function Copy-QwenServerLogs {
     if (-not $errPath) { return $null }
     $safeLabel = $Label -replace '[^a-zA-Z0-9_-]', '_'
     $destErr = Join-Path $serverLogDir "server-$safeLabel.err.log"
-    Copy-Item -LiteralPath $errPath -Destination $destErr -Force
+    Copy-QwenTimingLogEvidence -SourcePath $errPath -DestinationPath $destErr | Out-Null
     $outPath = $errPath -replace '\.err\.log$', '.out.log'
     if (Test-Path -LiteralPath $outPath -PathType Leaf) {
-        Copy-Item -LiteralPath $outPath -Destination (Join-Path $serverLogDir "server-$safeLabel.out.log") -Force
+        Copy-QwenTimingLogEvidence -SourcePath $outPath `
+            -DestinationPath (Join-Path $serverLogDir "server-$safeLabel.out.log") | Out-Null
     }
     return $destErr
 }
