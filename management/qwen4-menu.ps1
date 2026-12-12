@@ -18,6 +18,7 @@ $script:Version = '1.2.6'
 $script:Advanced = $false
 . (Join-Path $PSScriptRoot '..\core\child_process.ps1')
 . (Join-Path $PSScriptRoot '..\core\server_profile.ps1')
+. (Join-Path $PSScriptRoot '..\core\common.ps1')
 
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -330,7 +331,9 @@ function Get-EntryCatalog {
         } -AskSwitches @('EnableMtp','Restart'))
         (New-EntryDefinition -Id 'stop' -File 'management/server/stop-qwen4-abliterated.ps1' -Title 'Остановить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Останавливает только процесс, принадлежащий этому пакету.' -Risk 'ServerMutation' -Aliases @('stop','остановить') -Order 2)
         (New-EntryDefinition -Id 'status' -File 'management/server/status-qwen4-abliterated.ps1' -Title 'Статус сервера и памяти' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Health, PID, фактические параметры запуска, слот, RAM, VRAM и pagefile.' -Risk 'ReadOnly' -Aliases @('status','состояние') -Order 3)
-        (New-EntryDefinition -Id 'rotate-key' -File 'management/server/rotate-api-key.ps1' -Title 'Ротация API-ключа' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Создать новый локальный ключ; активный сервер будет остановлен.' -Risk 'ServerMutation' -Aliases @('key','api-key','ключ') -Order 4)
+        (New-EntryDefinition -Id 'switch-backend' -File 'management/server/switch-qwen-backend.ps1' -Title 'Переключить backend' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Штатно переключить LM Studio / upstream с безопасным rollback.' -Risk 'ServerMutation' -Aliases @('backend-switch','переключить backend','бэкенд') -Order 4 -Prompts @{ BackendId = @{ Label = 'Backend (lmstudio / upstream)'; Choices = @('lmstudio','upstream') } })
+        (New-EntryDefinition -Id 'install-upstream' -File 'management/server/install-upstream.ps1' -Title 'Скачать / проверить upstream llama.cpp' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Официальный b13145 CUDA 12.4 release; при корректной установке ничего не скачивает.' -Risk 'BackendInstall' -Aliases @('install-upstream','download-upstream','upstream-install') -Order 5)
+        (New-EntryDefinition -Id 'rotate-key' -File 'management/server/rotate-api-key.ps1' -Title 'Ротация API-ключа' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Создать новый локальный ключ; активный сервер будет остановлен.' -Risk 'ServerMutation' -Aliases @('key','api-key','ключ') -Order 5)
         (New-EntryDefinition -Id 'diagnose' -File 'management/diagnostics/diagnose-qwen4.ps1' -Title 'Диагностика RAM / GPU / логов' -Group 'ДИАГНОСТИКА' -Description 'Снимок памяти, nvidia-smi и релевантные строки последнего лога.' -Risk 'ReadOnly' -Aliases @('diagnose','диагностика') -Prompts @{ Tail = @{ Label = 'Сколько последних строк лога'; Default = '300'; Choices = @('100','300','500','1000') } })
         (New-EntryDefinition -Id 'backend' -File 'testing/smoke/test-backend.ps1' -Title 'Проверка backend / GGUF' -Group 'ДИАГНОСТИКА' -Description 'Preflight бинарника, DLL, архитектуры и параметров.' -Risk 'Preflight' -Aliases @('backend','preflight','бэкенд') -AskSwitches @('EnableMtp'))
         (New-EntryDefinition -Id 'api' -File 'testing/smoke/test-qwen4-api.ps1' -Title 'API smoke test: текст / tools' -Group 'ДИАГНОСТИКА' -Description 'Короткий запрос к работающему серверу; tools — отдельный тест.' -Risk 'Inference' -Aliases @('api','smoke','tools') -AskSwitches @('TestTools'))
@@ -437,10 +440,10 @@ function Get-ProcessSnapshot {
 
 function Test-EntryBlocked {
     param($Entry, $Snapshot)
-    if (-not $Snapshot.ProcessScanAvailable -and $Entry.Risk -in @('ServerMutation','Inference','LongRunning','LiveV3','Unknown','MockServer')) {
+    if (-not $Snapshot.ProcessScanAvailable -and $Entry.Risk -in @('ServerMutation','Inference','LongRunning','LiveV3','Unknown','MockServer','BackendInstall')) {
         return 'Не удалось проверить процессы Windows. Запуск конфликтующих действий заблокирован в безопасном режиме.'
     }
-    if ($Snapshot.Exclusive.Count -gt 0 -and $Entry.Risk -in @('ServerMutation','Inference','LongRunning','LiveV3','Unknown','MockServer')) {
+    if ($Snapshot.Exclusive.Count -gt 0 -and $Entry.Risk -in @('ServerMutation','Inference','LongRunning','LiveV3','Unknown','MockServer','BackendInstall')) {
         return 'Уже выполняется другой тест или управляющий процесс. Параллельный запуск может испортить измерения или состояние сервера.'
     }
     if ($Entry.Risk -eq 'LiveV3' -and $Snapshot.AnyServer) {
@@ -576,6 +579,7 @@ function Invoke-PowerShellEntry {
         'LongRunning' { 'Запустить длительный тест/эксперимент?' }
         'ServerMutation' { 'Выполнить действие над сервером?' }
         'ConfigMutation' { 'Изменить конфигурацию OpenCode?' }
+        'BackendInstall' { 'Проверить и при необходимости скачать официальный upstream backend?' }
         'Inference' { 'Отправить inference-запрос на сервер?' }
         default { 'Запустить выбранный скрипт?' }
     }
@@ -608,6 +612,11 @@ function Invoke-PowerShellEntry {
             $native += ('-' + $key)
             $native += [string]$value
         }
+    }
+    # The menu's ServerMutation confirmation authorizes the full switch. The
+    # child process has redirected stdin, so it must not prompt a second time.
+    if ($Entry.Id -eq 'switch-backend') {
+        $native += '-ConfirmRunningRestart'
     }
     $argumentLine = (($native | ForEach-Object { ConvertTo-NativeArgument -Value ([string]$_) }) -join ' ')
     $logDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
@@ -1437,7 +1446,14 @@ function Invoke-TestGateEntry {
     $testLogDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
     New-Item -ItemType Directory -Force -Path $testLogDirectory | Out-Null
     $testLog = Join-Path $testLogDirectory ((Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.testgate.log')
-    $code = Invoke-LoggedNativeCommand -Executable $path -LogPath $testLog -CommandLabel $path
+    $previousNoninteractive = $env:QWEN_MENU_NONINTERACTIVE
+    try {
+        $env:QWEN_MENU_NONINTERACTIVE = '1'
+        $code = Invoke-LoggedNativeCommand -Executable $path -LogPath $testLog -CommandLabel $path
+    } finally {
+        if ($null -eq $previousNoninteractive) { Remove-Item Env:QWEN_MENU_NONINTERACTIVE -ErrorAction SilentlyContinue }
+        else { $env:QWEN_MENU_NONINTERACTIVE = $previousNoninteractive }
+    }
     Write-Host ('  stdout/stderr: ' + $testLog) -ForegroundColor DarkGray
     if ($code -eq 0) { Write-Host '[PASS] TestGate завершён.' -ForegroundColor Green }
     else { Write-Host ('[FAIL] TestGate exit code: ' + $code) -ForegroundColor Red }
@@ -1488,10 +1504,12 @@ function Show-Menu {
             $info = $snapshot.LlamaInfo | Where-Object { $_.ProcessId -eq $serverProcess.Id } | Select-Object -First 1
             $profile = Get-QwenLaunchProfile -CommandLine ([string]$info.CommandLine)
             if (-not $profile.CommandLineAvailable) {
-                Write-Host ('  PID {0}: параметры запуска недоступны.' -f $serverProcess.Id) -ForegroundColor Yellow
+                $backendName = Get-QwenBackendNameForProcess -ProcessInfo $info
+                Write-Host ('  PID {0} | Backend {1}: параметры запуска недоступны.' -f $serverProcess.Id,$backendName) -ForegroundColor Yellow
                 continue
             }
-            Write-Host ('  PID {0} | Port {1} | Ctx {2} | B/U {3}/{4} | KV {5}/{6}' -f $serverProcess.Id,$profile.Port,$profile.Context,$profile.Batch,$profile.UBatch,$profile.CacheK,$profile.CacheV) -ForegroundColor Cyan
+            $backendName = Get-QwenBackendNameForProcess -ProcessInfo $info
+            Write-Host ('  PID {0} | {1} | Port {2} | Ctx {3} | B/U {4}/{5} | KV {6}/{7}' -f $serverProcess.Id,$backendName,$profile.Port,$profile.Context,$profile.Batch,$profile.UBatch,$profile.CacheK,$profile.CacheV) -ForegroundColor Cyan
             Write-Host ('  Threads {0}/{1} | Fit {2}/{3} MiB | Flash {4} | Parallel {5}' -f $profile.Threads,$profile.ThreadsBatch,$profile.Fit,$profile.FitTarget,$profile.Flash,$profile.Parallel) -ForegroundColor DarkGray
             Write-Host ('  Spec {0} / draft {1} | MoE cache {2} MiB | CPU MoE {3} | Load {4}/{5}' -f $profile.SpecType,$profile.MtpDraftMax,$profile.MoeCache,$profile.CpuMoe,$profile.LoadMode,$profile.LazyMode) -ForegroundColor DarkGray
         }

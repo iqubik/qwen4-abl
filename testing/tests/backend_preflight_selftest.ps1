@@ -39,7 +39,8 @@ function Assert-Pf($Condition, [string]$Id, [string]$Message) {
 }
 $help = @('--ctx-size','--cache-type-k','--cache-type-v','--jinja','--no-webui',
     '--parallel','--batch-size','--ubatch-size','--threads','--load-mode','--lazy-mode',
-    '--fit','--fit-target','--verbose','--spec-type','--spec-draft-n-max') -join "`n"
+    '--fit','--fit-target','--verbose','--spec-type','--spec-draft-n-max',
+    '--mmproj','--no-mmproj-offload','LLAMA_API_KEY') -join "`n"
 try {
     $modes = @('stdout','stderr','both','warning-stderr')
     for ($i = 0; $i -lt $modes.Count; $i++) {
@@ -64,25 +65,34 @@ try {
     $result = Invoke-Fixture 'wrong-commit'
     $commitRejected = $false
     try { $null = Assert-QwenBackendPreflightContract -VersionText $result.StdOut `
-        -HelpText $help -MinimumBuild 12971 } catch { $commitRejected = $_.Exception.Message -match 'supported commit' }
+        -HelpText $help -MinimumBuild 12971 } catch { $commitRejected = $_.Exception.Message -match 'expects' }
     Assert-Pf $commitRejected 'PF-06' 'unsupported commit is rejected'
+
+    $upstream = Assert-QwenBackendPreflightContract `
+        -VersionText 'version: 1.1.1-dev (build 13145, commit efa8709c5)' `
+        -HelpText $help -MinimumBuild 13145 -ExpectedCommit 'efa8709c5421c9c9303aeab8e3a30efa5534c118' -EnableVision -EnableMtp
+    Assert-Pf ($upstream.Build -eq 13145 -and $upstream.Commit -eq 'efa8709c5') 'PF-07' 'upstream build and abbreviated official commit are accepted'
+    $tooOldRejected = $false
+    try { $null = Assert-QwenBackendPreflightContract -VersionText 'version: b13145 (efa8709c5)' -HelpText $help -MinimumBuild 13146 -ExpectedCommit 'efa8709c5421c9c9303aeab8e3a30efa5534c118' }
+    catch { $tooOldRejected = $_.Exception.Message -match 'older than required' }
+    Assert-Pf $tooOldRejected 'PF-08' 'minimum build is enforced for upstream'
 
     $validVersion = Invoke-Fixture 'stdout'
     $helpResult = Invoke-Fixture 'help-missing'
     $helpRejected = $false
     try { $null = Assert-QwenBackendPreflightContract -VersionText $validVersion.StdOut `
         -HelpText $helpResult.StdOut -MinimumBuild 12971 } catch { $helpRejected = $_.Exception.Message -match 'missing required options' }
-    Assert-Pf $helpRejected 'PF-07' 'missing required option is rejected'
+    Assert-Pf $helpRejected 'PF-09' 'missing required option is rejected'
 
     $missingExeError = $null
     try { $null = Invoke-QwenNativeProcess -Executable (Join-Path $testRoot 'does not exist.exe') -Arguments @('--version') }
     catch { $missingExeError = $_.Exception.Message }
-    Assert-Pf ($missingExeError -match 'Could not start backend process') 'PF-08' 'unavailable executable gives a clear error'
+    Assert-Pf ($missingExeError -match 'Could not start backend process') 'PF-10' 'unavailable executable gives a clear error'
 
     $marker = Join-Path $testRoot 'argument path Ω with spaces.txt'
     $result = Invoke-Fixture 'echo' $marker
-    Assert-Pf ($result.ExitCode -eq 0 -and $result.StdOut.Trim() -ceq $marker) 'PF-09' 'Unicode and spaces survive native argument quoting'
-    Write-Host 'Backend preflight contract self-test PASS (9 scenarios).' -ForegroundColor Green
+    Assert-Pf ($result.ExitCode -eq 0 -and $result.StdOut.Trim() -ceq $marker) 'PF-11' 'Unicode and spaces survive native argument quoting'
+    Write-Host 'Backend preflight contract self-test PASS (11 scenarios).' -ForegroundColor Green
 } finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force
 }

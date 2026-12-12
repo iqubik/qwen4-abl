@@ -75,40 +75,46 @@ class Host:
         return {k:getattr(self,k) for k in ('min_free_ram_mib','min_free_vram_mib','pressure_free_ram_mib','pressure_free_vram_mib','pressure_commit_available_mib','memory_critical_samples')}
     @classmethod
     def default(cls, project_root=None):
-        """Build a host template from the project's actual PSD1 paths.
-
-        The host file is runtime-local and contains paths/ports only, no secrets.
-        Reading the same config as the server launcher prevents make-host from
-        silently drifting when the LM Studio backend or model directory changes.
-        """
+        """Build the historical Dev1 host pinned to the original LM Studio backend."""
         root = Path(project_root or Path(__file__).resolve().parents[2]).resolve()
         config = root / 'config' / 'qwen4.psd1'
         if not config.is_file():
             raise ValueError(f'project config not found: {config}')
         text = config.read_text(encoding='utf-8-sig')
 
+        def values(name):
+            return re.findall(r'^[ \t]*' + re.escape(name) + r'[ \t]*=[ \t]*"([^"]*)"[ \t]*$', text, re.M)
+
         def value(name):
-            match = re.search(r'^\s*' + re.escape(name) + r'\s*=\s*"([^"]*)"', text, re.M)
-            if not match:
+            found = values(name)
+            if len(found) != 1:
                 raise ValueError(f'{name} missing from {config}')
-            raw = re.sub(r'%([^%]+)%', lambda m: os.environ.get(m.group(1), m.group(0)), match.group(1))
+            raw = re.sub(r'%([^%]+)%', lambda m: os.environ.get(m.group(1), m.group(0)), found[0])
             if re.search(r'%[^%]+%', raw):
                 raise ValueError(f'unresolved environment variable in {name}: {raw}')
             return raw
 
-        backend = value('BackendDirectory')
-        vendor = value('CudaVendorDirectory')
+        lm_backend, lm_vendor = values('LMStudioBackendDirectory'), values('LMStudioCudaVendorDirectory')
+        if lm_backend or lm_vendor:
+            if len(lm_backend) != 1 or len(lm_vendor) != 1:
+                raise ValueError(f'LM Studio backend configuration is incomplete in {config}')
+            backend, vendor = value('LMStudioBackendDirectory'), value('LMStudioCudaVendorDirectory')
+        else:
+            # Compatibility for project configs that predate backend selection.
+            backend, vendor = value('BackendDirectory'), value('CudaVendorDirectory')
         model_dir = value('ModelDirectory')
         shard1, shard2 = value('Shard1'), value('Shard2')
-        if Path(shard1).name != shard1 or Path(shard2).name != shard2 or shard1 == shard2:
+        if PureWindowsPath(shard1).name != shard1 or PureWindowsPath(shard2).name != shard2 or shard1 == shard2:
             raise ValueError('invalid GGUF shard names in project config')
 
         def join_config_path(base, *parts):
-            # Preserve Windows drive/backslash paths when tests or offline tools
-            # inspect a Windows PSD1 from a non-Windows host.
-            if re.match(r'^[A-Za-z]:[\/]', base) or '\\' in base:
-                return str(PureWindowsPath(base).joinpath(*parts))
-            return str(Path(base).expanduser().joinpath(*parts))
+            windows_path = PureWindowsPath(base)
+            if windows_path.is_absolute():
+                return str(windows_path.joinpath(*parts))
+            local_path = Path(base.replace('\\', os.sep)).expanduser()
+            if not local_path.is_absolute():
+                local_path = root / local_path
+            return str(local_path.joinpath(*parts).resolve())
 
         return cls(join_config_path(backend, 'llama-server.exe'),
                    join_config_path(model_dir, shard1), join_config_path(model_dir, shard2),
@@ -129,7 +135,13 @@ class Host:
     def env(self):
         # Do not let inherited llama.cpp/GGML/CUDA knobs silently alter the experimental profile.
         env={k:v for k,v in os.environ.items() if not k.upper().startswith(('LLAMA_','GGML_','CUDA_'))}
-        env['PATH']=os.pathsep.join((str(Path(self.vendor).resolve()),str(Path(self.server).resolve().parent),env.get('PATH','')))
+        inherited=[]
+        for entry in env.get('PATH','').split(os.pathsep):
+            normalized=entry.replace('/','\\').casefold()
+            if '\\.lmstudio\\extensions\\backends\\' in normalized or '\\backends\\upstream\\' in normalized:
+                continue
+            if entry: inherited.append(entry)
+        env['PATH']=os.pathsep.join((str(Path(self.vendor).resolve()),str(Path(self.server).resolve().parent),*inherited))
         env['CUDA_VISIBLE_DEVICES']=str(self.gpu_index)
         return env
     def assert_exclusive(self,*,check_own_port=True):

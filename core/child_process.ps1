@@ -36,40 +36,61 @@ function Invoke-LoggedNativeCommand {
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($LogPath, "COMMAND: $command`r`nSTARTED: $((Get-Date).ToString('o'))`r`n", $utf8)
 
-    $tempRoot = [IO.Path]::GetTempPath()
-    $stamp = [guid]::NewGuid().ToString('N')
-    $stdoutPath = Join-Path $tempRoot ($stamp + '.out')
-    $stderrPath = Join-Path $tempRoot ($stamp + '.err')
     $writer = $null
     $process = $null
     try {
         $argumentLine = (@($Arguments | ForEach-Object { ConvertTo-QwenProcessArgument -Value ([string]$_) }) -join ' ')
-        $process = Start-Process -FilePath $Executable -ArgumentList $argumentLine `
-            -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath -PassThru -WindowStyle Hidden
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $Executable
+        $startInfo.Arguments = $argumentLine
+        $startInfo.WorkingDirectory = (Get-Location).Path
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = $utf8
+        $startInfo.StandardErrorEncoding = $utf8
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $startInfo
+        if (-not $process.Start()) { throw "Could not start child process: $Executable" }
         $writer = New-Object System.IO.StreamWriter($LogPath, $true, $utf8)
         $writer.AutoFlush = $true
 
+        $stdoutTask = $process.StandardOutput.ReadLineAsync()
+        $stderrTask = $process.StandardError.ReadLineAsync()
+        $stdoutDone = $false
+        $stderrDone = $false
         $nextHeartbeat = (Get-Date).AddSeconds(15)
-        while (-not $process.WaitForExit(1000)) {
+        while (-not ($process.HasExited -and $stdoutDone -and $stderrDone)) {
+            if (-not $stdoutDone -and $stdoutTask.IsCompleted) {
+                $line = $stdoutTask.GetAwaiter().GetResult()
+                if ($null -eq $line) { $stdoutDone = $true }
+                else { $writer.WriteLine($line); [Console]::WriteLine($line); $stdoutTask = $process.StandardOutput.ReadLineAsync() }
+            }
+            if (-not $stderrDone -and $stderrTask.IsCompleted) {
+                $line = $stderrTask.GetAwaiter().GetResult()
+                if ($null -eq $line) { $stderrDone = $true }
+                else { $writer.WriteLine($line); [Console]::WriteLine($line); $stderrTask = $process.StandardError.ReadLineAsync() }
+            }
+            $pendingTasks = @()
+            if (-not $stdoutDone) { $pendingTasks += $stdoutTask }
+            if (-not $stderrDone) { $pendingTasks += $stderrTask }
+            if ($pendingTasks.Count -gt 0) {
+                $null = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$pendingTasks, 1000)
+            } elseif (-not $process.HasExited) {
+                $null = $process.WaitForExit(1000)
+            }
             if ((Get-Date) -ge $nextHeartbeat) {
                 Write-Host ("Дочерний процесс ещё работает (PID {0}); ожидание его завершения..." -f $process.Id) -ForegroundColor DarkGray
                 $nextHeartbeat = (Get-Date).AddSeconds(15)
             }
         }
-        $process.Refresh()
-        foreach ($outputPath in @($stdoutPath, $stderrPath)) {
-            foreach ($line in (Get-Content -LiteralPath $outputPath -ErrorAction SilentlyContinue)) {
-                $writer.WriteLine([string]$line)
-                Write-Host ([string]$line)
-            }
-        }
+        $process.WaitForExit()
         $exitCode = [int]$process.ExitCode
         $writer.WriteLine("EXIT_CODE: $exitCode")
         return $exitCode
     } finally {
         if ($writer) { $writer.Dispose() }
         if ($process) { $process.Dispose() }
-        Remove-Item -LiteralPath $stdoutPath,$stderrPath -Force -ErrorAction SilentlyContinue
     }
 }

@@ -5,11 +5,87 @@
 $script:Qwen4ProjectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 
 function Get-QwenConfig {
+    param([ValidateSet('lmstudio','upstream')][string]$BackendId = '')
     $path = Join-Path $script:Qwen4ProjectRoot "config\qwen4.psd1"
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Config not found: $path"
     }
-    return Import-PowerShellDataFile -Path $path
+    $config = Import-PowerShellDataFile -Path $path
+    if (-not $config.ContainsKey('ActiveBackend')) {
+        # Backward compatibility for test fixtures and older copied configs.
+        $config.ActiveBackend = 'lmstudio'
+    }
+    if ([string]::IsNullOrWhiteSpace($BackendId)) { $BackendId = [string]$config.ActiveBackend }
+    if ($BackendId -notin @('lmstudio','upstream')) { throw "Unsupported active backend '$BackendId'." }
+    $prefix = if ($BackendId -eq 'lmstudio') { 'LMStudio' } else { 'Upstream' }
+    if ($prefix -eq 'LMStudio' -and -not $config.ContainsKey('LMStudioBackendDirectory') -and $config.ContainsKey('BackendDirectory')) {
+        $config.LMStudioBackendDirectory = $config.BackendDirectory
+        $config.LMStudioCudaVendorDirectory = $config.CudaVendorDirectory
+        $config.LMStudioMinimumLlamaCppBuild = 12971
+        $config.LMStudioExpectedCommit = '59b7165'
+    }
+    foreach ($field in @('BackendDirectory','CudaVendorDirectory','MinimumLlamaCppBuild','ExpectedCommit')) {
+        $key = $prefix + $field
+        if (-not $config.ContainsKey($key)) {
+            throw "Config is missing $key for backend '$BackendId'."
+        }
+    }
+    $config.BackendId = $BackendId
+    $config.BackendName = if ($BackendId -eq 'lmstudio') { 'LM Studio' } else { 'Upstream llama.cpp' }
+    $config.BackendDirectory = $config[$prefix + 'BackendDirectory']
+    $config.CudaVendorDirectory = $config[$prefix + 'CudaVendorDirectory']
+    $config.MinimumLlamaCppBuild = [int]$config[$prefix + 'MinimumLlamaCppBuild']
+    $config.ExpectedBackendCommit = [string]$config[$prefix + 'ExpectedCommit']
+    return $config
+}
+
+function Set-QwenActiveBackend {
+    param([Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId)
+    $path = Join-Path $script:Qwen4ProjectRoot 'config\qwen4.psd1'
+    Set-QwenActiveBackendInFile -Path $path -BackendId $BackendId
+}
+
+function Set-QwenActiveBackendInFile {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $content = [IO.File]::ReadAllText($Path)
+    $pattern = '(?m)^([ \t]*)ActiveBackend[ \t]*=[ \t]*"(?:lmstudio|upstream)"([ \t]*)(\r?)$'
+    $matches = [regex]::Matches($content, $pattern)
+    if ($matches.Count -ne 1) { throw 'Config must contain exactly one valid ActiveBackend selector.' }
+    $updated = [regex]::Replace($content, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        return $match.Groups[1].Value + 'ActiveBackend = "' + $BackendId + '"' +
+            $match.Groups[2].Value + $match.Groups[3].Value
+    }, 1)
+    $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    $encoding = New-Object Text.UTF8Encoding($hasBom)
+    $updatedBytes = $encoding.GetBytes($updated)
+    if ($hasBom) { $updatedBytes = @($encoding.GetPreamble()) + @($updatedBytes) }
+    Write-QwenConfigAtomically -Path $Path -Bytes $updatedBytes
+    $verified = Import-PowerShellDataFile -Path $Path
+    if (-not $verified.ContainsKey('ActiveBackend') -or $verified.ActiveBackend -ne $BackendId) {
+        throw 'Config selector verification failed after atomic write.'
+    }
+}
+
+function Write-QwenConfigAtomically {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes)
+    $directory = Split-Path -Parent $Path
+    $temp = Join-Path $directory ('.qwen-config-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $backup = $temp + '.bak'
+    try {
+        [IO.File]::WriteAllBytes($temp, $Bytes)
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, $backup) }
+        else { [IO.File]::Move($temp, $Path) }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+        if ([IO.File]::Exists($backup)) { [IO.File]::Delete($backup) }
+    }
+}
+
+function Restore-QwenConfigSnapshot {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes)
+    Write-QwenConfigAtomically -Path $Path -Bytes $Bytes
 }
 
 function Resolve-QwenPath {
@@ -56,6 +132,21 @@ function Get-QwenPaths {
         MatrixPidFile    = Join-Path $stateDir "matrix-runner.pid"
         LatestLogFile    = Join-Path $stateDir "latest-log.txt"
     }
+}
+
+function Get-QwenBackendProcessPath {
+    param([hashtable]$Config, [pscustomobject]$Paths, [string]$BasePath = $env:PATH)
+    $managedRaw = @()
+    foreach ($key in @('LMStudioBackendDirectory','LMStudioCudaVendorDirectory','UpstreamBackendDirectory','UpstreamCudaVendorDirectory')) {
+        if ($Config.ContainsKey($key) -and $Config[$key]) { $managedRaw += $Config[$key] }
+    }
+    $managed = @($managedRaw | ForEach-Object { (Resolve-QwenPath $_).TrimEnd('\') })
+    $rest = @($BasePath -split ';' | Where-Object {
+        $entry = $_.Trim().TrimEnd('\')
+        $entry -and -not ($managed | Where-Object { [string]::Equals($_,$entry,[StringComparison]::OrdinalIgnoreCase) }) -and
+            $entry -notmatch '(?i)\\\.lmstudio\\(extensions\\backends|bin)(?:\\|$)'
+    })
+    return (@($Paths.VendorDirectory,$Paths.BackendDirectory) + $rest | Where-Object { $_ } | Select-Object -Unique) -join ';'
 }
 
 function Get-QwenApiKey {
@@ -129,6 +220,19 @@ function Test-QwenManagedProcess {
 
     $cmd = [string]$ProcessInfo.CommandLine
     return ($cmd.IndexOf($Shard1Path, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+}
+
+function Get-QwenBackendNameForProcess {
+    param($ProcessInfo)
+
+    foreach ($backendId in @('lmstudio','upstream')) {
+        $config = Get-QwenConfig -BackendId $backendId
+        $paths = Get-QwenPaths -Config $config
+        if (Test-QwenManagedProcess -ProcessInfo $ProcessInfo -ServerPath $paths.Server -Shard1Path $paths.Shard1) {
+            return $config.BackendName
+        }
+    }
+    return 'внешний / не определён'
 }
 
 function Invoke-QwenApi {

@@ -4,6 +4,7 @@ param()
 $ErrorActionPreference = "Continue"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\server_profile.ps1")
+. (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
 $apiKey = Get-QwenApiKey -Config $config -Paths $paths
@@ -13,9 +14,26 @@ if (Test-Path -LiteralPath $paths.PidFile) {
     [void][int]::TryParse((Get-Content -LiteralPath $paths.PidFile -Raw).Trim(), [ref]$serverPid)
 }
 $processInfo = Get-QwenProcessById -ProcessId $serverPid
-$managed = Test-QwenManagedProcess -ProcessInfo $processInfo -ServerPath $paths.Server -Shard1Path $paths.Shard1
+$runningConfig = $null; $runningPaths = $null; $runningBackend = $null
+foreach ($backendId in @('lmstudio','upstream')) {
+    $candidateConfig = Get-QwenConfig -BackendId $backendId
+    $candidatePaths = Get-QwenPaths -Config $candidateConfig
+    if (Test-QwenManagedProcess -ProcessInfo $processInfo -ServerPath $candidatePaths.Server -Shard1Path $candidatePaths.Shard1) {
+        $runningConfig = $candidateConfig; $runningPaths = $candidatePaths; $runningBackend = $backendId; break
+    }
+}
+$managed = $null -ne $runningConfig
 
 $profile = Get-QwenLaunchProfile -CommandLine $(if ($managed) { [string]$processInfo.CommandLine } else { '' })
+$runtimeVersion = ''
+if ($managed) {
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = Get-QwenBackendProcessPath -Config $runningConfig -Paths $runningPaths
+        $nativeVersion = Invoke-QwenNativeProcess -Executable $runningPaths.Server -Arguments @('--version')
+        if ($nativeVersion.ExitCode -eq 0) { $runtimeVersion = ($nativeVersion.StdOut + $nativeVersion.StdErr).Trim() }
+    } catch {} finally { $env:PATH = $savedPath }
+}
 $health = $null; $models = $null; $slots = $null
 $apiHost = [string]$config.Host
 $apiPort = [int]$config.Port
@@ -88,6 +106,11 @@ if ($null -ne $first) {
 }
 
 [pscustomobject]@{
+    SelectedBackend = "$($config.BackendName) [$($config.BackendId)]"
+    RunningBackend = if ($managed) { "$($runningConfig.BackendName) [$runningBackend]" } else { 'not managed by this project' }
+    BackendSelectionMismatch = [bool]($managed -and $runningBackend -ne $config.BackendId)
+    BackendBuildCommit = $runtimeVersion
+    BackendExecutable = if ($managed) { $runningPaths.Server } else { $null }
     ManagedProcess = [bool]$managed
     PID = if ($managed) { $serverPid } else { $null }
     Health = if ($health) { $health.status } else { "unreachable" }

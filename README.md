@@ -307,7 +307,15 @@ UBatch 768/1024 и Expert Cache могут упереться в доступн�
 
 Синхронизация обновляет model ID и context window по данным сервера и создаёт backup конфигурации. `verify-chat` выполняет реальный inference-запрос и поэтому не должен запускаться параллельно с матрицей или другим inference.
 
-## 9. Структура проекта и runtime
+## 9. llama.cpp backends
+
+LM Studio 2.86.1 and the official upstream llama.cpp Windows CUDA 12 build are available for the same model and inference profile. Select between them with **Переключить backend** in the main menu; if the server is running, the menu warns that its KV cache will be cleared. A failed start restores the previous backend and server. **Статус сервера и памяти** reports the selected and actual running backend.
+
+LM Studio files remain in `%USERPROFILE%\.lmstudio\extensions\backends`. The independently installed upstream release is under `backends/upstream/<build>-<commit>/`; runtime binaries are ignored by Git. Choose **Скачать / проверить upstream llama.cpp** in the server menu and confirm to install the pinned official b13145 Windows x64 CUDA 12.4 release. The installer checks the existing files and `llama-server --version/--help` first, so a valid installation is left untouched and no archives are downloaded again. If installation is needed, it downloads the binary and matching CUDA DLL archives from the official release, verifies both SHA256 digests, stages and checks the package, then installs it. To return to LM Studio, choose `lmstudio` in **Переключить backend**.
+
+CUDA 12 is used for the GTX 1080 Ti (Pascal SM 6.1); the CUDA 13 release is not used.
+
+## 10. Структура проекта и runtime
 
 Все Python-команды меню, TestGate и вспомогательных BAT запускаются через `core/python313/python.exe -B`. Системный Python пользователя может быть установлен, но проект его не обнаруживает и не использует. HF-зависимости изолированы в игнорируемом `.venv/hf`.
 
@@ -362,7 +370,7 @@ qwen4-abl/
 
 `data/` содержит локальные runtime-данные и не является частью чистого исходного кода. `data/state/latest-log.txt` — локальный указатель на последний лог; он игнорируется и не должен переноситься как исходник.
 
-## 10. Диагностика и безопасность
+## 11. Диагностика и безопасность
 
 - Не запускайте две матрицы или два benchmark одновременно.
 - Не запускайте live Dev1, пока занят production server, legacy matrix или защищённый порт.
@@ -372,6 +380,6 @@ qwen4-abl/
 - После обновления backend повторите capability probe и создайте новый план.
 - Если загрузка HF прервана, повторите то же действие в меню: Hugging Face Hub поддерживает возобновление из staging-каталога.
 
-## 11. Лицензия
+## 12. Лицензия
 
 См. `LICENSE` проекта и лицензионные условия загружаемых моделей и внешнего программного обеспечения. Лицензии модели, LM Studio/Bionic и OpenCode регулируются их соответствующими правообладателями.

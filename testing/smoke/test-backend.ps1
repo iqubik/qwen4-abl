@@ -1,5 +1,6 @@
 ﻿[CmdletBinding()]
 param(
+    [ValidateSet('lmstudio','upstream')][string]$BackendId = '',
     [switch]$EnableMtp,
     [switch]$Quiet
 )
@@ -8,7 +9,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
 
-$config = Get-QwenConfig
+$config = if ($BackendId) { Get-QwenConfig -BackendId $BackendId } else { Get-QwenConfig }
 $paths = Get-QwenPaths -Config $config
 
 foreach ($required in @($paths.Server, $paths.Shard1, $paths.Shard2)) {
@@ -25,35 +26,20 @@ foreach ($shard in @($paths.Shard1, $paths.Shard2)) {
 # LM Studio's llama-server needs DLLs from its vendor directory on PATH.
 $runtimeDirs = [System.Collections.Generic.List[string]]::new()
 foreach ($candidate in @($paths.VendorDirectory, $paths.BackendDirectory)) {
-    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Container) -and
-        -not $runtimeDirs.Contains($candidate)) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Container) -and -not $runtimeDirs.Contains($candidate)) {
         $runtimeDirs.Add($candidate)
     }
 }
-foreach ($baseDir in @($paths.VendorDirectory, $paths.BackendDirectory)) {
-    if (Test-Path -LiteralPath $baseDir -PathType Container) {
-        $dll = Get-ChildItem -LiteralPath $baseDir -Filter "cudart64_110.dll" `
-            -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($dll -and -not $runtimeDirs.Contains($dll.DirectoryName)) {
-            $runtimeDirs.Insert(0, $dll.DirectoryName)
-        }
-    }
-}
-$existingPath = @($env:PATH -split ';' | Where-Object { $_ })
-$prefix = @($runtimeDirs | Where-Object {
-    $candidate = $_
-    -not ($existingPath | Where-Object {
-        [string]::Equals($_.TrimEnd('\'), $candidate.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)
-    })
-})
-$env:PATH = (@($prefix) + @($existingPath)) -join ';'
-
 $runtimeDll = $null
 foreach ($baseDir in @($paths.VendorDirectory, $paths.BackendDirectory)) {
     if (Test-Path -LiteralPath $baseDir -PathType Container) {
-        $runtimeDll = Get-ChildItem -LiteralPath $baseDir -Filter "cudart64_110.dll" `
+        $dll = Get-ChildItem -LiteralPath $baseDir -Filter "cudart64_*.dll" `
             -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($runtimeDll) { break }
+        if ($dll) {
+            $runtimeDll = $dll
+            if (-not $runtimeDirs.Contains($dll.DirectoryName)) { $runtimeDirs.Insert(0, $dll.DirectoryName) }
+            break
+        }
     }
 }
 if ($runtimeDll) {
@@ -62,30 +48,27 @@ if ($runtimeDll) {
     Write-Warning "cudart64_110.dll not found in configured LM Studio folders. The backend may use a different runtime layout."
 }
 
-$versionResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--version')
+$previousPath = $env:PATH
+try {
+    $env:PATH = Get-QwenBackendProcessPath -Config $config -Paths $paths
+    if ($runtimeDll -and $env:PATH -notlike "*$($runtimeDll.DirectoryName)*") {
+        $env:PATH = "$($runtimeDll.DirectoryName);$env:PATH"
+    }
+    $versionResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--version')
+    if ($versionResult.ExitCode -ne 0) { throw "llama-server --version exited with code $($versionResult.ExitCode)." }
+    $helpResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--help')
+    if ($helpResult.ExitCode -ne 0) { throw "llama-server --help exited with code $($helpResult.ExitCode)." }
+} finally { $env:PATH = $previousPath }
 if (-not $Quiet) {
-    Write-Host 'llama-server --version stdout:'
-    Write-Host $versionResult.StdOut
-    Write-Host 'llama-server --version stderr:'
-    Write-Host $versionResult.StdErr
-}
-if ($versionResult.ExitCode -ne 0) {
-    throw "llama-server --version exited with code $($versionResult.ExitCode)."
-}
-$helpResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--help')
-if (-not $Quiet) {
-    Write-Host 'llama-server --help stdout:'
-    Write-Host $helpResult.StdOut
-    Write-Host 'llama-server --help stderr:'
-    Write-Host $helpResult.StdErr
-}
-if ($helpResult.ExitCode -ne 0) {
-    throw "llama-server --help exited with code $($helpResult.ExitCode)."
+    Write-Host 'llama-server --version:'; Write-Host ($versionResult.StdOut + $versionResult.StdErr)
+    Write-Host 'llama-server --help:'; Write-Host ($helpResult.StdOut + $helpResult.StdErr)
 }
 $versionText = ($versionResult.StdOut + "`n" + $versionResult.StdErr).Trim()
 $helpText = $helpResult.StdOut + "`n" + $helpResult.StdErr
 $contract = Assert-QwenBackendPreflightContract -VersionText $versionText `
     -HelpText $helpText -MinimumBuild ([int]$config.MinimumLlamaCppBuild) `
+    -ExpectedCommit ([string]$config.ExpectedBackendCommit) `
+    -EnableVision:([bool]$config.VisionProjector) `
     -EnableMtp:$EnableMtp
 $buildInfo = $contract.BuildInfo
 $apiKeyFileSupported = $contract.ApiKeyFileSupported
@@ -96,6 +79,7 @@ if (-not $apiKeyFileSupported -and -not $apiKeyEnvSupported) {
 
 Write-Host ""
 Write-Host "Backend preflight: PASS" -ForegroundColor Green
+Write-Host "  Selected:       $($config.BackendName) [$($config.BackendId)]"
 Write-Host "  Version:        $versionText"
 Write-Host "  Build mapping:  $buildInfo"
 Write-Host "  Server:         $($paths.Server)"

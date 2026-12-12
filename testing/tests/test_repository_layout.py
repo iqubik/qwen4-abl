@@ -139,6 +139,9 @@ class RepositoryLayoutTest(unittest.TestCase):
         self.assertIn("'HFDownload' { Invoke-HFDownloadMenu", menu)
         self.assertIn("Id='testgate'", menu)
         self.assertIn("'TestGate' { Invoke-TestGateEntry", menu)
+        self.assertIn('$env:QWEN_MENU_NONINTERACTIVE = \'1\'', menu)
+        gate = (root / 'testgate.bat').read_text(encoding='utf-8-sig')
+        self.assertEqual(gate.count('if not defined QWEN_MENU_NONINTERACTIVE pause'), 3)
         for command in ('v4-wizard','v4-probe','v4-plan','v4-refine-plan','v4-report'):
             self.assertIn("Id='" + command + "'", menu)
         for action in ("'status'", "'install'", "'reinstall'", "'uninstall'", "'download-current'", "'download-custom'"):

@@ -1,7 +1,14 @@
 ﻿@{
-    # LM Studio's installed CUDA backend. Keep the existing backend unchanged.
-    BackendDirectory = "%USERPROFILE%\.lmstudio\extensions\backends\llama.cpp-win-x86_64-nvidia-cuda-avx2-2.86.1"
-    CudaVendorDirectory = "%USERPROFILE%\.lmstudio\extensions\backends\vendor\win-llama-cuda-vendor-v2"
+    # One selector; inference settings below stay shared by both runtimes.
+    ActiveBackend = "upstream"
+    LMStudioBackendDirectory = "%USERPROFILE%\.lmstudio\extensions\backends\llama.cpp-win-x86_64-nvidia-cuda-avx2-2.86.1"
+    LMStudioCudaVendorDirectory = "%USERPROFILE%\.lmstudio\extensions\backends\vendor\win-llama-cuda-vendor-v2"
+    LMStudioMinimumLlamaCppBuild = 12971
+    LMStudioExpectedCommit = "59b7165"
+    UpstreamBackendDirectory = "backends\upstream\b13145-efa8709"
+    UpstreamCudaVendorDirectory = "backends\upstream\b13145-efa8709\cudart"
+    UpstreamMinimumLlamaCppBuild = 13145
+    UpstreamExpectedCommit = "efa8709c5421c9c9303aeab8e3a30efa5534c118"
 
     # Actual location confirmed by the user.
     ModelDirectory = "%USERPROFILE%\.lmstudio\models\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF"
@@ -49,5 +56,4 @@
     MtpDraftNMax = 1
 
     StartupTimeoutSeconds = 600
-    MinimumLlamaCppBuild = 12971
 }

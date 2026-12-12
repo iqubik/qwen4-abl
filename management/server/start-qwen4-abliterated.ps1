@@ -73,11 +73,8 @@ if (-not [string]::IsNullOrWhiteSpace([string]$config.VisionProjector)) {
 
 $backendPreflight = $null
 if (-not $SkipBackendCheck) {
-    if ($EnableMtp) {
-        $backendPreflight = & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1") -EnableMtp -Quiet
-    } else {
-        $backendPreflight = & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1") -Quiet
-    }
+    $backendPreflight = & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1") `
+        -BackendId $config.BackendId -EnableMtp:$EnableMtp -Quiet
 }
 
 New-Item -ItemType Directory -Force -Path $paths.StateDirectory, $paths.LogDirectory | Out-Null
@@ -107,9 +104,6 @@ if (Test-QwenPortListening -Port $Port) {
     $owner = Get-QwenListenerOwner -Port $Port
     throw "Port $Port is still listening (owner PID $owner). No new server was started."
 }
-
-# Add LM Studio CUDA DLL directories to this PowerShell process before starting the child.
-$env:PATH = "$($paths.VendorDirectory);$($paths.BackendDirectory);$env:PATH"
 
 # Detect whether this exact backend supports --api-key-file. Prefer it so the secret
 # does not appear in the process command line. Older builds fall back to LLAMA_API_KEY.
@@ -179,6 +173,7 @@ $argLine = $arguments -join " "
 
 Write-Host ""
 Write-Host "Starting Qwen4-35B-A3B Abliterated UD-IQ4_XS..." -ForegroundColor Cyan
+Write-Host "  backend:     $($config.BackendName) [$($config.BackendId)]"
 Write-Host "  backend:     $($paths.Server)"
 Write-Host "  model:       $($paths.ModelDirectory)"
 Write-Host "  shard 1:     $($paths.Shard1)"
@@ -201,10 +196,14 @@ Write-Host "  MTP:         $mtpLabel"
 Write-Host "  endpoint:    http://$hostAddress`:$Port/v1"
 Write-Host "  error log:   $errLog"
 
-$process = Start-Process -FilePath $paths.Server -ArgumentList $argLine `
-    -WorkingDirectory $paths.BackendDirectory `
-    -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
-    -PassThru -WindowStyle Hidden
+$previousPath = $env:PATH
+try {
+    $env:PATH = Get-QwenBackendProcessPath -Config $config -Paths $paths
+    $process = Start-Process -FilePath $paths.Server -ArgumentList $argLine `
+        -WorkingDirectory $paths.BackendDirectory `
+        -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+        -PassThru -WindowStyle Hidden
+} finally { $env:PATH = $previousPath }
 
 Set-Content -LiteralPath $paths.PidFile -Value $process.Id -Encoding ascii
 Set-Content -LiteralPath $paths.LatestLogFile -Value $errLog -Encoding utf8

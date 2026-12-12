@@ -1,6 +1,7 @@
 ﻿# Generated project-transfer exports (diff.zip and timestamped source ZIPs) in the project root
 /diff.zip
 /source_*.zip
+/backends/upstream/
 
 # Local secrets
 api-key.txt

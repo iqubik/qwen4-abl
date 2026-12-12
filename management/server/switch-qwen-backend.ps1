@@ -1,0 +1,253 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId,
+    [switch]$ConfirmRunningRestart
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\..\core\common.ps1')
+. (Join-Path $PSScriptRoot '..\..\core\lifecycle.ps1')
+. (Join-Path $PSScriptRoot '..\..\core\server_profile.ps1')
+. (Join-Path $PSScriptRoot '..\..\core\backend_preflight.ps1')
+
+function Invoke-QwenSwitchPreflight {
+    param([string]$TargetBackend, [bool]$EnableMtp)
+    $args = @{ BackendId = $TargetBackend; Quiet = $true }
+    if ($EnableMtp) { $args.EnableMtp = $true }
+    $null = & (Join-Path $PSScriptRoot '..\..\testing\smoke\test-backend.ps1') @args
+}
+
+function Get-QwenSwitchStartParameters {
+    param([pscustomobject]$Profile)
+    if (-not $Profile.CommandLineAvailable) { throw 'Cannot preserve launch profile: process command line is unavailable.' }
+
+    $map = [ordered]@{}
+    $numeric = [ordered]@{
+        ContextSize = 'Context'; Port = 'Port'; BatchSize = 'Batch'; UBatchSize = 'UBatch'
+        Threads = 'Threads'; ThreadsBatch = 'ThreadsBatch'; FitTarget = 'FitTarget'
+    }
+    foreach ($parameter in $numeric.Keys) {
+        $value = [string]$Profile.PSObject.Properties[$numeric[$parameter]].Value
+        if ($value -eq 'unknown') { throw "Cannot safely switch: live $($numeric[$parameter]) setting is not parseable." }
+        if ($value -match '^\d+$') { $map[$parameter] = [int]$value }
+    }
+    foreach ($parameter in @('CacheTypeK','CacheTypeV')) {
+        $field = if ($parameter -eq 'CacheTypeK') { 'CacheK' } else { 'CacheV' }
+        $value = [string]$Profile.PSObject.Properties[$field].Value
+        if ($value -eq 'unknown') { throw "Cannot safely switch: live $field setting is not parseable." }
+        if ($value -ne 'not set') { $map[$parameter] = $value }
+    }
+    $flash = [string]$Profile.Flash
+    if ($flash -eq 'unknown') { throw 'Cannot safely switch: live Flash Attention setting is not parseable.' }
+    if ($flash -in @('on','off')) { $map.FlashAttention = $flash }
+
+    $specType = [string]$Profile.SpecType
+    if ($specType -eq 'unknown') { throw 'Cannot safely switch: live speculative decoding setting is not parseable.' }
+    if ($specType -eq 'draft-mtp') {
+        $draftMax = [string]$Profile.MtpDraftMax
+        if ($draftMax -eq 'unknown') { throw 'Cannot safely switch: live MTP draft limit is not parseable.' }
+        $map.EnableMtp = $true
+        if ($draftMax -match '^\d+$') { $map.MtpDraftNMax = [int]$draftMax }
+    } elseif ($specType -ne 'not set') {
+        throw "Cannot safely switch: speculative mode '$specType' is not supported by the project launcher."
+    }
+    return $map
+}
+
+function Start-QwenSwitchTarget {
+    param([System.Collections.IDictionary]$StartParameters, [int]$StartupTimeoutSeconds, [string]$StartScriptPath = '')
+    $startScript = if ($StartScriptPath) { $StartScriptPath } else { Join-Path $PSScriptRoot 'start-qwen4-abliterated.ps1' }
+    $args = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$startScript,'-StopOnStartupFailure')
+    foreach ($name in $StartParameters.Keys) {
+        $value = $StartParameters[$name]
+        if ($value -is [bool]) { if ($value) { $args += ('-' + $name) } }
+        else {
+            $args += ('-' + $name)
+            $args += [string]$value
+        }
+    }
+    $shell = (Get-Process -Id $PID -ErrorAction Stop).Path
+    $argLine = (@($args | ForEach-Object { ConvertTo-QwenProcessArgument ([string]$_) }) -join ' ')
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $logRoot = Join-Path $script:Qwen4ProjectRoot 'data\logs'
+    $outLog = Join-Path $logRoot "backend-switch-$stamp.out.log"
+    $errLog = Join-Path $logRoot "backend-switch-$stamp.err.log"
+    $child = Start-Process -FilePath $shell -ArgumentList $argLine -WorkingDirectory $script:Qwen4ProjectRoot `
+        -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+    try {
+        $timeoutMs = ($StartupTimeoutSeconds + 60) * 1000
+        if (-not $child.WaitForExit($timeoutMs)) {
+            try { $child.Kill() } catch {}
+            $null = $child.WaitForExit(10000)
+            throw "Startup wrapper exceeded $([int]($timeoutMs / 1000)) seconds; wrapper PID $($child.Id) stopped."
+        }
+        $child.Refresh()
+        $stdout = if (Test-Path -LiteralPath $outLog) { Get-Content -LiteralPath $outLog -Raw } else { '' }
+        $stderr = if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog -Raw } else { '' }
+        if ($child.ExitCode -ne 0 -or $stdout -notmatch 'Server is READY') {
+            throw "Startup wrapper exited $($child.ExitCode). stdout: $($stdout.Trim()) stderr: $($stderr.Trim())"
+        }
+        return $stdout.Trim()
+    } finally { $child.Dispose() }
+}
+
+function Confirm-QwenSwitchServerReady {
+    param([hashtable]$Config, [pscustomobject]$Paths, [int]$Port, [int]$Context)
+    $target = Get-QwenLifecycleTarget -Paths $Paths -Port $Port -RecoverListener
+    if (-not $target.Process -or $target.Process.HasExited) {
+        if ($target.Process) { $target.Process.Dispose() }
+        return $false
+    }
+    try {
+        $key = Get-QwenApiKey -Config $Config -Paths $Paths
+        $health = Invoke-QwenApi -Uri "http://$($Config.Host):$Port/health" -ApiKey $key -TimeoutSec 5
+        $models = Invoke-QwenApi -Uri "http://$($Config.Host):$Port/v1/models" -ApiKey $key -TimeoutSec 5
+        $slots = @(Invoke-QwenApi -Uri "http://$($Config.Host):$Port/slots" -ApiKey $key -TimeoutSec 5)
+        return ($health.status -eq 'ok' -and (Get-QwenListenerOwner -Port $Port) -eq $target.ProcessId -and
+            @($models.data | Where-Object { $_.id -ceq $Config.ModelAlias }).Count -eq 1 -and
+            $slots.Count -gt 0 -and @($slots | Where-Object { $_.n_ctx -ne $Context }).Count -eq 0)
+    } catch { return $false }
+    finally { $target.Process.Dispose() }
+}
+
+function Invoke-QwenBackendSwitch {
+    param(
+        [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$TargetBackendId,
+        [switch]$ConfirmRunningRestart
+    )
+
+    $previous = Get-QwenConfig
+    if ($TargetBackendId -eq $previous.BackendId) {
+        Write-Host "$($previous.BackendName) уже выбран. Перезапуск не требуется."
+        return
+    }
+    $previousPaths = Get-QwenPaths -Config $previous
+    $targetConfig = Get-QwenConfig -BackendId $TargetBackendId
+    $targetPaths = Get-QwenPaths -Config $targetConfig
+    foreach ($required in @($targetPaths.Server,$targetPaths.Shard1,$targetPaths.Shard2)) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Backend file is missing: $required" }
+    }
+
+    $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port ([int]$previous.Port) -RecoverListener
+    $wasRunning = $null -ne $oldTarget.Process -and -not $oldTarget.Process.HasExited
+    $startParameters = @{}
+    $oldContext = [int]$previous.ContextSize
+    $oldPort = [int]$previous.Port
+    if ($wasRunning) {
+        $oldInfo = Get-QwenProcessById -ProcessId $oldTarget.ProcessId
+        if (-not $oldInfo) { $oldTarget.Process.Dispose(); throw 'Cannot verify the running server command line; switch was not started.' }
+        $oldProfile = Get-QwenLaunchProfile -CommandLine ([string]$oldInfo.CommandLine)
+        $startParameters = Get-QwenSwitchStartParameters -Profile $oldProfile
+        if ($startParameters.Contains('ContextSize')) { $oldContext = [int]$startParameters.ContextSize }
+        if ($startParameters.Contains('Port')) { $oldPort = [int]$startParameters.Port }
+        $oldTarget.Process.Dispose()
+        Write-Host "Текущий сервер будет перезапущен; активный KV-кэш сбросится. История OpenCode сохранится. MTP: $(if($startParameters.EnableMtp){'ON'}else{'OFF'})." -ForegroundColor Yellow
+        if (-not $ConfirmRunningRestart) {
+            $answer = Read-Host 'Продолжить переключение? (y/N)'
+            if ($answer -notmatch '^(?i:y|yes|д|да)$') { Write-Host 'Переключение отменено.'; return }
+        }
+    }
+
+    $mtpEnabled = $startParameters.Contains('EnableMtp') -and [bool]$startParameters.EnableMtp
+    Invoke-QwenSwitchPreflight -TargetBackend $TargetBackendId -EnableMtp $mtpEnabled
+
+    $configSnapshot = [IO.File]::ReadAllBytes($previousPaths.ConfigFile)
+    $targetLaunchAttempted = $false
+    try {
+        if ($wasRunning) {
+            $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort
+            Stop-QwenLifecycleTarget -Target $oldTarget -Paths $previousPaths
+            if (Test-QwenPortListening -Port $oldPort) { throw "Old server port $oldPort was not released." }
+        }
+
+        Set-QwenActiveBackend -BackendId $TargetBackendId
+        $selected = Get-QwenConfig
+        if ($selected.BackendId -ne $TargetBackendId) { throw 'Config verification failed: target backend was not selected.' }
+
+        if ($wasRunning) {
+            $targetLaunchAttempted = $true
+            $started = Start-QwenSwitchTarget -StartParameters $startParameters -StartupTimeoutSeconds ([int]$selected.StartupTimeoutSeconds)
+            if (-not (Confirm-QwenSwitchServerReady -Config $selected -Paths $targetPaths -Port $oldPort -Context $oldContext)) {
+                throw 'Target backend did not pass the post-start readiness and ownership check.'
+            }
+            Write-Host $started
+        }
+        Write-Host "Выбран backend: $($targetConfig.BackendName); $(if($wasRunning){'сервер READY'}else{'сервер оставлен остановленным'})." -ForegroundColor Green
+    } catch {
+        $failure = $_.Exception.Message
+        $rollback = [System.Collections.Generic.List[string]]::new()
+        $targetCleanupOk = $true
+
+        if ($targetLaunchAttempted) {
+            try {
+                $targetCurrent = Get-QwenLifecycleTarget -Paths $targetPaths -Port $oldPort -RecoverListener
+                if ($targetCurrent.Process -and -not $targetCurrent.Process.HasExited) {
+                    Stop-QwenLifecycleTarget -Target $targetCurrent -Paths $targetPaths
+                } elseif ($targetCurrent.Process) { $targetCurrent.Process.Dispose() }
+            } catch {
+                $targetCleanupOk = $false
+                $rollback.Add("new backend cleanup failed: $($_.Exception.Message)")
+            }
+        }
+
+        $configRestored = $false
+        try {
+            $current = Get-QwenConfig
+            if ($current.BackendId -ne $previous.BackendId) {
+                Restore-QwenConfigSnapshot -Path $previousPaths.ConfigFile -Bytes $configSnapshot
+            }
+            $verified = Get-QwenConfig
+            if ($verified.BackendId -ne $previous.BackendId) { throw 'active selector does not match the previous backend' }
+            $configRestored = $true
+        } catch {
+            try {
+                Restore-QwenConfigSnapshot -Path $previousPaths.ConfigFile -Bytes $configSnapshot
+                $verified = Get-QwenConfig
+                if ($verified.BackendId -ne $previous.BackendId) { throw 'active selector does not match the previous backend' }
+                $configRestored = $true
+            } catch { $rollback.Add("previous config restore failed: $($_.Exception.Message)") }
+        }
+
+        $previousServerReady = $false
+        $previousServerDetail = 'the server was stopped before this operation'
+        if ($wasRunning -and $configRestored -and $targetCleanupOk) {
+            try {
+                if (Test-QwenPortListening -Port $oldPort) {
+                    throw "port $oldPort is occupied; no process was terminated"
+                }
+                $previousCurrent = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort -RecoverListener
+                if ($previousCurrent.Process -and -not $previousCurrent.Process.HasExited) {
+                    $previousServerReady = Confirm-QwenSwitchServerReady -Config $previous -Paths $previousPaths -Port $oldPort -Context $oldContext
+                    $previousCurrent.Process.Dispose()
+                    if (-not $previousServerReady) { throw 'the existing previous server is alive but failed readiness/ownership verification' }
+                    $previousServerDetail = 'previous server remained running and READY'
+                } else {
+                    if ($previousCurrent.Process) { $previousCurrent.Process.Dispose() }
+                    $started = Start-QwenSwitchTarget -StartParameters $startParameters -StartupTimeoutSeconds ([int]$previous.StartupTimeoutSeconds)
+                    $previousServerReady = Confirm-QwenSwitchServerReady -Config $previous -Paths $previousPaths -Port $oldPort -Context $oldContext
+                    if (-not $previousServerReady) { throw 'previous backend start returned without passing readiness/ownership verification' }
+                    $previousServerDetail = 'previous server was restarted and is READY'
+                }
+            } catch {
+                $previousServerReady = $false
+                $rollback.Add("previous server restore failed: $($_.Exception.Message)")
+            }
+        }
+
+        $activeNow = 'unknown'
+        try { $activeNow = [string](Get-QwenConfig).BackendId } catch {}
+        if (-not $wasRunning) {
+            if ($configRestored) { $rollback.Add('previous backend restored; server remains stopped as it was before the operation') }
+            else { $rollback.Add("server was initially stopped; current selector is $activeNow") }
+        } elseif ($previousServerReady) {
+            $rollback.Add("previous backend verified; $previousServerDetail")
+        } else {
+            $rollback.Add("previous backend is not confirmed READY; current selector is $activeNow")
+        }
+        throw "Backend switch failed: $failure. Rollback result: $($rollback -join '; ')"
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    Invoke-QwenBackendSwitch -TargetBackendId $BackendId -ConfirmRunningRestart:$ConfirmRunningRestart
+}

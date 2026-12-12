@@ -62,15 +62,24 @@ function Assert-QwenBackendPreflightContract {
         [Parameter(Mandatory)][string]$VersionText,
         [Parameter(Mandatory)][string]$HelpText,
         [Parameter(Mandatory)][int]$MinimumBuild,
+        [string]$ExpectedCommit = '59b7165',
+        [switch]$EnableVision,
         [switch]$EnableMtp
     )
     $commitMatch = [regex]::Match($VersionText, '(?i)\bcommit\s+([0-9a-f]{7,40})')
-    $commit = if ($commitMatch.Success) { $commitMatch.Groups[1].Value.ToLowerInvariant() } else { '' }
-    $knownCommitBuilds = @{ '59b7165' = 12973 }
-    if (-not $commit -or -not $knownCommitBuilds.ContainsKey($commit)) {
-        throw "Backend version did not report a supported commit: $VersionText"
+    if (-not $commitMatch.Success) {
+        # Upstream release binaries commonly print `b13145 (efa8709)` rather than `commit ...`.
+        $commitMatch = [regex]::Match($VersionText, '(?i)\bb\d{4,6}\s*\(([0-9a-f]{7,40})\)')
     }
-    $effectiveBuild = [int]$knownCommitBuilds[$commit]
+    $commit = if ($commitMatch.Success) { $commitMatch.Groups[1].Value.ToLowerInvariant() } else { '' }
+    $expected = $ExpectedCommit.ToLowerInvariant()
+    if (-not $commit -or -not $expected -or -not $expected.StartsWith($commit) -and -not $commit.StartsWith($expected)) {
+        throw "Backend reported commit '$commit'; selected backend expects '$ExpectedCommit'."
+    }
+    $buildMatch = [regex]::Match($VersionText, '(?i)\bb(\d{4,6})\b|\bbuild\s+(\d{4,6})\b')
+    $buildValue = if ($buildMatch.Groups[1].Success) { $buildMatch.Groups[1].Value } elseif ($buildMatch.Groups[2].Success) { $buildMatch.Groups[2].Value } else { '' }
+    $effectiveBuild = if ($buildValue) { [int]$buildValue } elseif ($commit -eq '59b7165') { 12973 } else { 0 }
+    if ($effectiveBuild -le 0) { throw "Backend version did not report a verifiable upstream build: $VersionText" }
     if ($effectiveBuild -lt $MinimumBuild) {
         throw "Backend b$effectiveBuild is older than required b$MinimumBuild."
     }
@@ -84,15 +93,21 @@ function Assert-QwenBackendPreflightContract {
         '--verbose'
     )
     if ($EnableMtp) { $requiredOptions += @('--spec-type', '--spec-draft-n-max') }
+    if ($EnableVision) { $requiredOptions += @('--mmproj', '--no-mmproj-offload') }
     $missing = @($requiredOptions | Where-Object {
         $HelpText.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -lt 0
     })
     if ($missing.Count -gt 0) {
         throw ('Backend is missing required options: ' + ($missing -join ', '))
     }
+    if ($HelpText.IndexOf('--api-key-file', [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+        $HelpText.IndexOf('LLAMA_API_KEY', [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        throw 'Backend is missing API authentication support (--api-key-file or LLAMA_API_KEY).'
+    }
     return [pscustomobject]@{
         Commit = $commit
-        BuildInfo = "upstream-equivalent b$effectiveBuild (commit $commit)"
+        Build = $effectiveBuild
+        BuildInfo = "b$effectiveBuild (commit $commit)"
         ApiKeyFileSupported = $HelpText.IndexOf('--api-key-file', [StringComparison]::OrdinalIgnoreCase) -ge 0
         ApiKeyEnvSupported = $HelpText.IndexOf('LLAMA_API_KEY', [StringComparison]::OrdinalIgnoreCase) -ge 0
     }
