@@ -78,8 +78,14 @@ def _memory(folder, r):
     active=[x for x in rows if x['phase']!='startup']; m=r['memory']
     require(bool(active),str(folder)+' missing active memory samples')
     require(len(rows)==m['samples'] and len(active)==m['active_samples'],str(folder)+' telemetry counts')
-    require(min(x['free_ram_gib'] for x in active)==m['min_ram_gib'] and min(x['gpu']['memory.free'] for x in active)==m['min_vram_mib'],str(folder)+' telemetry minima')
-    require(all(x['memory_safe'] is True and x['free_ram_gib']>=3 and x['gpu']['memory.free']>=192 for x in active)==m['memory_safe'],str(folder)+' telemetry memory gate')
+    ram=[x['free_ram_gib'] for x in active if isinstance(x.get('free_ram_gib'),(int,float))]
+    vram=[x['gpu']['memory.free'] for x in active if isinstance(x.get('gpu'),dict) and isinstance(x['gpu'].get('memory.free'),(int,float))]
+    require(bool(ram) and bool(vram) and min(ram)==m['min_ram_gib'] and min(vram)==m['min_vram_mib'],str(folder)+' telemetry minima')
+    if all('memory_state' in x for x in active):
+        safe=all(x.get('memory_safe') is True and x['memory_state']!='CRITICAL' for x in active)
+    else:  # Historical runs used the 3 GiB / 192 MiB gate; keep their replay semantics.
+        safe=all(x.get('memory_safe') is True and x['free_ram_gib']>=3 and x['gpu']['memory.free']>=192 for x in active)
+    require(safe==m['memory_safe'],str(folder)+' telemetry memory gate')
     times=[datetime.fromisoformat(x['time']).timestamp() for x in active]
     gaps=[b-a for a,b in zip(times,times[1:])]
     return {'samples':len(rows),'active_samples':len(active),'max_active_gap_seconds':max(gaps,default=0.),'wall_clock_monotonic':all(x>=0 for x in gaps)}

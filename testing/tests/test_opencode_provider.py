@@ -11,6 +11,7 @@ ALIAS = 'qwen4-test-model'
 class FakeServer:
     def __init__(self, alias=ALIAS, context=32768, caps=None, key=KEY):
         self.alias, self.context, self.key = alias, context, key
+        self.modalities = None
         self.caps = caps if caps is not None else {
             'supports_reasoning_effort': True, 'reasoning_effort_levels': ['low', 'high']}
         outer = self
@@ -38,6 +39,8 @@ class FakeServer:
             payload = {'model_alias': self.alias,
                        'default_generation_settings': {'n_ctx': self.context},
                        'chat_template_caps': self.caps}
+            if self.modalities is not None:
+                payload['modalities'] = self.modalities
         elif request.path == '/v1/models':
             payload = {'data': [{'id': self.alias}]}
         elif request.path == '/slots':
@@ -148,6 +151,24 @@ class ProviderTest(unittest.TestCase):
         self.assertIn('[up to date]', second.stdout)
         self.assertEqual(self.config.read_bytes(), first_bytes)
         self.assertEqual(self.config.stat().st_mtime_ns, first_mtime)
+
+    def test_sync_tracks_live_vision_for_both_models(self):
+        self.seed()
+        for modalities, expected in (
+            (None, ['text']),
+            ({'vision': True}, ['text', 'image']),
+            ({'vision': False}, ['text']),
+        ):
+            with self.subTest(modalities=modalities):
+                self.server.modalities = modalities
+                self.assertTrue(self.sync().changed)
+                provider = read_config(self.config)[0]['providers']['qwen4-abl']
+                models = provider['models']
+                self.assertEqual(provider['body'], {'temperature': 0.5})
+                for name in MODEL_KEYS:
+                    self.assertEqual(models[name]['capabilities'],
+                                     {'tools': True, 'input': expected, 'output': ['text']})
+                self.assertFalse(self.sync().changed)
 
     def test_check_does_not_write(self):
         self.seed()

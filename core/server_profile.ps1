@@ -1,0 +1,57 @@
+﻿# Read only the explicit, allowlisted llama-server launch options.
+# Missing options are not inferred from config or presumed backend defaults.
+function Get-QwenLaunchProfile {
+    param([AllowEmptyString()][string]$CommandLine)
+
+    $options = @{
+        '--alias'='Alias'; '--host'='HostAddress'; '--port'='Port'
+        '--ctx-size'='Context'; '-c'='Context'
+        '--batch-size'='Batch'; '-b'='Batch'
+        '--ubatch-size'='UBatch'; '-ub'='UBatch'
+        '--threads'='Threads'; '-t'='Threads'
+        '--threads-batch'='ThreadsBatch'; '-tb'='ThreadsBatch'
+        '--cache-type-k'='CacheK'; '-ctk'='CacheK'
+        '--cache-type-v'='CacheV'; '-ctv'='CacheV'
+        '--flash-attn'='Flash'; '-fa'='Flash'
+        '--fit'='Fit'; '--fit-target'='FitTarget'
+        '--load-mode'='LoadMode'; '--lazy-mode'='LazyMode'
+        '--parallel'='Parallel'; '-np'='Parallel'
+        '--gpu-layers'='GpuLayers'; '--n-gpu-layers'='GpuLayers'; '-ngl'='GpuLayers'
+        '--spec-type'='SpecType'; '--spec-draft-n-max'='MtpDraftMax'
+        '--moe-cache-mib'='MoeCache'; '--n-cpu-moe'='CpuMoe'
+    }
+    $numeric = @('Port','Context','Batch','UBatch','Threads','ThreadsBatch','FitTarget','Parallel','MtpDraftMax','MoeCache','CpuMoe')
+    $profile = [ordered]@{ CommandLineAvailable = -not [string]::IsNullOrWhiteSpace($CommandLine) }
+    foreach ($field in @($options.Values | Sort-Object -Unique)) {
+        $profile[$field] = if ($profile.CommandLineAvailable) { 'not set' } else { 'unknown' }
+    }
+    if (-not $profile.CommandLineAvailable) { return [pscustomobject]$profile }
+
+    # The project launchers emit ordinary Windows arguments with quoted paths.
+    # Tokenize first, so option-looking text inside a quoted path is not a flag.
+    $tokens = @([regex]::Matches($CommandLine, '(?:[^\s"]+|"[^"]*")+') | ForEach-Object { $_.Value })
+    for ($i = 1; $i -lt $tokens.Count; $i++) {
+        $token = $tokens[$i].Trim('"')
+        $parts = $token -split '=', 2
+        $option = $parts[0]
+        # Never inspect/print API credentials or paths as profile values.
+        if ($option -in @('--api-key','--api-key-file','--model','-m','--mmproj','--chat-template','--chat-template-file','--override-tensor','-ot')) {
+            if ($parts.Count -eq 1 -and $i + 1 -lt $tokens.Count) { $i++ }
+            continue
+        }
+        if (-not $options.ContainsKey($option)) { continue }
+        $field = $options[$option]
+        $value = ''
+        if ($parts.Count -eq 2) { $value = $parts[1].Trim('"') }
+        elseif ($i + 1 -lt $tokens.Count -and $tokens[$i+1] -notmatch '^--') { $i++; $value = $tokens[$i].Trim('"') }
+        # Only bounded, simple values are displayed; never print the raw command line.
+        if ($field -in $numeric) {
+            if ($value -match '^\d{1,10}$') { $profile[$field] = $value } else { $profile[$field] = 'unknown' }
+        } elseif ($field -eq 'HostAddress') {
+            if ($value -match '^[a-zA-Z0-9.:\-]{1,253}$') { $profile[$field] = $value } else { $profile[$field] = 'unknown' }
+        } elseif ($value -match '^[a-zA-Z0-9_./:+\-]{1,128}$' -and -not $value.StartsWith('--')) {
+            $profile[$field] = $value
+        } else { $profile[$field] = 'unknown' }
+    }
+    return [pscustomobject]$profile
+}

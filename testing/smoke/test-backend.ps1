@@ -1,5 +1,8 @@
 ﻿[CmdletBinding()]
-param([switch]$EnableMtp)
+param(
+    [switch]$EnableMtp,
+    [switch]$Quiet
+)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
@@ -60,18 +63,22 @@ if ($runtimeDll) {
 }
 
 $versionResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--version')
-Write-Host 'llama-server --version stdout:'
-Write-Host $versionResult.StdOut
-Write-Host 'llama-server --version stderr:'
-Write-Host $versionResult.StdErr
+if (-not $Quiet) {
+    Write-Host 'llama-server --version stdout:'
+    Write-Host $versionResult.StdOut
+    Write-Host 'llama-server --version stderr:'
+    Write-Host $versionResult.StdErr
+}
 if ($versionResult.ExitCode -ne 0) {
     throw "llama-server --version exited with code $($versionResult.ExitCode)."
 }
 $helpResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--help')
-Write-Host 'llama-server --help stdout:'
-Write-Host $helpResult.StdOut
-Write-Host 'llama-server --help stderr:'
-Write-Host $helpResult.StdErr
+if (-not $Quiet) {
+    Write-Host 'llama-server --help stdout:'
+    Write-Host $helpResult.StdOut
+    Write-Host 'llama-server --help stderr:'
+    Write-Host $helpResult.StdErr
+}
 if ($helpResult.ExitCode -ne 0) {
     throw "llama-server --help exited with code $($helpResult.ExitCode)."
 }
@@ -102,3 +109,9 @@ Write-Host "  API key file:   $apiKeyFileSupported"
 Write-Host "  MTP:            $(if ($EnableMtp) { 'requested (experimental)' } else { 'off (baseline)' })"
 Write-Host ""
 Write-Host "Preflight checks CLI options and files; it does not prove model-load or inference success."
+if ($Quiet) {
+    return [pscustomobject]@{
+        HelpText = $helpText
+        ApiKeyFileSupported = $apiKeyFileSupported
+    }
+}

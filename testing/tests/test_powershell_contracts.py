@@ -36,6 +36,10 @@ class PowerShellContractTests(unittest.TestCase):
         output = self.run_powershell(ROOT / "testing" / "tests" / "backend_preflight_selftest.ps1")
         self.assertIn("Backend preflight contract self-test PASS (9 scenarios).", output)
 
+    def test_server_launch_profile_reads_process_arguments_without_secrets(self):
+        output = self.run_powershell(ROOT / "testing" / "tests" / "server_profile_selftest.ps1")
+        self.assertIn("Server launch profile contract self-test PASS.", output)
+
     def test_menu_registers_benchmark_entry_but_not_its_helper(self):
         output = self.run_powershell(ROOT / "management" / "qwen4-menu.ps1", "-ListOnly")
         entries = [line.split() for line in output.splitlines() if line.strip()]

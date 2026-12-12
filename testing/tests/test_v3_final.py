@@ -1,10 +1,11 @@
-import contextlib, io, tempfile, unittest
+import contextlib, io, json, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 from v3_core import Profile, CONTEXT, validate_plan, read_json
 from v3_final import final_plan, final_screen_report, confirm_plan, final_decision, warm_ok, TARGET, run_final, bundle_final
 from v3_host import Host, Unsupported, command
 from v3_workloads import mtp_log_counts
+from v3_audit import _memory
 
 
 def history():
@@ -80,6 +81,18 @@ class FinalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'server.log'; p.write_text('16.29.975.898 I slot print_timing: id  0 | task 0 | draft acceptance = 0.53670 (  117 accepted /   218 generated), mean len =  2.60\nother statistics #acc tokens = 117\n')
             self.assertEqual(mtp_log_counts(p),{'draft':218,'accepted':117})
+    def test_memory_audit_reads_legacy_and_pressure_telemetry(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            base={'phase':'inference','time':'2026-12-11T00:00:00+00:00','free_ram_gib':3.43,
+                  'gpu':{'memory.free':156}}
+            (folder/'telemetry.jsonl').write_text(json.dumps(base)+'\n')
+            old={'memory':{'samples':1,'active_samples':1,'min_ram_gib':3.43,'min_vram_mib':156,'memory_safe':False}}
+            self.assertEqual(_memory(folder,old)['active_samples'],1)
+            current=base|{'memory_state':'PRESSURE','memory_safe':True}
+            (folder/'telemetry.jsonl').write_text(json.dumps(current)+'\n')
+            new={'memory':{'samples':1,'active_samples':1,'min_ram_gib':3.43,'min_vram_mib':156,'memory_safe':True}}
+            self.assertEqual(_memory(folder,new)['active_samples'],1)
     def test_full_orchestration_and_bundle(self):
         p,rs=self.fixtures(); sr=final_screen_report(p,rs); cp=confirm_plan(p,sr); rr=[result(c,100 if i==0 else 75) for i,c in enumerate(cp['cases'])]
         with tempfile.TemporaryDirectory() as d:

@@ -65,7 +65,13 @@ class RunnerTest(unittest.TestCase):
         # synthetic runner guards. This still uses real loopback TCP and catches
         # a listening protected port; the production probe itself has a direct
         # open/closed test in PortOpenPrimitiveTest.
-        self.port_probe=patch('v3_host.port_open',side_effect=fast_local_port_open)
+        # These runner tests use fake backends and ephemeral owned ports. Keep
+        # unrelated user servers on the globally protected production ports
+        # from contaminating the test fixture; cover the guard branch below.
+        def isolated_port_probe(port):
+            if port in (18081,18082): return False
+            return fast_local_port_open(port)
+        self.port_probe=patch('v3_host.port_open',side_effect=isolated_port_probe)
         self.port_probe.start(); self.addCleanup(self.port_probe.stop)
         self.mem=patch('v3_host.system_memory',return_value={'total_ram_gib':32.0,'free_ram_gib':16.0,'commit_limit_gib':54.0})
         self.mem.start(); self.addCleanup(self.mem.stop)
@@ -99,6 +105,17 @@ class RunnerTest(unittest.TestCase):
         # Alter a raw artifact: no silent reuse.
         f=attempts(d,p['cases'][0])[0]/'warm-0'/'request.json'; f.write_text('{}')
         with self.assertRaises(ValueError):read_run(d)
+    def test_pilot_pressure_profile_passes_and_records_guard_policy(self):
+        self.mem.return_value={'total_ram_gib':32.0,'free_ram_gib':3.43,'commit_limit_gib':54.0,
+                               'committed_gib':27.0,'commit_available_gib':27.0}
+        self.mock_gpu['memory.free']=156; self.mock_gpu['memory.used']=11108
+        p=pilot_plan(); d=self.d/'pressure-run'; st=self.run_quiet(p,d)
+        self.assertEqual(st['status'],'FINISHED')
+        _,meta,_,results=read_run(d)
+        self.assertEqual(meta['memory_guard']['min_free_vram_mib'],28)
+        self.assertEqual(meta['memory_guard']['min_free_ram_mib'],512)
+        self.assertTrue(all(x['status']=='PASS' and x['memory']['memory_safe'] for x in results))
+        self.assertTrue(all(x['memory']['min_vram_mib']==156 for x in results))
     def test_failure_then_resume(self):
         p=plan('screen',[case(Profile(),'cold','control'),case(Profile(k='q4_0'),'cold','failure')]); d=self.d/'failrun'
         with patch.dict(os.environ,{'QWEN_TEST_FAIL_K':'q4_0'}),self.assertRaises(RuntimeError): self.run_quiet(p,d)
@@ -110,6 +127,10 @@ class RunnerTest(unittest.TestCase):
             s.bind(('127.0.0.1',self.host.guard_port));s.listen()
             with self.assertRaises(OwnershipError): self.run_quiet(pilot_plan(),self.d/'blocked')
             self.assertFalse((self.d/'blocked').exists())
+    def test_reserved_production_port_still_blocks_runner(self):
+        with patch('v3_host.port_open',side_effect=lambda port: port==18082):
+            with self.assertRaisesRegex(OwnershipError,'protected server port 18082'):
+                self.host.assert_exclusive()
     def test_probe_and_mtp_counters(self):
         p=probe_plan(Profile(mtp=1)); d=self.d/'probe'; st=self.run_quiet(p,d)
         self.assertEqual(st['completed'][0]['status'],'PASS')
@@ -154,7 +175,8 @@ class RunnerTest(unittest.TestCase):
         _,_,_,rs=read_run(d); self.assertTrue(warm_ok(rs[0])); self.assertEqual(rs[0]['workload_result']['steps'][-1]['output_tokens'],1536)
         st=self.run_quiet(p,d,resume=True); self.assertTrue(st['completed'][0]['reused'])
     def test_memory_refusal(self):
-        with patch('v3_host.system_memory',return_value={'total_ram_gib':32.0,'free_ram_gib':1.5}):
+        with patch('v3_host.system_memory',return_value={'total_ram_gib':32.0,'free_ram_gib':0.4}), \
+             patch('v3_host.time.sleep'):
             p=probe_plan(); d=self.d/'low'; st=self.run_quiet(p,d)
         self.assertEqual(st['completed'][0]['status'],'SKIPPED_UNSAFE_MEMORY'); self.assertFalse(fast_local_port_open(self.host.port))
         self.assertFalse((attempts(d,p['cases'][0])[0]/'command.json').exists())

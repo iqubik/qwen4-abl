@@ -2,14 +2,20 @@
 Never adopts or kills an existing process. The only process that may be terminated is our Popen child.
 """
 from __future__ import annotations
-import contextlib, csv, ctypes, dataclasses, io, json, os, platform, re, secrets, shutil, socket, subprocess, tempfile, threading, time
+import contextlib, csv, ctypes, dataclasses, io, json, os, platform, re, secrets, shutil, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path, PureWindowsPath
 from v3_core import *
 from v3_api import Client, ProtocolError
 
 class UnsafeMemory(RuntimeError): pass
+class ThermalLimit(UnsafeMemory): stop_code='THERMAL_LIMIT'
+class TelemetryLost(UnsafeMemory): stop_code='TELEMETRY_LOST'
 class Unsupported(RuntimeError): pass
 class OwnershipError(RuntimeError): pass
+class CommandError(RuntimeError):
+    def __init__(self,command,returncode,stdout,stderr):
+        self.command=command; self.returncode=returncode; self.stdout=stdout; self.stderr=stderr
+        super().__init__(f'{Path(str(command[0])).name} exited {returncode}: stdout={stdout[-1000:]} stderr={stderr[-1000:]}')
 
 
 def port_open(port):
@@ -46,6 +52,12 @@ class Host:
     guard_port: int=18082
     gpu_index: int=0
     nvidia_smi: str='nvidia-smi'
+    min_free_ram_mib: int=512
+    min_free_vram_mib: int=28
+    pressure_free_ram_mib: int=3072
+    pressure_free_vram_mib: int=192
+    pressure_commit_available_mib: int=2048
+    memory_critical_samples: int=2
     def __post_init__(self):
         for k in ('server','shard1','shard2','vendor','v2_root','nvidia_smi'):
             if not isinstance(getattr(self,k),str) or not getattr(self,k): raise ValueError('host path '+k)
@@ -53,6 +65,14 @@ class Host:
         if type(self.port) is not int or type(self.guard_port) is not int or not (1024<=self.port<=65535 and 1024<=self.guard_port<=65535 and self.port!=self.guard_port): raise ValueError('invalid isolated/guard port')
         if self.port in (18081,18082): raise ValueError('lab port cannot be a reserved production port')
         if type(self.gpu_index) is not int or not 0<=self.gpu_index<=15: raise ValueError('GPU index')
+        if type(self.min_free_ram_mib) is not int or self.min_free_ram_mib<1: raise ValueError('min_free_ram_mib must be a positive integer')
+        if type(self.min_free_vram_mib) is not int or self.min_free_vram_mib<1: raise ValueError('min_free_vram_mib must be a positive integer')
+        if type(self.pressure_free_ram_mib) is not int or self.pressure_free_ram_mib<self.min_free_ram_mib: raise ValueError('pressure_free_ram_mib must be >= min_free_ram_mib')
+        if type(self.pressure_free_vram_mib) is not int or self.pressure_free_vram_mib<self.min_free_vram_mib: raise ValueError('pressure_free_vram_mib must be >= min_free_vram_mib')
+        if type(self.pressure_commit_available_mib) is not int or self.pressure_commit_available_mib<0: raise ValueError('pressure_commit_available_mib must be a non-negative integer')
+        if type(self.memory_critical_samples) is not int or self.memory_critical_samples<2: raise ValueError('memory_critical_samples must be at least 2')
+    def memory_guard_config(self):
+        return {k:getattr(self,k) for k in ('min_free_ram_mib','min_free_vram_mib','pressure_free_ram_mib','pressure_free_vram_mib','pressure_commit_available_mib','memory_critical_samples')}
     @classmethod
     def default(cls, project_root=None):
         """Build a host template from the project's actual PSD1 paths.
@@ -125,18 +145,23 @@ class Host:
         if check_own_port and port_open(self.port): raise OwnershipError(f'lab port {self.port} already occupied; never adopting it')
 
 
-def run_capture(args,env=None,timeout=30):
-    p=subprocess.run([str(x) for x in args],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,check=False)
-    s=p.stdout.decode('utf-8',errors='replace')
-    if p.returncode: raise RuntimeError(f'{Path(str(args[0])).name} exited {p.returncode}: {s[-1000:]}')
-    return s
+def run_capture(args,env=None,timeout=30,*,separate_stderr=False):
+    command=[str(x) for x in args]
+    p=subprocess.run(command,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,timeout=timeout,check=False)
+    stdout=p.stdout.decode('utf-8',errors='replace'); stderr=p.stderr.decode('utf-8',errors='replace') if separate_stderr else ''
+    if p.returncode:
+        if separate_stderr: raise CommandError(command,p.returncode,stdout,stderr)
+        raise RuntimeError(f'{Path(str(args[0])).name} exited {p.returncode}: {stdout[-1000:]}')
+    return (stdout,stderr) if separate_stderr else stdout
 
 
 GPU_FIELDS=('index','name','uuid','memory.total','memory.used','memory.free','utilization.gpu','temperature.gpu','power.draw','clocks.sm','clocks.mem','driver_version')
+GPU_SAMPLE_TIMEOUT_SECONDS=5
+GPU_SAMPLE_INTERVAL_SECONDS=5
 
 
 def gpu_sample(host):
-    raw=run_capture([host.nvidia_smi,'-i',str(host.gpu_index),'--query-gpu='+','.join(GPU_FIELDS),'--format=csv,noheader,nounits'],timeout=8)
+    raw,_=run_capture([host.nvidia_smi,'-i',str(host.gpu_index),'--query-gpu='+','.join(GPU_FIELDS),'--format=csv,noheader,nounits'],timeout=GPU_SAMPLE_TIMEOUT_SECONDS,separate_stderr=True)
     rows=list(csv.reader(io.StringIO(raw)))
     if len(rows)!=1 or len(rows[0])!=len(GPU_FIELDS): raise RuntimeError('unexpected nvidia-smi GPU sample')
     out=dict(zip(GPU_FIELDS,[x.strip() for x in rows[0]]))
@@ -145,6 +170,7 @@ def gpu_sample(host):
         try: v=float(out[key]); out[key]=v if number(v) else None
         except ValueError: out[key]=None
     if not number(out['memory.free']) or out['memory.free']<0 or not number(out['memory.total']): raise RuntimeError('GPU free/total memory unavailable')
+    if not number(out['temperature.gpu']) or not 0<=out['temperature.gpu']<=125: raise RuntimeError('GPU temperature unavailable or invalid')
     return out
 
 
@@ -162,13 +188,16 @@ def system_memory():
         perf=PERF(); perf.cb=ctypes.sizeof(PERF); ps=ctypes.WinDLL('psapi',use_last_error=True)
         ps.GetPerformanceInfo.argtypes=[ctypes.POINTER(PERF),ctypes.c_uint32]; ps.GetPerformanceInfo.restype=ctypes.c_int
         if ps.GetPerformanceInfo(ctypes.byref(perf),perf.cb):
-            out.update(committed_gib=perf.CommitTotal*perf.PageSize/2**30,commit_limit_gib=perf.CommitLimit*perf.PageSize/2**30,commit_peak_gib=perf.CommitPeak*perf.PageSize/2**30)
+            committed=perf.CommitTotal*perf.PageSize/2**30; limit=perf.CommitLimit*perf.PageSize/2**30
+            out.update(committed_gib=committed,commit_limit_gib=limit,commit_available_gib=max(0.,limit-committed),commit_peak_gib=perf.CommitPeak*perf.PageSize/2**30)
         return out
     data={}
     for line in Path('/proc/meminfo').read_text().splitlines():
         if ':' in line:
             k,v=line.split(':',1); data[k]=int(v.split()[0])
-    return {'total_ram_gib':data['MemTotal']/2**20,'free_ram_gib':data['MemAvailable']/2**20,'commit_limit_gib':data.get('CommitLimit',0)/2**20,'committed_gib':data.get('Committed_AS',0)/2**20}
+    limit=data.get('CommitLimit',0)/2**20; committed=data.get('Committed_AS',0)/2**20
+    return {'total_ram_gib':data['MemTotal']/2**20,'free_ram_gib':data['MemAvailable']/2**20,
+            'commit_limit_gib':limit,'committed_gib':committed,'commit_available_gib':max(0.,limit-committed)}
 
 
 def proc_memory(proc):
@@ -242,77 +271,179 @@ class WindowsJob:
 
 
 class Telemetry:
-    def __init__(self,host,path,proc_getter,abort,interval=5):
+    def __init__(self,host,path,proc_getter,abort,interval=GPU_SAMPLE_INTERVAL_SECONDS,*,initial_gpu=None,clock=None):
         self.host=host; self.path=Path(path); self.proc_getter=proc_getter; self.abort=abort; self.interval=interval
-        self.phase='startup'; self.rows=[]; self.lock=threading.Lock(); self.stop=threading.Event(); self.thread=None; self.hard_error=None; self.low_count=0; self.active_low_count=0
-        self.last_active_sample=None; self.max_active_gap_seconds=0.; self.max_gap_seconds=3*interval+10
-    def _fail(self,message):
-        # Latch first failure, never silently clear it when a later sample succeeds.
+        self.clock=clock or time.monotonic; self.phase='startup'; self.rows=[]; self.lock=threading.Lock(); self.stop=threading.Event(); self.wake=threading.Event(); self.phase_sampled=threading.Event(); self.thread=None
+        self.hard_error=None; self.stop_code=None
+        self.low_ram_count=0; self.low_vram_count=0; self.exhausted_commit_count=0; self.memory_error_count=0; self.abort_confirmed=None
+        self.max_active_gap_seconds=0.; self.max_gap_seconds=3*interval+10; self.last_active_sample=None
+        self.last_gpu=initial_gpu; self.last_gpu_at=self.clock() if initial_gpu is not None else None
+        self.last_temperature=initial_gpu.get('temperature.gpu') if initial_gpu is not None else None
+        self.temperature_90_streak=1 if self.last_temperature==90 else 0
+        self.max_temperature=self.last_temperature; self.latest_row=None; self.telemetry_status='HEALTHY' if initial_gpu is not None else 'WAITING'
+    def _fail(self,message,code):
+        # Latch only terminal safety failures; short telemetry errors remain recoverable.
         with self.lock:
-            if self.hard_error is None: self.hard_error=message
-        self.abort()
+            if self.hard_error is not None: return
+            self.hard_error=message; self.stop_code=code; self.telemetry_status='STOPPED'
+        confirmed=self.abort(code,message)
+        if isinstance(confirmed,bool): self.abort_confirmed=confirmed
+    def _age_limit(self):
+        if self.last_temperature is None: return 0
+        if self.last_temperature>=90: return 0
+        if self.last_temperature>=88: return 10
+        return 30
+    def set_phase(self,phase):
+        with self.lock:
+            if self.phase!=phase:
+                self.phase=phase; self.phase_sampled.clear(); self.wake.set()
+    def _record_gpu_error(self,row,exc,observed_at):
+        row['gpu_error']={'kind':'timeout' if isinstance(exc,subprocess.TimeoutExpired) else 'command_or_data_error',
+                          'message':f'{type(exc).__name__}: {exc}'}
+        if isinstance(exc,subprocess.TimeoutExpired):
+            row['gpu_error'].update(command=exc.cmd,timeout_seconds=exc.timeout,
+                                    stdout=(exc.output or b'').decode('utf-8',errors='replace') if isinstance(exc.output,bytes) else (exc.output or ''),
+                                    stderr=(exc.stderr or b'').decode('utf-8',errors='replace') if isinstance(exc.stderr,bytes) else (exc.stderr or ''))
+        elif isinstance(exc,CommandError):
+            row['gpu_error'].update(command=exc.command,return_code=exc.returncode,stdout=exc.stdout,stderr=exc.stderr)
+        if self.last_gpu_at is None:
+            self._fail('no valid initial GPU telemetry sample: '+row['gpu_error']['message'],'TELEMETRY_LOST')
+            return
+        age=max(0.,observed_at-self.last_gpu_at); limit=self._age_limit()
+        row['last_valid_gpu_age_seconds']=age; self.telemetry_status='DEGRADED'
+        if age>=limit:
+            self._fail(f'GPU telemetry stale for {age:.1f}s (limit {limit}s): {row["gpu_error"]["message"]}','TELEMETRY_LOST')
     def sample(self):
-        try: return self._sample()
-        except Exception as exc:
-            self._fail(f'telemetry sampler failed: {type(exc).__name__}: {exc}')
-            raise UnsafeMemory(self.hard_error) from exc
+        return self._sample()
     def _sample(self):
-        with self.lock:
-            phase=self.phase; row={'time':utc(),'phase':phase}
-            try:
-                row.update(system_memory()); row['gpu']=gpu_sample(self.host); row.update(proc_memory(self.proc_getter()))
-                row['memory_safe']=row['free_ram_gib']>=3 and row['gpu']['memory.free']>=192
-            except Exception as exc:
-                row['error']=str(exc); row['memory_safe']=False
-            try: self.host.assert_exclusive(check_own_port=False)
-            except OwnershipError as exc: self.hard_error=self.hard_error or str(exc)
-            if 'free_ram_gib' in row and row['free_ram_gib']<1.0: self.low_count+=1
-            else: self.low_count=0
-            if self.low_count>=2: self.hard_error=self.hard_error or 'sustained available RAM below 1 GiB'
-            if phase!='startup' and not row['memory_safe']: self.active_low_count+=1
-            else: self.active_low_count=0
-            if self.active_low_count>=2: self.hard_error=self.hard_error or 'active RAM/VRAM margin below 3 GiB / 192 MiB or telemetry unavailable in two samples'
-            now=time.monotonic()
-            if phase!='startup':
-                if self.last_active_sample is not None:
-                    gap=now-self.last_active_sample
-                    self.max_active_gap_seconds=max(self.max_active_gap_seconds,gap)
-                    if gap>self.max_gap_seconds: self.hard_error=self.hard_error or f'active telemetry gap {gap:.1f}s exceeds {self.max_gap_seconds}s'
-                self.last_active_sample=now
-            # A row counts as evidence only once the write and flush succeed.
+        phase=self.phase; row={'time':utc(),'phase':phase}; query_started=self.clock()
+        try: row.update(system_memory())
+        except Exception as exc: row['memory_error']=f'{type(exc).__name__}: {exc}'
+        try:
+            gpu=gpu_sample(self.host); observed_at=self.clock()
+            if not number(gpu.get('temperature.gpu')) or not 0<=gpu['temperature.gpu']<=125:
+                raise RuntimeError('GPU temperature missing or invalid')
+            if not number(gpu.get('memory.free')) or gpu['memory.free']<0: raise RuntimeError('GPU free memory missing or invalid')
+        except Exception as exc:
+            gpu=None; observed_at=self.clock(); self._record_gpu_error(row,exc,observed_at)
+        else:
+            thermal_error=None
+            previous_age=max(0.,observed_at-self.last_gpu_at) if self.last_gpu_at is not None else None
+            previous_limit=self._age_limit()
+            if self.last_gpu_at is not None and self.last_temperature<90 and previous_age>=previous_limit:
+                self._fail(f'GPU telemetry gap {previous_age:.1f}s exceeds {previous_limit}s before recovery','TELEMETRY_LOST')
+            with self.lock:
+                self.last_gpu=gpu; self.last_gpu_at=observed_at; self.last_temperature=gpu['temperature.gpu']
+                self.max_temperature=max(self.max_temperature or self.last_temperature,self.last_temperature)
+                if self.hard_error is None: self.telemetry_status='HEALTHY'
+                row['gpu']=gpu; row['last_valid_gpu_age_seconds']=0.
+                temp=self.last_temperature
+                row['temperature_attention']=86<=temp<=87; row['temperature_warning']=88<=temp<=89
+                if temp>=91:
+                    thermal_error='GPU temperature reached 91 C or higher'
+                elif temp==90:
+                    self.temperature_90_streak+=1
+                    if self.temperature_90_streak>=2: thermal_error='GPU temperature was at least 90 C in two consecutive valid samples'
+                else:
+                    self.temperature_90_streak=0
+            if thermal_error: self._fail(thermal_error,'THERMAL_LIMIT')
+        row['gpu_query_seconds']=max(0.,observed_at-query_started)
+        try: row.update(proc_memory(self.proc_getter()))
+        except Exception as exc: row['process_memory_error']=f'{type(exc).__name__}: {exc}'
+        try: self.host.assert_exclusive(check_own_port=False)
+        except OwnershipError as exc: self._fail(str(exc),'RUNNER_FAILURE')
+        age=max(0.,observed_at-self.last_gpu_at) if self.last_gpu_at is not None else None
+        gpu_for_memory=self.last_gpu if age is not None and age<30 else None
+        row['gpu_sample_age_seconds']=age
+        ram=row.get('free_ram_gib'); ram_mib=ram*1024 if number(ram) else None
+        vram_mib=gpu.get('memory.free') if gpu is not None else None
+        commit=row.get('commit_available_gib'); commit_mib=commit*1024 if number(commit) else None
+        self.low_ram_count=self.low_ram_count+1 if number(ram_mib) and ram_mib<self.host.min_free_ram_mib else 0
+        self.low_vram_count=self.low_vram_count+1 if gpu is not None and number(vram_mib) and vram_mib<self.host.min_free_vram_mib else 0
+        self.exhausted_commit_count=self.exhausted_commit_count+1 if number(commit_mib) and commit_mib<=0 else 0
+        self.memory_error_count=self.memory_error_count+1 if row.get('memory_error') else 0
+        pressure=[]; critical=[]
+        if number(ram_mib) and ram_mib<self.host.pressure_free_ram_mib: pressure.append('low_available_ram')
+        if number(vram_mib) and vram_mib<self.host.pressure_free_vram_mib: pressure.append('low_dedicated_vram')
+        if number(commit_mib) and commit_mib<self.host.pressure_commit_available_mib: pressure.append('low_system_commit')
+        if self.low_ram_count>=self.host.memory_critical_samples: critical.append('available_ram_below_minimum')
+        if self.low_vram_count>=self.host.memory_critical_samples: critical.append('dedicated_vram_below_minimum')
+        if self.exhausted_commit_count>=self.host.memory_critical_samples: critical.append('system_commit_exhausted')
+        state='CRITICAL' if critical else 'PRESSURE' if pressure or row.get('memory_error') else 'NORMAL'
+        row.update(free_ram_mib=ram_mib,dedicated_vram_free_mib=vram_mib,system_commit_available_mib=commit_mib,
+                   memory_state=state,memory_pressure=pressure,memory_critical_candidates=critical,
+                   memory_safe=state!='CRITICAL',
+                   low_ram_samples=self.low_ram_count,low_vram_samples=self.low_vram_count,
+                   exhausted_commit_samples=self.exhausted_commit_count)
+        if critical: self._fail('critical memory condition confirmed: '+', '.join(critical),'MEMORY_GUARD')
+        elif self.memory_error_count>=2: self._fail('system memory telemetry failed twice','TELEMETRY_LOST')
+        completed_at=self.clock()
+        if phase!='startup':
+            if self.last_active_sample is not None:
+                gap=completed_at-self.last_active_sample; self.max_active_gap_seconds=max(self.max_active_gap_seconds,gap)
+                if gap>self.max_gap_seconds: self._fail(f'active telemetry sample gap {gap:.1f}s exceeds {self.max_gap_seconds}s','TELEMETRY_LOST')
+            self.last_active_sample=completed_at
+        row['telemetry_status']=self.telemetry_status
+        try:
+            self.path.parent.mkdir(parents=True,exist_ok=True)
             with self.path.open('a',encoding='utf-8',newline='\n') as f: f.write(json.dumps(row,ensure_ascii=False,allow_nan=False)+'\n'); f.flush()
-            self.rows.append(row)
-        if self.hard_error: self.abort()
+            with self.lock:
+                self.latest_row=row; self.rows.append(row)
+                if row['phase']==self.phase: self.phase_sampled.set()
+        except Exception as exc:
+            self._fail(f'telemetry evidence write failed: {type(exc).__name__}: {exc}','WATCHDOG_FAILURE')
+            raise UnsafeMemory(self.hard_error) from exc
         return row
     def start(self):
         def loop():
+            due=self.clock(); sampled_phase=None
             try:
                 while not self.stop.is_set():
-                    self.sample()
+                    row=self.sample(); sampled_phase=row['phase']
                     if self.hard_error: break
-                    self.stop.wait(self.interval)
+                    if self.phase!=sampled_phase: due=self.clock(); continue
+                    due+=self.interval
+                    self.wake.wait(max(0.,due-self.clock())); self.wake.clear()
+                    if self.phase!=sampled_phase: due=self.clock()
             except BaseException as exc:
-                # Thread exceptions must not disappear into stderr and leave a PASS.
-                self._fail(f'telemetry thread stopped: {type(exc).__name__}: {exc}')
+                self._fail(f'telemetry worker stopped: {type(exc).__name__}: {exc}','WATCHDOG_FAILURE')
         self.thread=threading.Thread(target=loop,daemon=True); self.thread.start()
     def guard(self):
         if self.thread is not None and not self.thread.is_alive() and not self.stop.is_set():
-            self._fail('telemetry worker is not alive')
+            self._fail('telemetry worker is not alive','WATCHDOG_FAILURE')
         if self.hard_error: raise UnsafeMemory(self.hard_error)
-        r=self.sample()
+        if self.phase!='startup' and not self.phase_sampled.wait(self.interval+GPU_SAMPLE_TIMEOUT_SECONDS+1):
+            self._fail(f'no telemetry sample entered phase {self.phase!r}','WATCHDOG_FAILURE')
+            raise UnsafeMemory(self.hard_error)
         if self.hard_error: raise UnsafeMemory(self.hard_error)
-        if not r['memory_safe']: raise UnsafeMemory('RAM/VRAM margin or telemetry missing: '+str(r))
+        now=self.clock()
+        if self.last_gpu_at is None:
+            self._fail('no valid initial GPU telemetry sample','TELEMETRY_LOST')
+            raise TelemetryLost(self.hard_error)
+        age=max(0.,now-self.last_gpu_at)
+        limit=(self.interval+GPU_SAMPLE_TIMEOUT_SECONDS) if self.last_temperature>=90 else self._age_limit()
+        if age>=limit:
+            self._fail(f'GPU telemetry age {age:.1f}s reached limit {limit}s','TELEMETRY_LOST')
+            raise TelemetryLost(self.hard_error)
+        with self.lock: row=self.latest_row
+        if row is not None and not row['memory_safe']: raise UnsafeMemory('RAM/VRAM margin or RAM telemetry unsafe: '+str(row))
+        return row
     def close(self):
         self.stop.set()
+        self.wake.set()
         if self.thread: self.thread.join()
     def summary(self):
         if self.thread is not None and not self.thread.is_alive() and not self.stop.is_set():
-            self._fail('telemetry worker stopped unexpectedly')
+            self._fail('telemetry worker stopped unexpectedly','WATCHDOG_FAILURE')
         with self.lock:
-            rows=[r for r in self.rows if r['phase']!='startup']; ram=[r['free_ram_gib'] for r in rows if 'free_ram_gib' in r]; gpu=[r['gpu']['memory.free'] for r in rows if 'gpu' in r]
+            rows=[r for r in self.rows if r['phase']!='startup']; ram=[r['free_ram_gib'] for r in rows if number(r.get('free_ram_gib'))]; gpu=[r['gpu']['memory.free'] for r in rows if 'gpu' in r]
+            age=max(0.,self.clock()-self.last_gpu_at) if self.last_gpu_at is not None else None
             return {'samples':len(self.rows),'active_samples':len(rows),'min_ram_gib':min(ram) if ram else None,'min_vram_mib':min(gpu) if gpu else None,
                     'max_active_gap_seconds':self.max_active_gap_seconds,'max_allowed_gap_seconds':self.max_gap_seconds,
-                    'memory_safe':bool(rows) and all(r['memory_safe'] for r in rows) and not self.hard_error,'hard_error':self.hard_error,'scope':'sampled, not proof of no transient spikes'}
+                    'max_temperature_c':self.max_temperature,'last_valid_gpu_age_seconds':age,'telemetry_status':self.telemetry_status,
+                    'memory_safe':bool(rows) and all(r['memory_safe'] for r in rows) and not self.hard_error,'hard_error':self.hard_error,
+                    'stop_code':self.stop_code,'abort_confirmed':self.abort_confirmed,'guard_config':self.host.memory_guard_config(),
+                    'scope':'sampled, not proof of no transient spikes'}
 
 
 def inspect_backend(host):
@@ -350,18 +481,64 @@ def command(host,p,helptext,keypath,*,allow_mtp3=False,slot_dir=None):
 
 class OwnedServer:
     def __init__(self,host,p,helptext,folder,timeout=3600,*,allow_mtp3=False):
-        self.host=host; self.profile=p; self.help=helptext; self.folder=Path(folder); self.timeout=timeout; self.proc=None; self.job=None; self.keydir=None; self.stdout=None; self.stderr=None; self.telemetry=None; self.abort_reason=None; self.process_lock=threading.Lock(); self.allow_mtp3=allow_mtp3
-    def abort(self):
+        self.host=host; self.profile=p; self.help=helptext; self.folder=Path(folder); self.timeout=timeout; self.proc=None; self.job=None; self.keydir=None; self.stdout=None; self.stderr=None; self.telemetry=None; self.abort_reason=None; self.abort_started=False; self.process_lock=threading.Lock(); self.allow_mtp3=allow_mtp3
+    def abort(self,code=None,reason=None):
         with self.process_lock:
-            if self.proc and self.proc.poll() is None:
-                try: self.proc.terminate()
-                except OSError: pass
+            if code and self.abort_reason is None: self.abort_reason={'code':code,'detail':reason}
+            if not self.proc or self.proc.poll() is not None: return True
+            already_started=self.abort_started
+            if not already_started: self.abort_started=True
+        if already_started:
+            try: self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired: pass
+            return self.proc.poll() is not None
+        graceful=False
+        if os.name=='nt':
+            try: self.proc.send_signal(signal.CTRL_BREAK_EVENT); graceful=True
+            except (OSError,ValueError): pass
+        if graceful:
+            try: self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired: pass
+        if self.proc.poll() is None:
+            try: self.proc.kill()
+            except OSError: pass
+            try: self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: pass
+        return self.proc.poll() is not None
     def start(self):
         self.host.assert_exclusive()
-        initial=system_memory(); gpu=gpu_sample(self.host)
-        if initial['free_ram_gib']<8 or gpu['memory.free']<min(8192,gpu['memory.total']*.75):
-            raise UnsafeMemory('insufficient pre-launch free RAM/VRAM; close other model processes manually')
-        atomic_json(self.folder/'prelaunch.json',{'memory':initial,'gpu':gpu})
+        initial=system_memory()
+        try: gpu=gpu_sample(self.host)
+        except Exception as exc: raise TelemetryLost(f'no valid pre-launch GPU telemetry sample: {type(exc).__name__}: {exc}') from exc
+        if gpu['temperature.gpu']>=91: raise ThermalLimit('GPU temperature reached 91 C before backend launch')
+        samples=[{'memory':initial,'gpu':gpu}]
+        def below_minimum(sample):
+            m=sample['memory']; g=sample['gpu']
+            return {'ram':m.get('free_ram_gib',0)*1024<self.host.min_free_ram_mib,
+                    'vram':g.get('memory.free',0)<self.host.min_free_vram_mib,
+                    'commit':m.get('commit_available_gib',1)*1024<=0}
+        first=below_minimum(samples[0])
+        if any(first.values()):
+            time.sleep(GPU_SAMPLE_INTERVAL_SECONDS)
+            second_memory=system_memory()
+            try: second_gpu=gpu_sample(self.host)
+            except Exception as exc: raise TelemetryLost(f'no valid confirming pre-launch GPU sample: {type(exc).__name__}: {exc}') from exc
+            if second_gpu['temperature.gpu']>=91: raise ThermalLimit('GPU temperature reached 91 C before backend launch')
+            samples.append({'memory':second_memory,'gpu':second_gpu})
+            second=below_minimum(samples[1])
+            confirmed=[name for name in first if first[name] and second[name]]
+            if confirmed:
+                atomic_json(self.folder/'prelaunch.json',{'memory':second_memory,'gpu':second_gpu,'samples':samples,
+                            'guard_config':self.host.memory_guard_config(),'memory_state':'CRITICAL','critical_reasons':confirmed})
+                raise UnsafeMemory('critical pre-launch memory condition confirmed: '+', '.join(confirmed))
+            initial,gpu=second_memory,second_gpu
+        prelaunch_pressure=[]
+        if initial['free_ram_gib']*1024<self.host.pressure_free_ram_mib: prelaunch_pressure.append('low_available_ram')
+        if gpu['memory.free']<self.host.pressure_free_vram_mib: prelaunch_pressure.append('low_dedicated_vram')
+        if number(initial.get('commit_available_gib')) and initial['commit_available_gib']*1024<self.host.pressure_commit_available_mib: prelaunch_pressure.append('low_system_commit')
+        prelaunch={'memory':initial,'gpu':gpu,'samples':samples,'guard_config':self.host.memory_guard_config(),
+                   'memory_state':'PRESSURE' if prelaunch_pressure else 'NORMAL','memory_pressure':prelaunch_pressure}
+        atomic_json(self.folder/'prelaunch.json',prelaunch)
         self.keydir=tempfile.TemporaryDirectory(prefix='qwen4-v3-key-',dir=project_temp_dir())
         key=secrets.token_urlsafe(32); keypath=Path(self.keydir.name)/'key.txt'; keypath.write_text(key,encoding='ascii')
         if os.name!='nt': keypath.chmod(0o600)
@@ -373,7 +550,7 @@ class OwnedServer:
         kwargs={'creationflags':subprocess.CREATE_NEW_PROCESS_GROUP} if os.name=='nt' else {'start_new_session':True}
         self.proc=subprocess.Popen(cmd,env=self.host.env(),cwd=str(Path(self.host.server).parent),stdin=subprocess.DEVNULL,stdout=self.stdout,stderr=self.stderr,**kwargs)
         self.job=WindowsJob(self.proc)
-        self.telemetry=Telemetry(self.host,self.folder/'telemetry.jsonl',lambda:self.proc,self.abort); self.telemetry.start()
+        self.telemetry=Telemetry(self.host,self.folder/'telemetry.jsonl',lambda:self.proc,self.abort,initial_gpu=gpu); self.telemetry.start()
         self.client=Client(self.host.port,key,self.timeout,self.abort)
         deadline=time.monotonic()+240; last=None
         while time.monotonic()<deadline:
@@ -385,7 +562,7 @@ class OwnedServer:
                     if self.client.slot()['is_processing']: raise ProtocolError('unexpected busy new slot')
                     models=self.client.json('/v1/models',timeout=10)
                     if ALIAS not in [x.get('id') for x in models.get('data',[])]: raise ProtocolError('loaded model alias mismatch')
-                    self.telemetry.phase='ready'; self.telemetry.guard()
+                    self.telemetry.set_phase('ready'); self.telemetry.guard()
                     atomic_json(self.folder/'startup.json',{'pid':self.proc.pid,'health':health,'slot':self.client.slot(),'time':utc()}); return self.client
             except UnsafeMemory: raise
             except (OSError,ProtocolError,ValueError) as e: last=str(e)

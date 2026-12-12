@@ -71,11 +71,12 @@ if (-not [string]::IsNullOrWhiteSpace([string]$config.VisionProjector)) {
     $visionPath = ""
 }
 
+$backendPreflight = $null
 if (-not $SkipBackendCheck) {
     if ($EnableMtp) {
-        & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1") -EnableMtp
+        $backendPreflight = & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1") -EnableMtp -Quiet
     } else {
-        & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1")
+        $backendPreflight = & (Join-Path $paths.ProjectRoot "testing\smoke\test-backend.ps1") -Quiet
     }
 }
 
@@ -112,7 +113,11 @@ $env:PATH = "$($paths.VendorDirectory);$($paths.BackendDirectory);$env:PATH"
 
 # Detect whether this exact backend supports --api-key-file. Prefer it so the secret
 # does not appear in the process command line. Older builds fall back to LLAMA_API_KEY.
-$helpText = (& $paths.Server --help 2>&1 | Out-String)
+$helpText = if ($null -ne $backendPreflight) {
+    [string]$backendPreflight.HelpText
+} else {
+    (& $paths.Server --help 2>&1 | Out-String)
+}
 $apiKeyFileSupported = $helpText.IndexOf("--api-key-file", [StringComparison]::OrdinalIgnoreCase) -ge 0
 foreach ($requiredOption in @("--fit-target", "--flash-attn")) {
     if ($helpText.IndexOf($requiredOption, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
@@ -160,7 +165,7 @@ if (-not [string]::IsNullOrWhiteSpace($apiKey)) {
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($visionPath)) {
-    $arguments += @("--mmproj", "`"$visionPath`"")
+    $arguments += @("--mmproj", "`"$visionPath`"", "--no-mmproj-offload")
 }
 if ($config.VerboseLogging) {
     $arguments += "--verbose"
@@ -241,6 +246,39 @@ if (-not $ready) {
 }
 
 Write-Host ""
+Write-Host "Running a short text-generation smoke test..." -ForegroundColor Cyan
+try {
+    $startupBody = @{
+        model = [string]$config.ModelAlias
+        messages = @(@{ role = "user"; content = "Reply with exactly this text and nothing else: QWEN4-STARTUP-OK" })
+        temperature = 0
+        max_tokens = 16
+        chat_template_kwargs = @{ enable_thinking = $false }
+        stream = $false
+    }
+    $startupResult = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/chat/completions" `
+        -ApiKey $apiKey -Method POST -Body $startupBody -TimeoutSec 120
+    if ($startupResult.model -cne $config.ModelAlias -or @($startupResult.choices).Count -ne 1) {
+        throw "Startup inference returned an unexpected model or number of choices."
+    }
+    $startupChoice = $startupResult.choices[0]
+    if ($startupChoice.finish_reason -cne "stop" -or [string]$startupChoice.message.content -cne "QWEN4-STARTUP-OK") {
+        throw "Startup inference did not return the expected completed text response."
+    }
+    Write-Host "Inference smoke PASS: $([string]$startupChoice.message.content)" -ForegroundColor Green
+} catch {
+    Write-Host "Server started and API readiness passed, but inference smoke failed: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "Inspect: $errLog"
+    if ($StopOnStartupFailure) {
+        Write-Warning "StopOnStartupFailure was supplied; stopping only the llama-server process created by this invocation (PID $($process.Id))."
+        $owned = [pscustomobject]@{ Process=$process; ProcessId=$process.Id; Port=$Port }
+        Stop-QwenLifecycleTarget -Target $owned -Paths $paths
+    } else {
+        Write-Host "Process left running for diagnosis because -StopOnStartupFailure was not supplied."
+    }
+    exit 1
+}
+
+Write-Host ""
 Write-Host "Server is READY (PID $($process.Id))." -ForegroundColor Green
-Write-Host "Run .\qwen4-menu.bat and choose Server status."
-Write-Host "Then run Diagnostics and API smoke test from the menu."
+Write-Host "Inference response verified. Run .\qwen4-menu.bat and choose Server status."

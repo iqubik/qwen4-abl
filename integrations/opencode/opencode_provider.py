@@ -219,7 +219,9 @@ def probe_server(host=DEFAULT_HOST, port=DEFAULT_PORT, key='', *, model_id=None,
         raise SyncError(f'{base}: server did not report a model id')
     if not context:
         raise SyncError(f'{base}: server did not report n_ctx; pass --context')
+    modalities = props.get('modalities')
     return {
+        'vision': isinstance(modalities, dict) and modalities.get('vision') is True,
         'base_url': base + '/v1',
         'model_id': str(model_id),
         'context': int(context),
@@ -232,9 +234,9 @@ def output_limits(context):
 
 
 def build_provider(*, port, key_ref='', model_id, context, caps=None, display=DEFAULT_DISPLAY,
-                   host=DEFAULT_HOST):
+                   host=DEFAULT_HOST, vision=False):
     high_output, fast_output = output_limits(context)
-    capabilities = {'tools': True, 'input': ['text'], 'output': ['text']}
+    capabilities = {'tools': True, 'input': ['text', 'image'] if vision else ['text'], 'output': ['text']}
     settings = {
         'baseURL': f'http://{host}:{int(port)}/v1',
         'headerTimeout': HEADER_TIMEOUT_MS,
@@ -266,6 +268,7 @@ def build_provider(*, port, key_ref='', model_id, context, caps=None, display=DE
         'name': f'Qwen4 Abliterated (llama.cpp {int(port)})',
         'package': PACKAGE,
         'settings': settings,
+        'body': {'temperature': 0.5},
         'compatibility': {'reasoningField': 'reasoning_content', 'maxTokensField': 'max_tokens'},
         'models': {MODEL_KEYS[0]: high, MODEL_KEYS[1]: fast},
     }
@@ -304,7 +307,8 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
         info['context'] = int(context or info['context'])
 
     provider = build_provider(port=port, key_ref=key_ref, model_id=info['model_id'],
-                              context=info['context'], caps=info['caps'], display=display, host=host)
+                              context=info['context'], caps=info['caps'], display=display, host=host,
+                              vision=info.get('vision', False))
 
     providers = config.get('providers')
     if providers is None:

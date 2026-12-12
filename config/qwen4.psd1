@@ -9,20 +9,18 @@
     Shard2 = "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf"
 
     # Optional. Leave empty for text-only OpenCode coding.
-    VisionProjector = ""
+    VisionProjector = "%USERPROFILE%\.lmstudio\models\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF\mmproj-BF16.gguf"
 
     ModelAlias = "qwen4-abliterated-ud-iq4-xs"
     Host = "127.0.0.1"
     Port = 18082
 
-    # Operator-selected working profile after final-128k screening:
-    # Q8/Q8, Batch 512, UBatch 256, Threads 6, Context 131072.
-    # Candidate passed its own quality and long-tools cases; automated pair gate
-    # remained KEEP_REFERENCE because the reference control failed its final JSON gate.
-    # This is an explicit operator choice, not an automated production-approval claim.
+    # Owner/architect accepted this profile for personal pilot on 2026-12-11:
+    # Q8/Q8, Batch 1024, UBatch 512, Threads 6, Context 131072.
+    # Status: PERSONAL_PILOT_ACCEPTED; not final production acceptance.
     ContextSize = 131072
-    BatchSize = 512
-    UBatchSize = 256
+    BatchSize = 1024
+    UBatchSize = 512
     Threads = 6
     Parallel = 1
 

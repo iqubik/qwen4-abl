@@ -33,6 +33,9 @@ class HostDefaultTests(unittest.TestCase):
             self.assertEqual(host.v2_root, str(root.resolve()))
             self.assertEqual(host.port, 18083)
             self.assertEqual(host.guard_port, 18082)
+            self.assertEqual(host.min_free_ram_mib, 512)
+            self.assertEqual(host.min_free_vram_mib, 28)
+            self.assertEqual(host.memory_critical_samples, 2)
 
     def test_make_host_refuses_unresolved_environment_variables(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -48,6 +51,21 @@ class HostDefaultTests(unittest.TestCase):
                 os.environ.pop("UNKNOWN_USERPROFILE", None)
                 with self.assertRaisesRegex(ValueError, "unresolved environment variable"):
                     Host.default(root)
+
+    def test_memory_guard_policy_is_validated_and_reportable(self):
+        host = Host("server", "one.gguf", "two.gguf", "vendor", "root",
+                    min_free_ram_mib=512, min_free_vram_mib=28,
+                    pressure_free_ram_mib=3072, pressure_free_vram_mib=192,
+                    pressure_commit_available_mib=2048, memory_critical_samples=2)
+        self.assertEqual(host.memory_guard_config(), {
+            "min_free_ram_mib": 512, "min_free_vram_mib": 28,
+            "pressure_free_ram_mib": 3072, "pressure_free_vram_mib": 192,
+            "pressure_commit_available_mib": 2048, "memory_critical_samples": 2,
+        })
+        with self.assertRaisesRegex(ValueError, "at least 2"):
+            Host("server", "one.gguf", "two.gguf", "vendor", "root", memory_critical_samples=1)
+        with self.assertRaisesRegex(ValueError, "pressure_free_vram_mib"):
+            Host("server", "one.gguf", "two.gguf", "vendor", "root", pressure_free_vram_mib=27)
 
 
 if __name__ == "__main__":

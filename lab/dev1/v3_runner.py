@@ -51,11 +51,11 @@ def attempts(run_dir,c):
 
 def execute_case(host,c,helptext,folder,prov,timeout,*,allow_mtp3=False):
     folder.mkdir(parents=True,exist_ok=False); started=utc(); clock=time.monotonic(); server=OwnedServer(host,Profile(**c['profile']),helptext,folder,timeout,allow_mtp3=allow_mtp3)
-    payload=None; error=None; status='FAILED'; stage='startup'; memory={}; evidence={}
+    payload=None; error=None; status='FAILED'; stage='startup'; memory={}; evidence={}; reason_code=None
     atomic_json(folder/'case.json',{'schema':SCHEMA,'case':c,'provenance_sha256':prov,'started':started})
     try:
         with server as client:
-            stage='inference'; server.telemetry.phase='inference'
+            stage='inference'; server.telemetry.set_phase('inference')
             runner=Workloads(client,folder,folder.parents[2]/'corpora',server.telemetry.guard)
             payload=runner.execute(c)
             memory=server.telemetry.summary()
@@ -67,17 +67,21 @@ def execute_case(host,c,helptext,folder,prov,timeout,*,allow_mtp3=False):
         status='PASS' if payload['passed'] else 'QUALITY_FAIL'
     except Unsupported as exc:
         status='SKIPPED_UNSUPPORTED' if stage=='startup' else 'FAILED'; error=str(exc)
+        if status=='FAILED': reason_code='RUNNER_FAILURE'
     except UnsafeMemory as exc:
         status='SKIPPED_UNSAFE_MEMORY' if stage=='startup' and not (server.telemetry and server.telemetry.hard_error) else 'FAILED'; error=str(exc)
+        reason_code=(server.telemetry.stop_code if server.telemetry and server.telemetry.stop_code else getattr(exc,'stop_code',None) or 'MEMORY_GUARD')
     except BaseException as exc:
         status='FAILED'; error=f'{type(exc).__name__}: {exc}'
         (folder/'exception.txt').write_text(traceback.format_exc(),encoding='utf-8')
-        if isinstance(exc,KeyboardInterrupt): error='interrupted by operator; owned child closed'
+        if isinstance(exc,KeyboardInterrupt): error='interrupted by operator; owned child closed'; reason_code='MANUAL_STOP'
+        else: reason_code=server.telemetry.stop_code if server.telemetry and server.telemetry.stop_code else 'RUNNER_FAILURE'
     if server.telemetry: memory=server.telemetry.summary()
     if not evidence: evidence=log_evidence(folder/'server.stderr.log')
     atomic_json(folder/'log-evidence.json',evidence)
+    if status in ('PASS','QUALITY_FAIL'): reason_code='NORMAL_COMPLETION'
     result={'schema':SCHEMA,'case':c,'provenance_sha256':prov,'started':started,'ended':utc(),'elapsed_seconds':time.monotonic()-clock,
-            'status':status,'error':error,'memory':memory,'workload_result':payload,'log_evidence':{'no_reported_hard_error':evidence['no_reported_hard_error'],'cuda_kernel_proven':False},
+            'status':status,'reason_code':reason_code,'error':error,'memory':memory,'workload_result':payload,'log_evidence':{'no_reported_hard_error':evidence['no_reported_hard_error'],'cuda_kernel_proven':False},
             'artifacts':artifact_hashes(folder)}
     result['result_sha256']=digest(result); atomic_json(folder/'result.json',result)
     return result
@@ -132,7 +136,8 @@ def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow
         else:
             if resume: raise FileNotFoundError('run to resume does not exist')
             run_dir.mkdir(parents=True,exist_ok=False)
-            meta={'schema':SCHEMA,'plan_sha256':p['plan_sha256'],'provenance_sha256':fingerprint,'created':utc()}
+            meta={'schema':SCHEMA,'plan_sha256':p['plan_sha256'],'provenance_sha256':fingerprint,
+                  'memory_guard':host.memory_guard_config(),'created':utc()}
             atomic_json(run_dir/'run.json',meta); atomic_json(run_dir/'plan.json',p); atomic_json(run_dir/'provenance.json',prov)
             (run_dir/'backend-help.txt').write_text(helptext,encoding='utf-8')
         state={'schema':SCHEMA,'pid':os.getpid(),'run_dir':str(run_dir),'status':'RUNNING','updated':utc(),'completed':[],'current':None,'total':len(p['cases'])}

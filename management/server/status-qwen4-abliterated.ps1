@@ -3,6 +3,7 @@ param()
 
 $ErrorActionPreference = "Continue"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
+. (Join-Path $PSScriptRoot "..\..\core\server_profile.ps1")
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
 $apiKey = Get-QwenApiKey -Config $config -Paths $paths
@@ -14,11 +15,24 @@ if (Test-Path -LiteralPath $paths.PidFile) {
 $processInfo = Get-QwenProcessById -ProcessId $serverPid
 $managed = Test-QwenManagedProcess -ProcessInfo $processInfo -ServerPath $paths.Server -Shard1Path $paths.Shard1
 
+$profile = Get-QwenLaunchProfile -CommandLine $(if ($managed) { [string]$processInfo.CommandLine } else { '' })
 $health = $null; $models = $null; $slots = $null
-$endpoint = "http://$($config.Host):$($config.Port)/v1"
-try { $health = Invoke-QwenApi -Uri "http://$($config.Host):$($config.Port)/health" -ApiKey $apiKey -TimeoutSec 4 } catch {}
+$apiHost = [string]$config.Host
+$apiPort = [int]$config.Port
+$endpointSource = 'config (not verified against process)'
+$launchPort = 0
+if ($managed -and [int]::TryParse($profile.Port, [ref]$launchPort) -and $launchPort -ge 1 -and $launchPort -le 65535) {
+    $apiPort = $launchPort
+    if ($profile.HostAddress -in @('127.0.0.1','localhost','0.0.0.0')) {
+        $apiHost = if ($profile.HostAddress -eq '0.0.0.0') { '127.0.0.1' } else { $profile.HostAddress }
+        $endpointSource = 'process launch arguments'
+    } else { $endpointSource = 'launch port / configured host (host not verified)' }
+}
+$baseUri = "http://${apiHost}:$apiPort"
+$endpoint = "$baseUri/v1"
+try { $health = Invoke-QwenApi -Uri "$baseUri/health" -ApiKey $apiKey -TimeoutSec 4 } catch {}
 try { $models = (Invoke-QwenApi -Uri "$endpoint/models" -ApiKey $apiKey -TimeoutSec 4).data } catch {}
-try { $slots = Invoke-QwenApi -Uri "http://$($config.Host):$($config.Port)/slots" -ApiKey $apiKey -TimeoutSec 4 } catch {}
+try { $slots = Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 4 } catch {}
 
 $freeRam = $null; $totalRam = $null; $commit = $null; $commitLimit = $null; $pagesPerSec = $null
 try {
@@ -61,10 +75,16 @@ if ($managed) {
     } catch {}
 }
 $context = $null; $promptTokens = $null
-if ($slots -and $slots.Count -gt 0) {
-    $first = $slots | Select-Object -First 1
-    if ($first.PSObject.Properties.Name -contains "n_ctx") { $context = $first.n_ctx }
-    if ($first.PSObject.Properties.Name -contains "n_prompt_tokens") { $promptTokens = $first.n_prompt_tokens }
+$first = $slots
+while ($first -is [array]) {
+    if ($first.Count -eq 0) { $first = $null; break }
+    $first = $first[0]
+}
+if ($null -ne $first) {
+    $ctxProperty = $first.PSObject.Properties['n_ctx']
+    $tokensProperty = $first.PSObject.Properties['n_prompt_tokens']
+    if ($ctxProperty) { $context = $ctxProperty.Value }
+    if ($tokensProperty) { $promptTokens = $tokensProperty.Value }
 }
 
 [pscustomobject]@{
@@ -72,8 +92,31 @@ if ($slots -and $slots.Count -gt 0) {
     PID = if ($managed) { $serverPid } else { $null }
     Health = if ($health) { $health.status } else { "unreachable" }
     Endpoint = $endpoint
+    EndpointSource = $endpointSource
     Model = if ($models) { ($models.id -join ", ") } else { $null }
     ConfiguredCtx = [int]$config.ContextSize
+    ConfiguredBatch = [int]$config.BatchSize
+    ConfiguredUBatch = [int]$config.UBatchSize
+    LaunchSource = if ($profile.CommandLineAvailable) { 'Win32_Process.CommandLine (not set = flag absent)' } else { 'unavailable; not inferred from config' }
+    LaunchAlias = $profile.Alias
+    LaunchCtx = $profile.Context
+    LaunchBatch = $profile.Batch
+    LaunchUBatch = $profile.UBatch
+    LaunchCacheK = $profile.CacheK
+    LaunchCacheV = $profile.CacheV
+    LaunchThreads = $profile.Threads
+    LaunchThreadsBatch = $profile.ThreadsBatch
+    LaunchFit = $profile.Fit
+    LaunchFitTarget_MiB = $profile.FitTarget
+    LaunchFlashAttention = $profile.Flash
+    LaunchParallel = $profile.Parallel
+    LaunchGpuLayers = $profile.GpuLayers
+    LaunchSpecType = $profile.SpecType
+    LaunchMtpDraftMax = $profile.MtpDraftMax
+    LaunchMoeCache_MiB = $profile.MoeCache
+    LaunchCpuMoe = $profile.CpuMoe
+    LaunchLoadMode = $profile.LoadMode
+    LaunchLazyMode = $profile.LazyMode
     SlotContext = $context
     PromptTokens = $promptTokens
     TotalRAM_GB = $totalRam

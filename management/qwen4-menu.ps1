@@ -14,9 +14,10 @@ $env:QWEN_PROJECT_TEMP = $script:ProjectTemp
 $env:TEMP = $script:ProjectTemp
 $env:TMP = $script:ProjectTemp
 $env:TMPDIR = $script:ProjectTemp
-$script:Version = '1.2.5'
+$script:Version = '1.2.6'
 $script:Advanced = $false
 . (Join-Path $PSScriptRoot '..\core\child_process.ps1')
+. (Join-Path $PSScriptRoot '..\core\server_profile.ps1')
 
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -328,7 +329,7 @@ function Get-EntryCatalog {
             Port = @{ Label = 'Локальный порт'; Default = '18082'; Choices = @('18082') }
         } -AskSwitches @('EnableMtp','Restart'))
         (New-EntryDefinition -Id 'stop' -File 'management/server/stop-qwen4-abliterated.ps1' -Title 'Остановить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Останавливает только процесс, принадлежащий этому пакету.' -Risk 'ServerMutation' -Aliases @('stop','остановить') -Order 2)
-        (New-EntryDefinition -Id 'status' -File 'management/server/status-qwen4-abliterated.ps1' -Title 'Статус сервера и памяти' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Health, PID, слот, RAM, VRAM, pagefile и endpoint.' -Risk 'ReadOnly' -Aliases @('status','состояние') -Order 3)
+        (New-EntryDefinition -Id 'status' -File 'management/server/status-qwen4-abliterated.ps1' -Title 'Статус сервера и памяти' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Health, PID, фактические параметры запуска, слот, RAM, VRAM и pagefile.' -Risk 'ReadOnly' -Aliases @('status','состояние') -Order 3)
         (New-EntryDefinition -Id 'rotate-key' -File 'management/server/rotate-api-key.ps1' -Title 'Ротация API-ключа' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Создать новый локальный ключ; активный сервер будет остановлен.' -Risk 'ServerMutation' -Aliases @('key','api-key','ключ') -Order 4)
         (New-EntryDefinition -Id 'diagnose' -File 'management/diagnostics/diagnose-qwen4.ps1' -Title 'Диагностика RAM / GPU / логов' -Group 'ДИАГНОСТИКА' -Description 'Снимок памяти, nvidia-smi и релевантные строки последнего лога.' -Risk 'ReadOnly' -Aliases @('diagnose','диагностика') -Prompts @{ Tail = @{ Label = 'Сколько последних строк лога'; Default = '300'; Choices = @('100','300','500','1000') } })
         (New-EntryDefinition -Id 'backend' -File 'testing/smoke/test-backend.ps1' -Title 'Проверка backend / GGUF' -Group 'ДИАГНОСТИКА' -Description 'Preflight бинарника, DLL, архитектуры и параметров.' -Risk 'Preflight' -Aliases @('backend','preflight','бэкенд') -AskSwitches @('EnableMtp'))
@@ -425,8 +426,9 @@ function Get-ProcessSnapshot {
     $v3Live = @($all | Where-Object { [string]$_.CommandLine -match '(?i)lab\.py"?\s+(?:run|final-run)\b.*--execute' })
     $opencodeChat = @($all | Where-Object { [string]$_.CommandLine -match '(?i)verify_opencode\.py.*\s--chat(?:\s|$)' })
     $llama = @(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue)
+    $llamaInfo = @($all | Where-Object { $_.Name -ieq 'llama-server.exe' })
     [pscustomobject]@{
-        Matrix = $matrix; Optimizer = $optimizer; Benchmark = $benchmark; Starter = $starter; ApiTest = $apiTest; MockServer = $mockServer; V3Live = $v3Live; Llama = $llama
+        Matrix = $matrix; Optimizer = $optimizer; Benchmark = $benchmark; Starter = $starter; ApiTest = $apiTest; MockServer = $mockServer; V3Live = $v3Live; Llama = $llama; LlamaInfo = $llamaInfo
         MatrixActive = ($matrix.Count -gt 0); V3Active = ($v3Live.Count -gt 0)
         Exclusive = @($matrix + $optimizer + $benchmark + $starter + $apiTest + $mockServer + $v3Live + $opencodeChat)
         AnyServer = ($llama.Count -gt 0); ProcessScanAvailable = $scanOk
@@ -594,20 +596,20 @@ function Invoke-PowerShellEntry {
         if (-not $command) { throw 'Не удалось определить исполняемый файл PowerShell.' }
         $psExe = $command.Source
     }
-    $native = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',(ConvertTo-NativeArgument -Value $path))
+    $native = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$path)
     foreach ($key in ($parameters.Keys | Sort-Object)) {
         $value = $parameters[$key]
         if ($value -is [bool]) {
             if ($value) { $native += ('-' + $key) }
         } elseif ($value -is [array]) {
             $native += ('-' + $key)
-            foreach ($item in $value) { $native += (ConvertTo-NativeArgument -Value ([string]$item)) }
+            foreach ($item in $value) { $native += [string]$item }
         } else {
             $native += ('-' + $key)
-            $native += (ConvertTo-NativeArgument -Value ([string]$value))
+            $native += [string]$value
         }
     }
-    $argumentLine = ($native -join ' ')
+    $argumentLine = (($native | ForEach-Object { ConvertTo-NativeArgument -Value ([string]$_) }) -join ' ')
     $logDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
     New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
     $logStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
@@ -1480,6 +1482,20 @@ function Show-Menu {
         Write-Host ('  llama-server обнаружен (' + $snapshot.Llama.Count + ' process). Live v3 будет заблокирован.') -ForegroundColor DarkGray
     } else {
         Write-Host '  Активная матрица не обнаружена.' -ForegroundColor Green
+    }
+    if ($snapshot.AnyServer) {
+        foreach ($serverProcess in $snapshot.Llama) {
+            $info = $snapshot.LlamaInfo | Where-Object { $_.ProcessId -eq $serverProcess.Id } | Select-Object -First 1
+            $profile = Get-QwenLaunchProfile -CommandLine ([string]$info.CommandLine)
+            if (-not $profile.CommandLineAvailable) {
+                Write-Host ('  PID {0}: параметры запуска недоступны.' -f $serverProcess.Id) -ForegroundColor Yellow
+                continue
+            }
+            Write-Host ('  PID {0} | Port {1} | Ctx {2} | B/U {3}/{4} | KV {5}/{6}' -f $serverProcess.Id,$profile.Port,$profile.Context,$profile.Batch,$profile.UBatch,$profile.CacheK,$profile.CacheV) -ForegroundColor Cyan
+            Write-Host ('  Threads {0}/{1} | Fit {2}/{3} MiB | Flash {4} | Parallel {5}' -f $profile.Threads,$profile.ThreadsBatch,$profile.Fit,$profile.FitTarget,$profile.Flash,$profile.Parallel) -ForegroundColor DarkGray
+            Write-Host ('  Spec {0} / draft {1} | MoE cache {2} MiB | CPU MoE {3} | Load {4}/{5}' -f $profile.SpecType,$profile.MtpDraftMax,$profile.MoeCache,$profile.CpuMoe,$profile.LoadMode,$profile.LazyMode) -ForegroundColor DarkGray
+        }
+        Write-Host '  Параметры из командной строки процесса; not set = флаг не передан.' -ForegroundColor DarkGray
     }
     Write-Host ''
     $index = 0
