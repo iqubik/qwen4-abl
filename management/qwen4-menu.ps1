@@ -26,7 +26,7 @@ try {
 } catch {}
 
 function Write-Header {
-    Clear-Host
+    if (-not [Console]::IsOutputRedirected) { Clear-Host }
     Write-Host ''
     Write-Host '  QWEN4 LOCAL LAB' -ForegroundColor Cyan
     Write-Host '  Управление сервером, тестами и инструментами' -ForegroundColor DarkGray
@@ -1314,10 +1314,10 @@ function Show-HFManagerStatus {
         Write-Host ('    Отсутствуют: ' + ($runtime.missing -join ', ')) -ForegroundColor Red
     }
     Write-Host ('  Project HF venv: {0} — {1}' -f $project.state,$project.path) -ForegroundColor $(if ($project.state -eq 'ready') {'Green'} else {'Yellow'})
-    if ($project.python_version) { Write-Host ('    Python: ' + $project.python_version) -ForegroundColor DarkGray }
+    if ($project.PSObject.Properties['python_version'] -and $project.python_version) { Write-Host ('    Python: ' + $project.python_version) -ForegroundColor DarkGray }
     if ($project.package_version) { Write-Host ('    huggingface_hub: ' + $project.package_version) -ForegroundColor DarkGray }
     if ($project.cli) { Write-Host ('    HF entry point: ' + $project.cli.path) -ForegroundColor DarkGray }
-    if ($project.error) { Write-Host ('    Причина: ' + $project.error) -ForegroundColor Yellow }
+    if ($project.PSObject.Properties['error'] -and $project.error) { Write-Host ('    Причина: ' + $project.error) -ForegroundColor Yellow }
 
     Write-Host ('  Модель: {0}' -f $model.state) -ForegroundColor $(if ($model.state -eq 'installed') {'Green'} else {'Yellow'})
     if ($model.target) { Write-Host ('    Каталог LM Studio: ' + $model.target) -ForegroundColor DarkGray }
@@ -1635,6 +1635,23 @@ try {
 
     if ($SelfTest) {
         $failures = @()
+        try {
+            # hf_model.py omits python_version before install and error on success.
+            foreach ($projectJson in @(
+                '{"state":"absent","path":"fixture","package_version":null,"cli":null}',
+                '{"state":"ready","path":"fixture","python_version":"3.13.3","package_version":"2.7.0","cli":{"path":"hf"}}'
+            )) {
+                Show-HFManagerStatus -State @{
+                    embedded_runtime = @{valid=$true; path='fixture'; version='3.13.3'}
+                    project_venv = $projectJson | ConvertFrom-Json
+                    model = @{state='missing'; target=$null; files=@()}
+                } 6>$null
+            }
+            Write-Host '[PASS] Hugging Face status renders absent and ready environments'
+        } catch {
+            $failures += 'Hugging Face status rendering'
+            Write-Host ('[FAIL] Hugging Face status rendering: ' + $_.Exception.Message) -ForegroundColor Red
+        }
         $psEntries = @($entries | Where-Object { $_.Kind -eq 'PowerShell' })
         foreach ($entry in $psEntries) {
             $path = Join-Path $script:Root $entry.File
