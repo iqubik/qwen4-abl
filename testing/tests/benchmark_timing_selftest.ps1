@@ -378,6 +378,70 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         Write-Host 'Optimizer rollback slot checks PASS.'
     }
 
+    & {
+        Set-StrictMode -Version Latest
+        $opt = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'optimization\optimize-qwen4.ps1'),[ref]$null,[ref]$null)
+        $fn = $opt.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $n.Name -eq 'Measure-QwenOptimizationReply'}, $false)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $block = $opt.Find({param($n) $n -is [Management.Automation.Language.TryStatementAst] -and
+            $n.Extent.Text.Contains('Candidate completed: prompt=') -and $n.Extent.Text.Contains('Sending one 128K optimization request')}, $false)
+        $runDir=$testRoot; $script:ResumeCandidate=$false; $CacheTypeK='q4_0'; $CacheTypeV='q4_0'
+        $PromptLines=3600; $prompt='fixture'; $baseline=@{prompt_tokens=109421}
+        $alias='fixture'; $MaxTokens=192
+        $foreign = Join-Path $testRoot 'foreign.log'
+        Set-Content -LiteralPath $foreign -Value @(
+            (Get-TestLine 0 42 'prompt eval time' 109421),
+            (Get-TestLine 0 42 'eval time' 192)) -Encoding ascii
+        function Start-QwenProfile { [pscustomobject]@{PID=-1; SlotContext=131072} }
+        function Copy-QwenServerLogs { $foreign }
+        function Write-RunLog {}
+        function Add-QwenTelemetry {}
+        function Save-QwenJson {}
+        function Get-QwenLatestLogPath { $foreign }
+        function Invoke-QwenOptimizationRequest { [pscustomobject]@{Response=$reply;WallSeconds=1} }
+        foreach ($kind in 'missing','partial','short','wrong-model','zero','tool','complete') {
+            $runStatus='FAIL'; $script:ErrorText=''; $script:CandidateLogCopy=$null
+            $script:PromptMs=$null; $script:DecodeMs=$null; $script:PrefillTps=$null
+            $reply = '{"model":"fixture","choices":[{"finish_reason":"length","message":{"content":"sample"}}],"usage":{"prompt_tokens":70,"completion_tokens":192},"timings":{"prompt_ms":50,"prompt_per_second":1400,"predicted_ms":500,"predicted_per_second":14}}' | ConvertFrom-Json
+            switch ($kind) {
+                'missing' { $reply.PSObject.Properties.Remove('timings') }
+                'partial' { $reply.timings.PSObject.Properties.Remove('predicted_ms') }
+                'short' { $reply.usage.completion_tokens = 2 }
+                'wrong-model' { $reply.model = 'other' }
+                'zero' { $reply.timings.predicted_per_second = 0 }
+                'tool' { $reply.choices[0].message | Add-Member -NotePropertyName tool_calls -NotePropertyValue @('fixture') }
+            }
+            . ([scriptblock]::Create($block.Extent.Text))
+            if ($kind -eq 'complete') {
+                Assert-Equal $runStatus 'PASS' 'optimizer uses only complete API result'
+                Assert-Equal $script:DecodeTps 14 'optimizer decode from this request'
+            } else {
+                Assert-Equal $runStatus 'UNVERIFIED' "optimizer rejects $kind"
+                Assert-Equal ($null -eq $script:PrefillTps) $true 'no stale server-log timings'
+            }
+        }
+        Write-Host 'Optimizer request-scoped timing checks PASS.'
+    }
+
+    & {
+        Set-StrictMode -Version Latest
+        $startup = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'management\server\start-qwen4-abliterated.ps1'),[ref]$null,[ref]$null)
+        $fn = $startup.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $n.Name -eq 'Confirm-QwenStartupSmoke'}, $false)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $good = '{"model":"fixture","choices":[{"finish_reason":"stop","message":{"content":"QWEN4-STARTUP-OK"}}]}' | ConvertFrom-Json
+        $results = @(Confirm-QwenStartupSmoke -Response $good -ExpectedModel 'fixture' -ElapsedSeconds 6.27 3>&1)
+        Assert-Equal @($results | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count 1 'slow valid reply warns'
+        Assert-Equal @($results | Where-Object { $_ -is [string] }).Count 1 'slow valid reply passes readiness'
+        $good.choices[0].message.content='wrong'
+        $rejected=$false
+        try { $null = Confirm-QwenStartupSmoke -Response $good -ExpectedModel 'fixture' -ElapsedSeconds 0.1 }
+        catch { $rejected=$true }
+        Assert-Equal $rejected $true 'fast invalid reply still fails readiness'
+        Write-Host 'Startup smoke readiness checks PASS.'
+    }
+
     Write-Host 'Benchmark timing contract self-test PASS.' -ForegroundColor Green
 } finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue

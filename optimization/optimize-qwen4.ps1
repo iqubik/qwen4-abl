@@ -75,8 +75,6 @@ $script:CandidateLogCopy = $null
 $script:RollbackLogCopy = $null
 $script:ErrorText = $null
 $script:ResponseObject = $null
-$script:PromptTiming = $null
-$script:DecodeTiming = $null
 $script:WallSeconds = $null
 $script:ServerPid = $null
 $script:SlotContext = $null
@@ -487,47 +485,57 @@ function Invoke-QwenOptimizationRequest {
     }
 }
 
-function Get-QwenTimingFromLog {
-    param([string]$LogPath)
-    if (-not $LogPath -or -not (Test-Path -LiteralPath $LogPath)) { return $null }
-    $lines = @(Get-Content -LiteralPath $LogPath -Tail 1000)
-    $promptLine = $null; $evalLine = $null
-    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-        if (-not $evalLine -and $lines[$i] -match '\beval time\s*=') { $evalLine = [string]$lines[$i] }
-        if (-not $promptLine -and $lines[$i] -match 'prompt eval time\s*=') { $promptLine = [string]$lines[$i] }
-        if ($promptLine -and $evalLine) { break }
+function Measure-QwenOptimizationReply {
+    param($Response, [string]$ExpectedModel, [int]$ExpectedOutputTokens)
+    # The server log may contain unrelated tasks; only this HTTP response can prove the measurement.
+    if (-not $Response -or -not $Response.PSObject.Properties['model'] -or
+        $Response.model -cne $ExpectedModel -or -not $Response.PSObject.Properties['choices']) {
+        throw 'Unexpected model or missing choices.'
     }
-    $pattern = '(?:prompt eval time|eval time)\s*=\s*(?<ms>[0-9]+(?:\.[0-9]+)?)\s*ms\s*/\s*(?<tokens>[0-9]+)\s*tokens\s*\(\s*(?<mspt>[0-9]+(?:\.[0-9]+)?)\s*ms per token,\s*(?<tps>[0-9]+(?:\.[0-9]+)?)\s*tokens per second'
-    $culture = [Globalization.CultureInfo]::InvariantCulture
-    $promptTiming = $null
-    $decodeTiming = $null
-    if ($promptLine) {
-        $m = [regex]::Match($promptLine, $pattern)
-        if ($m.Success) {
-            $promptTiming = [pscustomobject]@{
-                Milliseconds = [double]::Parse($m.Groups['ms'].Value, $culture)
-                Tokens = [int]$m.Groups['tokens'].Value
-                TokensPerSecond = [double]::Parse($m.Groups['tps'].Value, $culture)
-                RawLine = $promptLine
-            }
+    $choices = @($Response.choices)
+    if ($choices.Count -ne 1 -or -not $choices[0] -or
+        -not $choices[0].PSObject.Properties['finish_reason'] -or
+        $choices[0].finish_reason -notin @('stop','length')) {
+        throw 'Expected a single completed text choice.'
+    }
+    $message = $choices[0].PSObject.Properties['message']
+    if (-not $message -or -not $message.Value -or -not $message.Value.PSObject.Properties['content'] -or
+        $message.Value.content -isnot [string] -or [string]::IsNullOrWhiteSpace($message.Value.content) -or
+        ($message.Value.PSObject.Properties['tool_calls'] -and $message.Value.tool_calls)) {
+        throw 'Expected a non-empty text completion without tool calls.'
+    }
+    if (-not $Response.PSObject.Properties['usage'] -or -not $Response.usage) {
+        throw 'Missing request token counters.'
+    }
+    $usage = $Response.usage
+    foreach ($field in @('prompt_tokens','completion_tokens')) {
+        $p = $usage.PSObject.Properties[$field]
+        if (-not $p -or ($p.Value -isnot [int] -and $p.Value -isnot [long]) -or
+            $p.Value -lt 1 -or $p.Value -gt [int]::MaxValue) {
+            throw "Invalid request token count: $field."
         }
     }
-    if ($evalLine) {
-        $m = [regex]::Match($evalLine, $pattern)
-        if ($m.Success) {
-            $decodeTiming = [pscustomobject]@{
-                Milliseconds = [double]::Parse($m.Groups['ms'].Value, $culture)
-                Tokens = [int]$m.Groups['tokens'].Value
-                TokensPerSecond = [double]::Parse($m.Groups['tps'].Value, $culture)
-                RawLine = $evalLine
-            }
+    if ($usage.completion_tokens -ne $ExpectedOutputTokens) {
+        throw "Output budget not met: $($usage.completion_tokens) of $ExpectedOutputTokens tokens."
+    }
+    if (-not $Response.PSObject.Properties['timings'] -or -not $Response.timings) {
+        throw 'Response has no request-scoped timings.'
+    }
+    $timings = $Response.timings
+    foreach ($field in @('prompt_ms','prompt_per_second','predicted_ms','predicted_per_second')) {
+        $p = $timings.PSObject.Properties[$field]
+        if (-not $p -or $p.Value -isnot [ValueType] -or $p.Value -is [bool] -or
+            -not ([double]$p.Value -gt 0) -or [double]::IsInfinity([double]$p.Value)) {
+            throw "Incomplete or invalid response timing: $field."
         }
     }
     [pscustomobject]@{
-        Prompt = $promptTiming
-        Decode = $decodeTiming
-        PromptLine = $promptLine
-        DecodeLine = $evalLine
+        PromptTokens = [int]$usage.prompt_tokens
+        CompletionTokens = [int]$usage.completion_tokens
+        PromptMs = [double]$timings.prompt_ms
+        PrefillTps = [double]$timings.prompt_per_second
+        DecodeMs = [double]$timings.predicted_ms
+        DecodeTps = [double]$timings.predicted_per_second
     }
 }
 
@@ -673,47 +681,24 @@ try {
     $script:ResponseObject = $request.Response
     $script:WallSeconds = $request.WallSeconds
 
-    if ($script:ResponseObject.usage) {
-        $script:PromptTokenCount = [int]$script:ResponseObject.usage.prompt_tokens
-        $script:CompletionTokenCount = [int]$script:ResponseObject.usage.completion_tokens
-    }
-    if ($script:ResponseObject.timings) {
-        $script:PromptMs = [double]$script:ResponseObject.timings.prompt_ms
-        $script:PrefillTps = [double]$script:ResponseObject.timings.prompt_per_second
-        $script:DecodeMs = [double]$script:ResponseObject.timings.predicted_ms
-        $script:DecodeTps = [double]$script:ResponseObject.timings.predicted_per_second
-    }
-
     Add-QwenTelemetry -Stage 'after-inference' | Out-Null
-    $timing = Get-QwenTimingFromLog -LogPath (Get-QwenLatestLogPath)
-    if ($timing -and $null -eq $script:PromptMs -and $timing.Prompt) {
-        $script:PromptMs = $timing.Prompt.Milliseconds
-        $script:PromptTokenCount = $timing.Prompt.Tokens
-        $script:PrefillTps = $timing.Prompt.TokensPerSecond
-    }
-    if ($timing -and $null -eq $script:DecodeMs -and $timing.Decode) {
-        $script:DecodeMs = $timing.Decode.Milliseconds
-        $script:CompletionTokenCount = $timing.Decode.Tokens
-        $script:DecodeTps = $timing.Decode.TokensPerSecond
-    }
     try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-complete' }
     catch { Write-RunLog "Could not copy completed server log; original log remains in the package logs directory. $($_.Exception.Message)" 'WARN' }
     Save-QwenJson -Path (Join-Path $runDir 'response.json') -Value $script:ResponseObject
-    if ($timing) {
-        @($timing.PromptLine, $timing.DecodeLine) | Set-Content -LiteralPath (Join-Path $runDir 'timing-lines.txt') -Encoding UTF8
-    }
 
-    if ($null -eq $script:PromptMs -or $null -eq $script:DecodeMs) {
-        throw 'Inference completed but prompt/decode timings were not available in the API response or server log.'
-    }
-    if ($script:PromptTokenCount -and [math]::Abs($script:PromptTokenCount - [int]$baseline.prompt_tokens) -gt 100) {
-        Write-RunLog "Prompt token count differs from baseline: candidate=$script:PromptTokenCount; baseline=$($baseline.prompt_tokens). Performance comparison will be marked non-identical." 'WARN'
-    }
+    $runStatus = 'UNVERIFIED'
+    $measurement = Measure-QwenOptimizationReply -Response $script:ResponseObject -ExpectedModel $alias -ExpectedOutputTokens $MaxTokens
+    $script:PromptTokenCount = $measurement.PromptTokens
+    $script:CompletionTokenCount = $measurement.CompletionTokens
+    $script:PromptMs = $measurement.PromptMs
+    $script:PrefillTps = $measurement.PrefillTps
+    $script:DecodeMs = $measurement.DecodeMs
+    $script:DecodeTps = $measurement.DecodeTps
     $runStatus = 'PASS'
     Write-RunLog "Candidate completed: prompt=$script:PromptTokenCount tokens, prefill=$script:PrefillTps tok/s, decode=$script:DecodeTps tok/s, wall=$($script:WallSeconds)s." 'PASS'
 } catch {
     $script:ErrorText = $_.Exception.Message
-    Write-RunLog "Candidate failed: $($script:ErrorText)" 'ERROR'
+    Write-RunLog "Candidate ${runStatus}: $($script:ErrorText)" 'ERROR'
     try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-failed' } catch {}
 }
 
@@ -755,24 +740,12 @@ function Invoke-QwenProfileRollback {
 Invoke-QwenProfileRollback
 
 $peaks = Get-QwenTelemetryPeaks
-$finalSample = @($script:TelemetryRows | Where-Object { $_.Stage -eq 'after-inference' } | Select-Object -Last 1)[0]
-$finalFreeRamDelta = $null
-$finalGpuFreeDelta = $null
-if ($finalSample -and $null -ne $finalSample.FreeRAM_GB -and $null -ne $baseline.memory_final_snapshot.free_ram_gb) {
-    $finalFreeRamDelta = [math]::Round([double]$finalSample.FreeRAM_GB - [double]$baseline.memory_final_snapshot.free_ram_gb, 2)
-}
-if ($finalSample -and $null -ne $finalSample.GPU_Free_MiB -and $null -ne $baseline.memory_final_snapshot.gpu_free_mib) {
-    $finalGpuFreeDelta = [math]::Round([double]$finalSample.GPU_Free_MiB - [double]$baseline.memory_final_snapshot.gpu_free_mib, 0)
-}
-$prefillDelta = $null
-$decodeDelta = $null
-if ($null -ne $script:PrefillTps -and [double]$baseline.prefill_tokens_per_sec -gt 0) {
-    $prefillDelta = [math]::Round((($script:PrefillTps / [double]$baseline.prefill_tokens_per_sec) - 1) * 100, 2)
-}
-if ($null -ne $script:DecodeTps -and [double]$baseline.decode_tokens_per_sec -gt 0) {
-    $decodeDelta = [math]::Round((($script:DecodeTps / [double]$baseline.decode_tokens_per_sec) - 1) * 100, 2)
-}
-$promptMatch = ($null -ne $script:PromptTokenCount -and [math]::Abs([int]$script:PromptTokenCount - [int]$baseline.prompt_tokens) -le 100)
+$finalSample = $script:TelemetryRows | Where-Object { $_.Stage -eq 'after-inference' } | Select-Object -Last 1
+# The bundled baseline is historical. This command runs only the candidate.
+$comparisonMode = 'HISTORICAL_REFERENCE_ONLY'
+$promptMatch = ($null -ne $script:PromptTokenCount -and
+    $script:PromptTokenCount -eq [int]$baseline.prompt_tokens -and
+    $script:PromptHash -ceq [string]$baseline.prompt_sha256)
 $summary = [pscustomobject]@{
     RunId = $runId
     Status = $runStatus
@@ -788,10 +761,11 @@ $summary = [pscustomobject]@{
     PromptTokenCountComparable = $promptMatch
     BaselinePrefillTokensPerSec = [double]$baseline.prefill_tokens_per_sec
     CandidatePrefillTokensPerSec = $script:PrefillTps
-    PrefillDeltaPercent = $prefillDelta
+    PrefillDeltaPercent = $null
     BaselineDecodeTokensPerSec = [double]$baseline.decode_tokens_per_sec
     CandidateDecodeTokensPerSec = $script:DecodeTps
-    DecodeDeltaPercent = $decodeDelta
+    DecodeDeltaPercent = $null
+    ComparisonMode = $comparisonMode
     CandidatePromptMs = $script:PromptMs
     CandidateDecodeMs = $script:DecodeMs
     CandidateWallSeconds = $script:WallSeconds
@@ -803,10 +777,10 @@ $summary = [pscustomobject]@{
     PeakGPUUsed_MiB = $peaks.PeakGPUUsed_MiB
     BaselineFinalFreeRAM_GB = [double]$baseline.memory_final_snapshot.free_ram_gb
     CandidateFinalFreeRAM_GB = if ($finalSample) { $finalSample.FreeRAM_GB } else { $null }
-    FinalFreeRAMDelta_GB = $finalFreeRamDelta
+    FinalFreeRAMDelta_GB = $null
     BaselineFinalGPUFree_MiB = [double]$baseline.memory_final_snapshot.gpu_free_mib
     CandidateFinalGPUFree_MiB = if ($finalSample) { [double]$finalSample.GPU_Free_MiB } else { $null }
-    FinalGPUFreeDelta_MiB = $finalGpuFreeDelta
+    FinalGPUFreeDelta_MiB = $null
     BaselineFinalGPUUsed_MiB = [double]$baseline.memory_final_snapshot.gpu_used_mib
     CandidateFinalGPUUsed_MiB = if ($finalSample) { [double]$finalSample.GPU_Used_MiB } else { $null }
     BaselineFinalServerWorkingSet_GB = [double]$baseline.memory_final_snapshot.server_working_set_gb
@@ -830,10 +804,12 @@ $comparison = [pscustomobject]@{
     Baseline = $baseline
     Candidate = $summary
     Interpretation = [pscustomobject]@{
-        PerformanceComparable = $promptMatch
-        MemoryFinalSnapshotComparable = $true
+        Mode = $comparisonMode
+        PerformanceComparable = $false
+        MemoryFinalSnapshotComparable = $false
         MemoryPeakComparable = $false
-        MemoryBaselineNote = 'Compare baseline final snapshot with candidate after-inference final snapshot. Candidate min/peak telemetry is additional; the Q8_0 baseline has no historical peak series.'
+        Reason = 'Baseline is a historical run, not a matched Q8 control for this candidate.'
+        MemoryBaselineNote = 'Snapshots are descriptive only. Historical baseline has no sampled peak series.'
         QualityStatus = 'NOT_EVALUATED_BY_SYNTHETIC_PERFORMANCE_PROMPT'
         NextQualityGate = 'If Q4_0 performance is promising, run a separate long-context retrieval/needle check before adopting it.'
     }
@@ -845,16 +821,16 @@ $report = @"
 
 - Result: **$runStatus**
 - Candidate: **$CacheTypeK / $CacheTypeV**, context $ContextSize
-- Baseline: **Q8_0 / Q8_0**, same 3,600-line synthetic prompt
+- Historical reference: **Q8_0 / Q8_0**, not a matched control for this run
 - Prompt token count: baseline $($baseline.prompt_tokens); candidate $script:PromptTokenCount
 - Prompt SHA256: $($script:PromptHash)
 
-| Metric | Q8_0 baseline | Candidate | Change |
-|---|---:|---:|---:|
-| Prefill | $($baseline.prefill_tokens_per_sec) tok/s | $script:PrefillTps tok/s | $prefillDelta % |
-| Decode | $($baseline.decode_tokens_per_sec) tok/s | $script:DecodeTps tok/s | $decodeDelta % |
-| Prompt time | $($baseline.prompt_ms) ms | $script:PromptMs ms | — |
-| Decode time | $($baseline.decode_ms) ms | $script:DecodeMs ms | — |
+| Metric | Historical Q8_0 reference | Candidate |
+|---|---:|---:|
+| Prefill | $($baseline.prefill_tokens_per_sec) tok/s | $script:PrefillTps tok/s |
+| Decode | $($baseline.decode_tokens_per_sec) tok/s | $script:DecodeTps tok/s |
+| Prompt time | $($baseline.prompt_ms) ms | $script:PromptMs ms |
+| Decode time | $($baseline.decode_ms) ms | $script:DecodeMs ms |
 
 ## Candidate telemetry
 
@@ -864,15 +840,16 @@ $report = @"
 - Peak process Working Set: $($peaks.PeakWorkingSet_GB) GB
 - Peak process Private Memory: $($peaks.PeakPrivateMemory_GB) GB
 - Peak GPU memory used: $($peaks.PeakGPUUsed_MiB) MiB
-- Final free RAM: $($finalSample.FreeRAM_GB) GB (Q8_0 baseline: $($baseline.memory_final_snapshot.free_ram_gb) GB; delta: $finalFreeRamDelta GB)
-- Final free VRAM: $($finalSample.GPU_Free_MiB) MiB (Q8_0 baseline: $($baseline.memory_final_snapshot.gpu_free_mib) MiB; delta: $finalGpuFreeDelta MiB)
-- Final Working Set: $($finalSample.ServerWorkingSet_GB) GB
-- Final Private Memory: $($finalSample.ServerPrivateMemory_GB) GB
+- Final free RAM: $($summary.CandidateFinalFreeRAM_GB) GB (Q8_0 baseline: $($baseline.memory_final_snapshot.free_ram_gb) GB)
+- Final free VRAM: $($summary.CandidateFinalGPUFree_MiB) MiB (Q8_0 baseline: $($baseline.memory_final_snapshot.gpu_free_mib) MiB)
+- Final Working Set: $($summary.CandidateFinalServerWorkingSet_GB) GB
+- Final Private Memory: $($summary.CandidateFinalServerPrivateMemory_GB) GB
 
 ## Safety and interpretation
 
 - Q8_0 baseline values are taken from the completed user-provided 128K run, not rerun.
-- Final memory snapshots are compared at the end of inference. Candidate min/peak values are additionally sampled every $SampleIntervalSeconds seconds; the baseline has no historical peak series.
+- These measurements do not isolate the effect of KV. Use a matched Q8 control with the same model, backend, launch profile, prompt, output budget and cache conditions.
+- Memory snapshots are descriptive. Candidate min/peak values are sampled every $SampleIntervalSeconds seconds; the baseline has no historical peak series.
 - The synthetic performance prompt does not establish model quality under Q4_0. A separate long-context retrieval check is required before adopting Q4_0.
 - Config file was not edited. Rollback status: **$($script:RollbackStatus)**.
 
@@ -900,8 +877,9 @@ Write-Host "Optimization experiment: $runStatus" -ForegroundColor $(if ($runStat
 Write-Host "  Candidate KV:  $CacheTypeK / $CacheTypeV"
 Write-Host "  Context:       $ContextSize"
 Write-Host "  Prompt tokens: $script:PromptTokenCount (baseline $($baseline.prompt_tokens))"
-Write-Host "  Prefill:       $script:PrefillTps tok/s (baseline $($baseline.prefill_tokens_per_sec); delta $prefillDelta%)"
-Write-Host "  Decode:        $script:DecodeTps tok/s (baseline $($baseline.decode_tokens_per_sec); delta $decodeDelta%)"
+Write-Host "  Prefill:       $script:PrefillTps tok/s (historical $($baseline.prefill_tokens_per_sec))"
+Write-Host "  Decode:        $script:DecodeTps tok/s (historical $($baseline.decode_tokens_per_sec))"
+Write-Host "  Comparison:    historical reference only; no matched control."
 Write-Host "  Rollback:      $script:RollbackStatus"
 Write-Host "  Results:       $runDir"
 if ($script:ErrorText) { Write-Host "  Error:         $script:ErrorText" -ForegroundColor Red }

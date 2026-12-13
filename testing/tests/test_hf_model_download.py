@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -339,6 +340,7 @@ class HFModelDownloadTests(unittest.TestCase):
         ]
         self.assertEqual(include_args, expected_patterns)
         self.assertIn("--dry-run", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--revision") + 1], hf_model.MODEL_REVISION)
         self.assertNotIn("--local-dir", calls[0])
         self.assertEqual(calls[0][1:3], ["-I", "-B"])
         self.assertEqual(Path(calls[0][3]), self.cli_script)
@@ -362,6 +364,8 @@ class HFModelDownloadTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, stdout="")
         with patch.object(hf_model, "EXTRAS", extras), patch.object(
                 hf_model, "EXPECTED_SIZES", {"shard1":4, "shard2":4}), patch.object(
+                hf_model, "EXPECTED_SHA256", {key: hashlib.sha256(b"good").hexdigest()
+                                             for key in ("shard1", "shard2")}), patch.object(
                 hf_model, "_run_hf", side_effect=fake):
             result = hf_model.download_current(execute=True)
             self.assertEqual(len(result["extras"]), 2)
@@ -400,12 +404,46 @@ class HFModelDownloadTests(unittest.TestCase):
         # staging, exact-pair flattening and size checks, so tiny fixtures are
         # sufficient and avoid allocating/writing tens of GiB on Windows.
         fixture_sizes = {"shard1": 1024, "shard2": 2048}
-        with patch.object(hf_model, "EXPECTED_SIZES", fixture_sizes):
+        fixture_hashes = {key: hashlib.sha256(bytes(size)).hexdigest() for key, size in fixture_sizes.items()}
+        with patch.object(hf_model, "EXPECTED_SIZES", fixture_sizes), patch.object(hf_model, "EXPECTED_SHA256", fixture_hashes):
             result = hf_model.download_current(execute=True, runner=fake)
             self.assertEqual(result["status"], "downloaded")
             self.assertEqual((self.target / "qwen-shard-00001-of-00002.gguf").stat().st_size, fixture_sizes["shard1"])
             self.assertEqual((self.target / "qwen-shard-00002-of-00002.gguf").stat().st_size, fixture_sizes["shard2"])
         self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["qwen-shard-00001-of-00002.gguf", "qwen-shard-00002-of-00002.gguf"])
+
+    def test_equal_size_corruption_fails_full_check_and_never_replaces_existing_file(self):
+        target, shard1, shard2 = hf_model.model_paths()
+        target.mkdir(parents=True)
+        (target / shard1).write_bytes(b"old!")
+        (target / shard2).write_bytes(b"good")
+        calls = []
+        def fake(repo, patterns, *, local_dir, **kwargs):
+            calls.extend(patterns)
+            self.assertEqual(kwargs["revision"], hf_model.MODEL_REVISION)
+            for pattern in patterns:
+                dest = local_dir / pattern
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"bad!")
+            return subprocess.CompletedProcess([], 0, stdout="")
+        sizes = {"shard1": 4, "shard2": 4}
+        hashes = {key: hashlib.sha256(b"good").hexdigest() for key in sizes}
+        with patch.object(hf_model, "EXPECTED_SIZES", sizes), patch.object(hf_model, "EXPECTED_SHA256", hashes), \
+             patch.object(hf_model, "_run_hf", side_effect=fake):
+            cheap = hf_model.inspect_installation()["model"]
+            full = hf_model.inspect_installation(verify_hashes=True)["model"]
+            self.assertEqual(cheap["state"], "installed")
+            self.assertEqual(cheap["files"][0]["verification"], "size")
+            self.assertEqual(full["state"], "partial_or_invalid")
+            self.assertEqual(full["files"][0]["verification"], "sha256")
+            self.assertFalse(full["files"][0]["valid"])
+            self.assertTrue(full["files"][1]["valid"])
+            with self.assertRaises(hf_model.DownloadError):
+                hf_model.download_current(execute=True, overwrite=True, verify_hashes=True)
+        self.assertEqual(calls, [f"{hf_model.SOURCE_SUBDIR}/{shard1}"])
+        self.assertEqual((target / shard1).read_bytes(), b"old!")
+        self.assertEqual((target / shard2).read_bytes(), b"good")
+        self.assertFalse((target / ".hf-qwen4-download.lock").exists())
 
     def test_failed_download_keeps_staging_directory_for_resume(self):
         self.make_managed_venv()

@@ -1,4 +1,4 @@
-import os, subprocess, sys, tempfile, time, unittest
+import json, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from v3_host import (Host, OwnedServer, Profile, Telemetry, ThermalLimit,
@@ -262,6 +262,40 @@ class TelemetryAuditTest(unittest.TestCase):
              patch('v3_host.subprocess.Popen') as popen:
             with self.assertRaises(ThermalLimit): server.start()
         popen.assert_not_called()
+
+    def test_two_prelaunch_90_samples_stop_before_spawn_even_when_ram_recovers(self):
+        hot = self.gpu | {'temperature.gpu': 90}
+        healthy = {'free_ram_gib': 8, 'commit_available_gib': 8}
+        for first in (healthy, healthy | {'free_ram_gib': 0.4}):
+            with self.subTest(first_ram=first['free_ram_gib']):
+                folder = Path(self.tmp.name) / f'prelaunch-pair-{first["free_ram_gib"]}'
+                folder.mkdir()
+                server = OwnedServer(self.host, Profile(), '', folder)
+                with patch('v3_host.system_memory', side_effect=[first, healthy]), \
+                     patch('v3_host.time.sleep'), self.sequence(hot, hot), \
+                     patch('v3_host.subprocess.Popen') as popen:
+                    with self.assertRaises(ThermalLimit):
+                        server.start()
+                popen.assert_not_called()
+                evidence = json.loads((folder / 'prelaunch.json').read_text(encoding='utf-8'))
+                self.assertEqual(evidence['stop_code'], 'THERMAL_LIMIT')
+                self.assertEqual([x['gpu']['temperature.gpu'] for x in evidence['samples']], [90, 90])
+
+    def test_prelaunch_90_then_cooling_can_continue_preparation(self):
+        class ReachedKeySetup(Exception):
+            pass
+        folder = Path(self.tmp.name) / 'prelaunch-cooling'
+        folder.mkdir()
+        server = OwnedServer(self.host, Profile(), '', folder)
+        with patch('v3_host.system_memory', return_value={'free_ram_gib': 8}), \
+             patch('v3_host.time.sleep'), self.sequence(self.gpu | {'temperature.gpu': 90}, self.gpu | {'temperature.gpu': 89}), \
+             patch('v3_host.tempfile.TemporaryDirectory', side_effect=ReachedKeySetup), \
+             patch('v3_host.subprocess.Popen') as popen:
+            with self.assertRaises(ReachedKeySetup):
+                server.start()
+        popen.assert_not_called()
+        evidence = json.loads((folder / 'prelaunch.json').read_text(encoding='utf-8'))
+        self.assertEqual([x['gpu']['temperature.gpu'] for x in evidence['samples']], [90, 89])
 
     def test_missing_initial_gpu_sample_refuses_to_spawn_backend(self):
         host=Mock(spec=Host); host.assert_exclusive.return_value=None

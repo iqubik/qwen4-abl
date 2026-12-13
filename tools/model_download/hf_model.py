@@ -72,6 +72,12 @@ SITE_CUSTOMIZE_MARKER = "# qwen4-managed-hf-prefix-v1"
 
 REPO_ID = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
 SOURCE_SUBDIR = "UD-IQ4_XS"
+# Publisher SHA256SUMS.txt at this revision locks the exact model and vision files.
+MODEL_REVISION = "adc42b50ad912f36717a5c8836bd1922a18caac7"
+EXPECTED_SHA256 = {
+    "shard1": "7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f",
+    "shard2": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+}
 EXPECTED_SIZES = {
     "shard1": 20_516_282_464,
     "shard2": 11_520_258_240,
@@ -131,10 +137,10 @@ class ModelFile:
     size: int
     sha256: str = ""
 
-    def valid(self, path: Path) -> bool:
+    def valid(self, path: Path, *, check_sha256: bool = True) -> bool:
         if not path.is_file() or path.stat().st_size != self.size:
             return False
-        if not self.sha256:
+        if not self.sha256 or not check_sha256:
             return True
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest() == self.sha256
@@ -142,7 +148,7 @@ class ModelFile:
 
 def current_files():
     target, first, second = model_paths()
-    files = [ModelFile(key, REPO_ID, f"{SOURCE_SUBDIR}/{name}", target / name, EXPECTED_SIZES[key])
+    files = [ModelFile(key, REPO_ID, f"{SOURCE_SUBDIR}/{name}", target / name, EXPECTED_SIZES[key], EXPECTED_SHA256[key])
              for key, name in (("shard1", first), ("shard2", second))]
     for key, (repo, name, size, digest) in EXTRAS.items():
         if key == "UpstreamLora" and configured_value("ActiveBackend", default="lmstudio").lower() != "upstream":
@@ -527,7 +533,7 @@ def _ensure_pip(venv: Path, *, runner=subprocess.run) -> None:
         raise DownloadError("pip не появился в изолированном HF venv.")
 
 
-def inspect_installation(*, runner=subprocess.run) -> dict:
+def inspect_installation(*, runner=subprocess.run, verify_hashes: bool = False) -> dict:
     """Inspect only the embedded runtime, project HF venv and configured model."""
     venv = hf_venv()
     py = venv_python(venv)
@@ -566,7 +572,10 @@ def inspect_installation(*, runner=subprocess.run) -> dict:
         files = [{"key": item.key, "name": item.path.name, "path": str(item.path),
                   "exists": item.path.is_file(), "repo": item.repo,
                   "actual_bytes": item.path.stat().st_size if item.path.is_file() else None,
-                  "expected_bytes": item.size, "valid": item.valid(item.path)} for item in components]
+                  "expected_bytes": item.size,
+                  "verification": "sha256" if verify_hashes or item.key not in EXPECTED_SIZES else "size",
+                  "valid": item.valid(item.path, check_sha256=verify_hashes or item.key not in EXPECTED_SIZES)}
+                 for item in components]
         model_state = "installed" if all(f["valid"] for f in files) else (
             "partial_or_invalid" if any(f["exists"] for f in files) else "missing")
         model = {"target": str(target), "state": model_state, "files": files,
@@ -656,7 +665,7 @@ def reinstall_venv(*, runner=subprocess.run) -> dict:
 
 def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
             dry_run: bool, max_workers: int, venv: Path | None = None,
-            runner=subprocess.run) -> subprocess.CompletedProcess:
+            revision: str | None = None, runner=subprocess.run) -> subprocess.CompletedProcess:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", repo_id):
         raise DownloadError("repo-id должен иметь формат owner/repository")
     if not patterns or any(not p or p.startswith(("/", "\\")) or "\\" in p or ":" in p or ".." in Path(p).parts for p in patterns):
@@ -671,6 +680,8 @@ def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
     # option so every requested pattern remains a filter, never a filename.
     command = [str(venv_python(venv)), "-I", "-B", str(HF_CLI_SCRIPT),
                "download", repo_id]
+    if revision:
+        command.extend(["--revision", revision])
     for pattern in patterns:
         command.extend(["--include", pattern])
     command.extend(["--max-workers", str(max_workers)])
@@ -682,14 +693,17 @@ def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
 
 
 def download_current(*, execute: bool, overwrite: bool = False, max_workers: int = 2,
-                     venv: Path | None = None, runner=subprocess.run) -> dict:
+                     venv: Path | None = None, verify_hashes: bool = False,
+                     runner=subprocess.run) -> dict:
     target, components = current_files()
     paths = {"target": str(target), "shards": [str(f.path) for f in components[:2]],
              "extras": [str(f.path) for f in components[2:]]}
-    needed = [f for f in components if not f.valid(f.path)]
+    needed = [f for f in components
+              if not f.valid(f.path, check_sha256=verify_hashes or f.key not in EXPECTED_SIZES)]
     if not needed:
         if not overwrite:
-            return {"status": "already_present", **paths}
+            return {"status": "already_present",
+                    "existing_shards_verified_by": "sha256" if verify_hashes else "size", **paths}
         needed = components
     if execute and not overwrite and any(f.path.exists() for f in needed):
         raise DownloadError("Неверный файл GGUF уже существует. Проверьте файлы; для замены используйте --overwrite.")
@@ -699,7 +713,8 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         for repo in dict.fromkeys(f.repo for f in needed):
             patterns = [f.remote for f in needed if f.repo == repo]
             result = _run_hf(repo, patterns, local_dir=directory, dry_run=directory is None,
-                             max_workers=max_workers, venv=venv, runner=runner)
+                             max_workers=max_workers, venv=venv,
+                             revision=MODEL_REVISION if repo == REPO_ID else None, runner=runner)
             if result.returncode:
                 raise DownloadError(f"hf download {repo}: exit {result.returncode}: {_stdout(result)[-2000:]}")
             outputs.append(_stdout(result))
@@ -806,7 +821,8 @@ def _require_embedded_main() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Проектный Hugging Face venv и загрузка моделей в LM Studio")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status", help="проверить embedded runtime, HF venv и файлы модели")
+    status = sub.add_parser("status", help="проверить embedded runtime, HF venv и файлы модели")
+    status.add_argument("--verify-hashes", action="store_true", help="полностью прочитать оба GGUF shard и проверить SHA-256")
     sub.add_parser("install", aliases=["setup"], help="создать или обновить .venv/hf на основе embedded Python")
     reinstall = sub.add_parser("reinstall", help="переустановить только .venv/hf")
     reinstall.add_argument("--yes", action="store_true", help="подтвердить замену project HF venv")
@@ -817,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute", action="store_true")
     current.add_argument("--overwrite", action="store_true")
+    current.add_argument("--verify-hashes", action="store_true", help="проверить SHA-256 уже установленных шардов перед выбором файлов для загрузки")
     current.add_argument("--max-workers", type=int, default=2)
     custom = sub.add_parser("download-custom", help="скачать выбранные файлы произвольного HF repo")
     custom.add_argument("--repo-id", required=True)
@@ -830,7 +847,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _require_embedded_main()
         if args.command == "status":
-            print(json.dumps(inspect_installation(), ensure_ascii=False, indent=2))
+            result = inspect_installation(verify_hashes=args.verify_hashes)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            if args.verify_hashes and result["model"]["state"] != "installed":
+                return 3
         elif args.command in ("install", "setup"):
             hf = setup_venv()
             print(f"[PASS] Проектный HF CLI готов: {hf}")
@@ -848,7 +868,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[PASS] {result['status']}: {result['hf']}")
         elif args.command == "download-current":
             result = download_current(execute=args.execute, overwrite=args.overwrite,
-                                      max_workers=args.max_workers)
+                                      max_workers=args.max_workers, verify_hashes=args.verify_hashes)
             print(f"[{result['status'].upper()}] Target: {result['target']}")
             for item in result["shards"] + result["extras"]:
                 print(item)

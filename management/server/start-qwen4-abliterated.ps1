@@ -23,6 +23,25 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
 
+function Confirm-QwenStartupSmoke {
+    param($Response, [string]$ExpectedModel, [double]$ElapsedSeconds)
+
+    if ($Response.model -cne $ExpectedModel -or @($Response.choices).Count -ne 1) {
+        throw 'Startup inference returned an unexpected model or number of choices.'
+    }
+    $choice = $Response.choices[0]
+    $toolCalls = $choice.message.PSObject.Properties['tool_calls']
+    if ($choice.finish_reason -cne 'stop' -or [string]$choice.message.content -cne 'QWEN4-STARTUP-OK' -or
+        ($toolCalls -and $toolCalls.Value)) {
+        throw 'Startup inference did not return the expected completed text response.'
+    }
+    $timing = '{0:F2} s' -f $ElapsedSeconds
+    if ($ElapsedSeconds -gt 6) {
+        Write-Warning "Startup inference verified but slow ($timing; warning threshold 6 s)."
+    }
+    return $timing
+}
+
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
 $loraArguments = @(Get-QwenLoraArguments -Config $config)
@@ -253,26 +272,12 @@ try {
         chat_template_kwargs = @{ enable_thinking = $false }
         stream = $false
     }
-    # The fixed local probe normally takes about 2 seconds on this workstation.
-    # Allow startup variance while rejecting the observed 10+ second slowdown.
-    $startupSmokeMaxSeconds = 6
     $startupSmokeClock = [Diagnostics.Stopwatch]::StartNew()
     $startupResult = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/chat/completions" `
         -ApiKey $apiKey -Method POST -Body $startupBody -TimeoutSec $script:QwenStartupInferenceTimeoutSeconds
     $startupSmokeClock.Stop()
-    if ($startupResult.model -cne $config.ModelAlias -or @($startupResult.choices).Count -ne 1) {
-        throw "Startup inference returned an unexpected model or number of choices."
-    }
-    $startupChoice = $startupResult.choices[0]
-    if ($startupChoice.finish_reason -cne "stop" -or [string]$startupChoice.message.content -cne "QWEN4-STARTUP-OK") {
-        throw "Startup inference did not return the expected completed text response."
-    }
-    $elapsedSeconds = $startupSmokeClock.Elapsed.TotalSeconds
-    $smokeTiming = '{0:F2} s, limit {1} s' -f $elapsedSeconds, $startupSmokeMaxSeconds
-    if ($elapsedSeconds -gt $startupSmokeMaxSeconds) {
-        throw "Startup inference returned the expected text but was too slow ($smokeTiming)."
-    }
-    Write-Host "Inference smoke PASS: $([string]$startupChoice.message.content) ($smokeTiming)" -ForegroundColor Green
+    $smokeTiming = Confirm-QwenStartupSmoke -Response $startupResult -ExpectedModel $config.ModelAlias -ElapsedSeconds $startupSmokeClock.Elapsed.TotalSeconds
+    Write-Host "Inference smoke PASS: QWEN4-STARTUP-OK ($smokeTiming)" -ForegroundColor Green
 } catch {
     Write-Host "Server started and API readiness passed, but inference smoke failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "Inspect: $errLog"

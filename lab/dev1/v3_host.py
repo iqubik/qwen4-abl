@@ -530,13 +530,19 @@ class OwnedServer:
                     'vram':g.get('memory.free',0)<self.host.min_free_vram_mib,
                     'commit':m.get('commit_available_gib',1)*1024<=0}
         first=below_minimum(samples[0])
-        if any(first.values()):
+        # Confirm 90 C before starting GPU work, even if memory is healthy.
+        if any(first.values()) or gpu['temperature.gpu'] == 90:
             time.sleep(GPU_SAMPLE_INTERVAL_SECONDS)
             second_memory=system_memory()
             try: second_gpu=gpu_sample(self.host)
             except Exception as exc: raise TelemetryLost(f'no valid confirming pre-launch GPU sample: {type(exc).__name__}: {exc}') from exc
-            if second_gpu['temperature.gpu']>=91: raise ThermalLimit('GPU temperature reached 91 C before backend launch')
             samples.append({'memory':second_memory,'gpu':second_gpu})
+            second_temp=second_gpu['temperature.gpu']
+            if second_temp>=91 or (gpu['temperature.gpu']==90 and second_temp==90):
+                atomic_json(self.folder/'prelaunch.json',{'memory':second_memory,'gpu':second_gpu,'samples':samples,
+                            'guard_config':self.host.memory_guard_config(),'stop_code':'THERMAL_LIMIT'})
+                if second_temp>=91: raise ThermalLimit('GPU temperature reached 91 C before backend launch')
+                raise ThermalLimit('GPU temperature was 90 C in two consecutive pre-launch samples')
             second=below_minimum(samples[1])
             confirmed=[name for name in first if first[name] and second[name]]
             if confirmed:

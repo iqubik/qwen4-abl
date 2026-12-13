@@ -1330,7 +1330,9 @@ function Show-HFManagerStatus {
     if ($model.target) { Write-Host ('    Каталог LM Studio: ' + $model.target) -ForegroundColor DarkGray }
     foreach ($file in $model.files) {
         $actual = if ($null -eq $file.actual_bytes) {'нет файла'} else { '{0:N2} GiB' -f ($file.actual_bytes / 1GB) }
-        $mark = if ($file.valid) {'PASS'} else {'CHECK'}
+        $mark = if (-not $file.valid) { 'CHECK' }
+                elseif ($file.PSObject.Properties['verification'] -and $file.verification -eq 'sha256') { 'SHA256 OK' }
+                else { 'SIZE OK' }
         Write-Host ('    [{0}] {1}: {2} / ожидается {3:N2} GiB' -f $mark,$file.name,$actual,($file.expected_bytes / 1GB)) -ForegroundColor $(if ($file.valid) {'Green'} else {'Yellow'})
     }
     Write-Host ''
@@ -1353,7 +1355,8 @@ function Invoke-HFDownloadMenu {
         [pscustomobject]@{ Id='reinstall'; Title='Переустановить HF venv начисто' },
         [pscustomobject]@{ Id='uninstall'; Title='Удалить только HF venv проекта' },
         [pscustomobject]@{ Id='download-current'; Title='Скачать текущую Qwen4 IQ4_XS в LM Studio' },
-        [pscustomobject]@{ Id='download-custom'; Title='Скачать выбранные файлы другого HF repository' }
+        [pscustomobject]@{ Id='download-custom'; Title='Скачать выбранные файлы другого HF repository' },
+        [pscustomobject]@{ Id='verify-files'; Title='Проверить SHA-256 всего установленного комплекта GGUF' }
     )
     Write-Host ''
     Write-Host '  HUGGING FACE — ИЗОЛИРОВАННЫЙ МЕНЕДЖЕР МОДЕЛЕЙ' -ForegroundColor Cyan
@@ -1367,6 +1370,15 @@ function Invoke-HFDownloadMenu {
 
     if ($selected.Id -eq 'status') {
         Show-HFManagerStatus -State $status
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
+    }
+    if ($selected.Id -eq 'verify-files') {
+        if (-not (Read-YesNo -Prompt 'Полностью прочитать GGUF и сверить SHA-256? Файлы не изменятся.' -Default $false)) { return }
+        $checked = Invoke-PythonCapture -Path $scriptPath -Arguments @('status','--verify-hashes')
+        if ($checked.ExitCode -notin @(0,3)) { throw ('Проверка SHA-256 не выполнена. Лог: ' + $checked.LogPath) }
+        $verified = (($checked.Output | Out-String).Trim() | ConvertFrom-Json)
+        Show-HFManagerStatus -State $verified
         [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
         return
     }
@@ -1441,7 +1453,7 @@ function Invoke-HFDownloadMenu {
             Write-Host ('  {0} — {1}' -f $file.name,$file.repo) -ForegroundColor DarkGray
         }
         if ($status.model.state -eq 'installed') {
-            if (-not (Read-YesNo -Prompt 'Комплект проверен. Скачать заново и заменить все файлы?' -Default $false)) { return }
+            if (-not (Read-YesNo -Prompt 'Файлы комплекта найдены. Скачать заново и заменить все файлы?' -Default $false)) { return }
             $hfArgs += '--overwrite'
         } elseif (@($status.model.files | Where-Object { $_.exists -and -not $_.valid }).Count) {
             if (-not (Read-YesNo -Prompt 'Заменить повреждённые файлы после проверки загрузки?' -Default $false)) { return }
