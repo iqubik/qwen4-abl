@@ -1,5 +1,8 @@
 ﻿# Process and TCP-listener lifecycle helpers. Windows PowerShell / PowerShell 7.
 # common.ps1 must be loaded first.
+$script:QwenLifecycleStopTimeoutSeconds = 60
+$script:QwenLifecyclePortReleaseTimeoutSeconds = 30
+
 function Test-QwenPortListening {
     param([int]$Port)
     # Avoid stale/slow WMI snapshots when waiting for the listener to disappear.
@@ -8,7 +11,7 @@ function Test-QwenPortListening {
 }
 
 function Wait-QwenPortReleased {
-    param([int]$Port, [int]$TimeoutSeconds = 30)
+    param([int]$Port, [int]$TimeoutSeconds = $script:QwenLifecyclePortReleaseTimeoutSeconds)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $announced = $false
     while (Test-QwenPortListening -Port $Port) {
@@ -35,7 +38,12 @@ function Get-QwenListenerOwner {
 }
 
 function Get-QwenLifecycleTarget {
-    param($Paths, [int]$Port, [switch]$RecoverListener)
+    param(
+        $Paths,
+        [int]$Port,
+        [switch]$RecoverListener,
+        [object[]]$AdditionalPaths = @()
+    )
     $hasPidFile = Test-Path -LiteralPath $Paths.PidFile -PathType Leaf
     $serverPid = 0
     if ($hasPidFile) {
@@ -62,12 +70,19 @@ function Get-QwenLifecycleTarget {
             if (-not $proc.HasExited) {
                 $info = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $serverPid" -ErrorAction Stop
                 if (-not $proc.HasExited) {
-                    if (-not (Test-QwenManagedProcess -ProcessInfo $info -ServerPath $Paths.Server -Shard1Path $Paths.Shard1)) {
+                    $knownPaths = @($Paths) + @($AdditionalPaths | Where-Object { $_ })
+                    $matches = @($knownPaths | Where-Object {
+                        Test-QwenManagedProcess -ProcessInfo $info -ServerPath $_.Server -Shard1Path $_.Shard1
+                    })
+                    if ($matches.Count -ne 1) {
+                        if ($matches.Count -gt 1) {
+                            throw "PID $serverPid matches multiple configured backend installations. Refusing to stop an ambiguous process."
+                        }
                         throw "PID $serverPid is not this package's llama-server/model. It was NOT stopped."
                     }
-                    $portMatch = [regex]::Match([string]$info.CommandLine, '(?i)(?:^|\s)--port(?:\s+|=)"?(\d+)"?(?=\s|$)')
-                    if (-not $portMatch.Success) { throw 'Managed process has no explicit --port; refusing recovery.' }
-                    $actualPort = [int]$portMatch.Groups[1].Value
+                    $identity = Get-QwenLaunchIdentity -CommandLine ([string]$info.CommandLine)
+                    if (-not $identity -or $null -eq $identity.Port) { throw 'Managed process has no unambiguous explicit --port; refusing recovery.' }
+                    $actualPort = $identity.Port
                     if ($actualPort -in @(18081,18083)) { throw "PID $serverPid belongs to a protected original/lab port $actualPort. It was NOT stopped." }
                     if (-not $hasPidFile) {
                         if ($actualPort -ne $Port) { throw "Listener port does not match server command line; refusing recovery." }
@@ -87,7 +102,7 @@ function Get-QwenLifecycleTarget {
 }
 
 function Stop-QwenLifecycleTarget {
-    param($Target, $Paths, [int]$TimeoutSeconds = 60)
+    param($Target, $Paths, [int]$TimeoutSeconds = $script:QwenLifecycleStopTimeoutSeconds)
     $proc = $Target.Process
     if ($proc) {
         try {

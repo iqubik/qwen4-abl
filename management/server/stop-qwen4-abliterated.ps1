@@ -14,5 +14,16 @@ if (-not (Test-Path -LiteralPath $paths.PidFile) -and -not (Test-QwenPortListeni
     exit 0
 }
 
-$target = Get-QwenLifecycleTarget -Paths $paths -Port $port -RecoverListener
+$otherBackendId = if ($config.BackendId -eq 'lmstudio') { 'upstream' } else { 'lmstudio' }
+$otherPrefix = if ($otherBackendId -eq 'lmstudio') { 'LMStudio' } else { 'Upstream' }
+$otherFields = @('BackendDirectory','CudaVendorDirectory','MinimumLlamaCppBuild','ExpectedCommit')
+$otherConfigured = @($otherFields | Where-Object {
+    $config.ContainsKey($otherPrefix + $_)
+}).Count -gt 0
+$otherPaths = @()
+if ($otherConfigured) {
+    $otherPaths = @(Get-QwenPaths -Config (Get-QwenConfig -BackendId $otherBackendId))
+}
+
+$target = Get-QwenLifecycleTarget -Paths $paths -Port $port -RecoverListener -AdditionalPaths @($otherPaths)
 Stop-QwenLifecycleTarget -Target $target -Paths $paths

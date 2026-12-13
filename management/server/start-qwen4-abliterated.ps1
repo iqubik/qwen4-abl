@@ -21,9 +21,11 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
+. (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
 
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
+$loraArguments = @(Get-QwenLoraArguments -Config $config)
 if ($ContextSize -eq 0) { $ContextSize = [int]$config.ContextSize }
 if ($Port -eq 0) { $Port = [int]$config.Port }
 if ($Port -in @(18081,18083)) { throw "Port $Port is reserved for the original server or Dev1 Lab." }
@@ -110,7 +112,9 @@ if (Test-QwenPortListening -Port $Port) {
 $helpText = if ($null -ne $backendPreflight) {
     [string]$backendPreflight.HelpText
 } else {
-    (& $paths.Server --help 2>&1 | Out-String)
+    $helpResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--help')
+    if ($helpResult.ExitCode -ne 0) { throw "llama-server --help exited with code $($helpResult.ExitCode)." }
+    $helpResult.StdOut + "`n" + $helpResult.StdErr
 }
 $apiKeyFileSupported = $helpText.IndexOf("--api-key-file", [StringComparison]::OrdinalIgnoreCase) -ge 0
 foreach ($requiredOption in @("--fit-target", "--flash-attn")) {
@@ -146,6 +150,7 @@ $arguments = @(
     "--threads", "$effectiveThreads",
     "--parallel", "1"
 )
+$arguments += $loraArguments
 if ($effectiveThreadsBatch -gt 0) {
     $arguments += @("--threads-batch", "$effectiveThreadsBatch")
 }
@@ -211,7 +216,7 @@ Set-Content -LiteralPath $paths.LatestLogFile -Value $errLog -Encoding utf8
 $deadline = (Get-Date).AddSeconds([int]$config.StartupTimeoutSeconds)
 $ready = $false
 while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds $script:QwenStartupPollDelaySeconds
     $process.Refresh()
     if ($process.HasExited) {
         Write-Host "llama-server exited with code $($process.ExitCode)." -ForegroundColor Red
@@ -220,10 +225,10 @@ while ((Get-Date) -lt $deadline) {
         exit 1
     }
     try {
-        $health = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/health" -ApiKey $apiKey -TimeoutSec 3
+        $health = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/health" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
         if ($health.status -eq "ok" -and (Get-QwenListenerOwner -Port $Port) -eq $process.Id) {
-            $inventory = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/models" -ApiKey $apiKey -TimeoutSec 3
-            $slots = @(Invoke-QwenApi -Uri "http://$hostAddress`:$Port/slots" -ApiKey $apiKey -TimeoutSec 3)
+            $inventory = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/models" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
+            $slots = @(Invoke-QwenApi -Uri "http://$hostAddress`:$Port/slots" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds)
             if (@($inventory.data | Where-Object { $_.id -ceq $config.ModelAlias }).Count -eq 1 -and $slots.Count -gt 0 -and @($slots | Where-Object { $_.n_ctx -ne $ContextSize }).Count -eq 0) { $ready = $true; break }
         }
     } catch {}
@@ -255,8 +260,13 @@ try {
         chat_template_kwargs = @{ enable_thinking = $false }
         stream = $false
     }
+    # The fixed local probe normally takes about 2 seconds on this workstation.
+    # Allow startup variance while rejecting the observed 10+ second slowdown.
+    $startupSmokeMaxSeconds = 6
+    $startupSmokeClock = [Diagnostics.Stopwatch]::StartNew()
     $startupResult = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/chat/completions" `
-        -ApiKey $apiKey -Method POST -Body $startupBody -TimeoutSec 120
+        -ApiKey $apiKey -Method POST -Body $startupBody -TimeoutSec $script:QwenStartupInferenceTimeoutSeconds
+    $startupSmokeClock.Stop()
     if ($startupResult.model -cne $config.ModelAlias -or @($startupResult.choices).Count -ne 1) {
         throw "Startup inference returned an unexpected model or number of choices."
     }
@@ -264,7 +274,12 @@ try {
     if ($startupChoice.finish_reason -cne "stop" -or [string]$startupChoice.message.content -cne "QWEN4-STARTUP-OK") {
         throw "Startup inference did not return the expected completed text response."
     }
-    Write-Host "Inference smoke PASS: $([string]$startupChoice.message.content)" -ForegroundColor Green
+    $elapsedSeconds = $startupSmokeClock.Elapsed.TotalSeconds
+    $smokeTiming = '{0:F2} s, limit {1} s' -f $elapsedSeconds, $startupSmokeMaxSeconds
+    if ($elapsedSeconds -gt $startupSmokeMaxSeconds) {
+        throw "Startup inference returned the expected text but was too slow ($smokeTiming)."
+    }
+    Write-Host "Inference smoke PASS: $([string]$startupChoice.message.content) ($smokeTiming)" -ForegroundColor Green
 } catch {
     Write-Host "Server started and API readiness passed, but inference smoke failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "Inspect: $errLog"

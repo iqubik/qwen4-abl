@@ -220,7 +220,18 @@ def probe_server(host=DEFAULT_HOST, port=DEFAULT_PORT, key='', *, model_id=None,
     if not context:
         raise SyncError(f'{base}: server did not report n_ctx; pass --context')
     modalities = props.get('modalities')
+    try:
+        adapters = _request_json(base + '/lora-adapters', key, timeout)
+    except SyncError:
+        adapters = []
+    multilingual = isinstance(adapters, list) and any(
+        isinstance(adapter, dict) and adapter.get('scale') == 1
+        and str(adapter.get('path', '')).replace('\\', '/').rsplit('/', 1)[-1]
+        == 'qwen4-35b-a3b-multilingual-fix.gguf'
+        for adapter in adapters
+    )
     return {
+        'multilingual_lora': multilingual,
         'vision': isinstance(modalities, dict) and modalities.get('vision') is True,
         'base_url': base + '/v1',
         'model_id': str(model_id),
@@ -234,7 +245,7 @@ def output_limits(context):
 
 
 def build_provider(*, port, key_ref='', model_id, context, caps=None, display=DEFAULT_DISPLAY,
-                   host=DEFAULT_HOST, vision=False):
+                   host=DEFAULT_HOST, vision=False, multilingual_lora=False):
     high_output, fast_output = output_limits(context)
     capabilities = {'tools': True, 'input': ['text', 'image'] if vision else ['text'], 'output': ['text']}
     settings = {
@@ -264,11 +275,19 @@ def build_provider(*, port, key_ref='', model_id, context, caps=None, display=DE
         high['body'] = {'chat_template_kwargs': {'reasoning_effort': effort, 'enable_thinking': True}}
         fast['body'] = {'chat_template_kwargs': {'reasoning_effort': 'off', 'enable_thinking': False}}
 
+    defaults = {'temperature': 0.5}
+    if multilingual_lora:
+        preset_file = Path(__file__).resolve().parents[2] / 'config' / 'lora-sampling.json'
+        presets = json.loads(preset_file.read_text(encoding='utf-8'))
+        defaults = presets['thinking']
+        for model, preset in ((high, defaults), (fast, presets['non_thinking'])):
+            model.setdefault('body', {}).update(preset)
+
     return {
         'name': f'Qwen4 Abliterated (llama.cpp {int(port)})',
         'package': PACKAGE,
         'settings': settings,
-        'body': {'temperature': 0.5},
+        'body': defaults,
         'compatibility': {'reasoningField': 'reasoning_content', 'maxTokensField': 'max_tokens'},
         'models': {MODEL_KEYS[0]: high, MODEL_KEYS[1]: fast},
     }
@@ -308,7 +327,8 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
 
     provider = build_provider(port=port, key_ref=key_ref, model_id=info['model_id'],
                               context=info['context'], caps=info['caps'], display=display, host=host,
-                              vision=info.get('vision', False))
+                              vision=info.get('vision', False),
+                              multilingual_lora=info.get('multilingual_lora', False))
 
     providers = config.get('providers')
     if providers is None:
@@ -355,6 +375,16 @@ def verify(*, config_path=None, provider_id=DEFAULT_PROVIDER_ID, strict_context=
     info = probe_server(parts.hostname, port, key, timeout=timeout)
 
     models = provider.get('models') or {}
+    expected_input = ['text', 'image'] if info.get('vision') else ['text']
+    for model_key in MODEL_KEYS:
+        model = models.get(model_key)
+        capabilities = model.get('capabilities') if isinstance(model, dict) else None
+        configured_input = capabilities.get('input') if isinstance(capabilities, dict) else None
+        if configured_input != expected_input:
+            raise SyncError(f'provider {provider_id} model {model_key} input capabilities '
+                            f'{configured_input!r} do not match live vision={bool(info.get("vision"))}; '
+                            'run sync_opencode.py')
+
     mapped_ids = {entry.get('modelID') for entry in models.values() if isinstance(entry, dict)}
     if mapped_ids != {info['model_id']}:
         raise SyncError(f'provider {provider_id} maps {sorted(x for x in mapped_ids if x)} '

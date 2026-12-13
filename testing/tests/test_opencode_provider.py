@@ -235,6 +235,55 @@ class ProviderTest(unittest.TestCase):
             verify(config_path=self.config, timeout=5)
         verify(config_path=self.config, strict_context=False, timeout=5)
 
+    def test_verify_tracks_live_vision_for_both_models_without_writing(self):
+        self.seed()
+        self.server.modalities = None
+        self.sync()
+        original = self.config.read_bytes()
+        verify(config_path=self.config, timeout=5)
+        self.assertEqual(self.config.read_bytes(), original)
+
+        self.server.modalities = {'vision': True}
+        with self.assertRaisesRegex(SyncError, 'vision=True.*sync_opencode.py'):
+            verify(config_path=self.config, strict_context=False, timeout=5)
+        self.assertEqual(self.config.read_bytes(), original)
+
+        self.sync()
+        self.assertTrue(all(read_config(self.config)[0]['providers']['qwen4-abl']['models'][key]
+                            ['capabilities']['input'] == ['text', 'image'] for key in MODEL_KEYS))
+        vision_config = self.config.read_bytes()
+        verify(config_path=self.config, timeout=5)
+        self.assertEqual(self.config.read_bytes(), vision_config)
+
+        self.server.modalities = {'vision': False}
+        with self.assertRaisesRegex(SyncError, 'vision=False.*sync_opencode.py'):
+            verify(config_path=self.config, timeout=5)
+        self.assertEqual(self.config.read_bytes(), vision_config)
+
+    def test_verify_rejects_high_fast_vision_drift_independently_and_sync_repairs_it(self):
+        self.seed()
+        self.server.modalities = {'vision': True}
+        self.sync()
+        for model_key in MODEL_KEYS:
+            with self.subTest(model_key=model_key):
+                config = read_config(self.config)[0]
+                config['providers']['qwen4-abl']['models'][model_key]['capabilities']['input'] = ['text']
+                self.config.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+                before = self.config.read_bytes()
+                with self.assertRaisesRegex(SyncError, model_key):
+                    verify(config_path=self.config, timeout=5)
+                self.assertEqual(self.config.read_bytes(), before, 'verify modified the configuration')
+                self.sync()
+                verify(config_path=self.config, timeout=5)
+
+        config = read_config(self.config)[0]
+        del config['providers']['qwen4-abl']['models'][MODEL_KEYS[1]]['capabilities']
+        self.config.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
+        before = self.config.read_bytes()
+        with self.assertRaisesRegex(SyncError, MODEL_KEYS[1]):
+            verify(config_path=self.config, timeout=5)
+        self.assertEqual(self.config.read_bytes(), before, 'verify modified the configuration')
+
     def test_probe_rejects_wrong_key(self):
         with self.assertRaises(SyncError) as caught:
             probe_server('127.0.0.1', self.server.port, 'wrong', timeout=5)

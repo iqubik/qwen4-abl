@@ -7,6 +7,9 @@ New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
 $stamp = [guid]::NewGuid().ToString('N')
 $childPath = Join-Path $tempRoot ($stamp + '.ps1')
 $logPath = Join-Path $tempRoot ($stamp + '.log')
+$descendantPath = $null
+$descendantLog = $null
+$descendantPidPath = $null
 try {
     @(
         "Write-Output 'CHILD-STDOUT-REGRESSION'",
@@ -30,7 +33,12 @@ try {
     $descendantPidPath = Join-Path $tempRoot ($stamp + '-descendant.pid')
     @(
         '$current = Get-Process -Id $PID -ErrorAction Stop',
-        '$grandchild = Start-Process -FilePath $current.Path -ArgumentList @(''-NoLogo'',''-NoProfile'',''-Command'',''Start-Sleep -Seconds 2'') -PassThru -WindowStyle Hidden',
+        '$startInfo = New-Object System.Diagnostics.ProcessStartInfo',
+        '$startInfo.FileName = $current.Path',
+        '$startInfo.Arguments = ''-NoLogo -NoProfile -Command "Start-Sleep -Seconds 12"''',
+        '$startInfo.UseShellExecute = $false',
+        '$startInfo.CreateNoWindow = $true',
+        '$grandchild = [System.Diagnostics.Process]::Start($startInfo)',
         "Set-Content -LiteralPath '$descendantPidPath' -Value `$grandchild.Id",
         "Write-Output 'CHILD-EXITED-WITH-LIVE-DESCENDANT'",
         'exit 0'
@@ -41,14 +49,27 @@ try {
         -LogPath $descendantLog -CommandLabel 'child-process inherited-handle regression'
     $startedAt.Stop()
     if ($descendantExitCode -ne 0) { throw "Expected descendant regression child exit code 0, got $descendantExitCode." }
-    if ($startedAt.Elapsed.TotalSeconds -ge 1.5) { throw "Wrapper waited for a descendant after the child exited ($([math]::Round($startedAt.Elapsed.TotalSeconds, 2)) seconds)." }
     if (-not (Test-Path -LiteralPath $descendantPidPath)) { throw 'Descendant regression did not record its child PID.' }
-    $grandchildPid = [int](Get-Content -LiteralPath $descendantPidPath -Raw)
-    try { Wait-Process -Id $grandchildPid -Timeout 4 -ErrorAction SilentlyContinue } catch {}
-    foreach ($path in @($descendantPath,$descendantLog,$descendantPidPath)) {
-        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    $grandchildProcessId = [int](Get-Content -LiteralPath $descendantPidPath -Raw)
+    if ($startedAt.Elapsed.TotalSeconds -ge 5) { throw "Wrapper waited for an inherited output handle after its child exited ($([math]::Round($startedAt.Elapsed.TotalSeconds, 2)) seconds)." }
+    $grandchild = Get-CimInstance Win32_Process -Filter "ProcessId=$grandchildProcessId" -ErrorAction SilentlyContinue
+    if (-not $grandchild -or $grandchild.CommandLine -notmatch 'Start-Sleep -Seconds 12') {
+        throw 'The output-holding descendant was not still alive when the wrapper returned.'
+    }
+    $descendantContent = Get-Content -LiteralPath $descendantLog -Raw
+    foreach ($expected in @('CHILD-EXITED-WITH-LIVE-DESCENDANT','INFO: Child exited; a detached descendant retained redirected output','EXIT_CODE: 0')) {
+        if (-not $descendantContent.Contains($expected)) { throw "Descendant log missed '$expected'. Content: $descendantContent" }
     }
     Write-Host 'Child-process logging contract self-test PASS.' -ForegroundColor Green
 } finally {
+    if (Test-Path -LiteralPath $descendantPidPath) {
+        $descendantProcessId = [int](Get-Content -LiteralPath $descendantPidPath -Raw)
+        $descendant = Get-CimInstance Win32_Process -Filter "ProcessId=$descendantProcessId" -ErrorAction SilentlyContinue
+        if ($descendant -and $descendant.Name -in @('pwsh.exe','powershell.exe') -and $descendant.CommandLine -match 'Start-Sleep -Seconds 12') {
+            Stop-Process -Id $descendantProcessId -Force -ErrorAction SilentlyContinue
+            try { Wait-Process -Id $descendantProcessId -Timeout 3 -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+    Remove-Item -LiteralPath $descendantPath,$descendantLog,$descendantPidPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $childPath,$logPath -Force -ErrorAction SilentlyContinue
 }

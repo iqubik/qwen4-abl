@@ -416,10 +416,13 @@ function Get-EntryCatalog {
     } }, Group, Order, Title)
 }
 
-function Get-ProcessSnapshot {
-    $all = @()
-    $scanOk = $false
-    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop); $scanOk = $true } catch {}
+function New-QwenProcessSnapshot {
+    param(
+        [AllowEmptyCollection()][object[]]$ProcessRecords = @(),
+        [AllowEmptyCollection()][object[]]$ServerProcesses = @(),
+        [bool]$ProcessScanAvailable
+    )
+    $all = @($ProcessRecords)
     $matrix = @($all | Where-Object { [string]$_.CommandLine -match '(?i)run-qwen4-matrix\.ps1' })
     $optimizer = @($all | Where-Object { [string]$_.CommandLine -match '(?i)optimize-qwen4\.ps1' })
     $benchmark = @($all | Where-Object { [string]$_.CommandLine -match '(?i)benchmark-qwen4\.ps1' })
@@ -428,14 +431,27 @@ function Get-ProcessSnapshot {
     $mockServer = @($all | Where-Object { [string]$_.CommandLine -match '(?i)mock_server\.py' })
     $v3Live = @($all | Where-Object { [string]$_.CommandLine -match '(?i)lab\.py"?\s+(?:run|final-run)\b.*--execute' })
     $opencodeChat = @($all | Where-Object { [string]$_.CommandLine -match '(?i)verify_opencode\.py.*\s--chat(?:\s|$)' })
-    $llama = @(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue)
+    $backendSwitch = @($all | Where-Object { [string]$_.CommandLine -match '(?i)switch-qwen-backend\.ps1' })
+    $backendInstall = @($all | Where-Object { [string]$_.CommandLine -match '(?i)install-upstream\.ps1' })
+    $llama = @($ServerProcesses)
     $llamaInfo = @($all | Where-Object { $_.Name -ieq 'llama-server.exe' })
     [pscustomobject]@{
-        Matrix = $matrix; Optimizer = $optimizer; Benchmark = $benchmark; Starter = $starter; ApiTest = $apiTest; MockServer = $mockServer; V3Live = $v3Live; Llama = $llama; LlamaInfo = $llamaInfo
+        Matrix = $matrix; Optimizer = $optimizer; Benchmark = $benchmark; Starter = $starter; ApiTest = $apiTest
+        MockServer = $mockServer; V3Live = $v3Live; BackendSwitch = $backendSwitch; BackendInstall = $backendInstall
+        Llama = $llama; LlamaInfo = $llamaInfo
         MatrixActive = ($matrix.Count -gt 0); V3Active = ($v3Live.Count -gt 0)
-        Exclusive = @($matrix + $optimizer + $benchmark + $starter + $apiTest + $mockServer + $v3Live + $opencodeChat)
-        AnyServer = ($llama.Count -gt 0); ProcessScanAvailable = $scanOk
+        Exclusive = @($matrix + $optimizer + $benchmark + $starter + $apiTest + $mockServer + $v3Live + $opencodeChat + $backendSwitch + $backendInstall)
+        AnyServer = ($llama.Count -gt 0); ProcessScanAvailable = $ProcessScanAvailable
     }
+}
+
+function Get-ProcessSnapshot {
+    $all = @()
+    $serverProcesses = @()
+    $scanOk = $false
+    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop); $scanOk = $true } catch {}
+    try { $serverProcesses = @(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue) } catch {}
+    return New-QwenProcessSnapshot -ProcessRecords $all -ServerProcesses $serverProcesses -ProcessScanAvailable $scanOk
 }
 
 function Test-EntryBlocked {
@@ -453,6 +469,17 @@ function Test-EntryBlocked {
         return 'Обнаружен работающий llama-server; test harness не запускается параллельно с рабочим сервером.'
     }
     return ''
+}
+
+function Test-EntryAllowedImmediatelyBeforeLaunch {
+    param($Entry)
+    if ($Entry.Risk -eq 'ReadOnly') { return $true }
+    $blocked = Test-EntryBlocked -Entry $Entry -Snapshot (Get-ProcessSnapshot)
+    if ($blocked) {
+        Write-Host ('  ЗАБЛОКИРОВАНО: ' + $blocked) -ForegroundColor Yellow
+        return $false
+    }
+    return $true
 }
 
 function Get-EntryParameterSchema {
@@ -587,6 +614,10 @@ function Invoke-PowerShellEntry {
     if ($Entry.Risk -eq 'Unknown') {
         $phrase = Read-MenuLine -Prompt 'Скрипт не классифицирован. Введите RUN-UNKNOWN для запуска' -Candidates @('RUN-UNKNOWN')
         if ($phrase -ne 'RUN-UNKNOWN') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+    }
+    if (-not (Test-EntryAllowedImmediatelyBeforeLaunch -Entry $Entry)) {
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
     }
 
     # Run every PowerShell entry point in a child process: several legacy scripts use `exit`,
@@ -1617,6 +1648,85 @@ try {
         }
         $duplicates = @($entries | Group-Object Id | Where-Object { $_.Count -gt 1 })
         foreach ($duplicate in $duplicates) { $failures += ('Duplicate entry id: ' + $duplicate.Name) }
+
+        $switchProcess = [pscustomobject]@{ Name='pwsh.exe'; CommandLine='pwsh -File management/server/switch-qwen-backend.ps1 -BackendId upstream' }
+        $installProcess = [pscustomobject]@{ Name='pwsh.exe'; CommandLine='pwsh -File management/server/install-upstream.ps1' }
+        $switchSnapshot = New-QwenProcessSnapshot -ProcessRecords @($switchProcess) -ProcessScanAvailable $true
+        $installSnapshot = New-QwenProcessSnapshot -ProcessRecords @($installProcess) -ProcessScanAvailable $true
+        $emptySnapshot = New-QwenProcessSnapshot -ProcessRecords @() -ProcessScanAvailable $true
+        $unavailableSnapshot = New-QwenProcessSnapshot -ProcessRecords @() -ProcessScanAvailable $false
+        $mutationEntry = [pscustomobject]@{ Risk='ServerMutation' }
+        $installEntry = [pscustomobject]@{ Risk='BackendInstall' }
+        $readOnlyEntry = [pscustomobject]@{ Risk='ReadOnly' }
+        $gateCases = @(
+            @{ Name='backend switch blocks server start'; Snapshot=$switchSnapshot; Entry=$mutationEntry; Blocked=$true },
+            @{ Name='backend switch blocks another switch'; Snapshot=$switchSnapshot; Entry=$mutationEntry; Blocked=$true },
+            @{ Name='upstream install blocks switching'; Snapshot=$installSnapshot; Entry=$mutationEntry; Blocked=$true },
+            @{ Name='upstream install blocks another install'; Snapshot=$installSnapshot; Entry=$installEntry; Blocked=$true },
+            @{ Name='switch process is detected'; Snapshot=$switchSnapshot; Entry=$installEntry; Blocked=$true },
+            @{ Name='install process is detected'; Snapshot=$installSnapshot; Entry=$installEntry; Blocked=$true },
+            @{ Name='safe information action remains available'; Snapshot=$switchSnapshot; Entry=$readOnlyEntry; Blocked=$false },
+            @{ Name='no conflicts preserve prior allow behavior'; Snapshot=$emptySnapshot; Entry=$mutationEntry; Blocked=$false },
+            @{ Name='unavailable process scan fails closed'; Snapshot=$unavailableSnapshot; Entry=$mutationEntry; Blocked=$true }
+        )
+        foreach ($case in $gateCases) {
+            $blocked = -not [string]::IsNullOrEmpty([string](Test-EntryBlocked -Entry $case.Entry -Snapshot $case.Snapshot))
+            if ($blocked -ne $case.Blocked) {
+                $failures += ('Menu process gate: ' + $case.Name)
+                Write-Host ('[FAIL] Menu process gate: ' + $case.Name) -ForegroundColor Red
+            } else {
+                Write-Host ('[PASS] Menu process gate: ' + $case.Name) -ForegroundColor Green
+            }
+        }
+
+        $raceRoot = Join-Path $env:TEMP ('qwen-menu-race-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path (Join-Path $raceRoot 'management\server') | Out-Null
+        Set-Content -LiteralPath (Join-Path $raceRoot 'management\server\install-upstream.ps1') -Value ''
+        Set-Content -LiteralPath (Join-Path $raceRoot 'management\server\switch-qwen-backend.ps1') -Value ''
+        Set-Content -LiteralPath (Join-Path $raceRoot 'management\server\status-qwen4-abliterated.ps1') -Value ''
+        $savedRoot = $script:Root
+        $mockNames = @('Get-ProcessSnapshot','Get-EntryParameters','Show-EntrySummary','Read-YesNo','Read-MenuLine','Invoke-LoggedNativeCommand')
+        $savedFunctions = @{}
+        foreach ($name in $mockNames) { $savedFunctions[$name] = (Get-Item ("Function:\" + $name)).ScriptBlock }
+        try {
+            $script:Root = $raceRoot
+            Set-Item Function:\Get-ProcessSnapshot -Value {
+                if ($script:MenuRaceSnapshotIndex -gt 0 -and -not $script:MenuRaceConfirmed) { throw 'Conflict recheck ran before confirmation.' }
+                $index = $script:MenuRaceSnapshotIndex
+                $script:MenuRaceSnapshotIndex++
+                return $script:MenuRaceSnapshots[[Math]::Min($index, $script:MenuRaceSnapshots.Count - 1)]
+            }
+            Set-Item Function:\Get-EntryParameters -Value { return @{} }
+            Set-Item Function:\Show-EntrySummary -Value { param($Entry,$Parameters) }
+            Set-Item Function:\Read-YesNo -Value { param($Prompt,[bool]$Default) $script:MenuRaceConfirmed = $true; return $true }
+            Set-Item Function:\Read-MenuLine -Value { param($Prompt,$Candidates,$Default) return '' }
+            Set-Item Function:\Invoke-LoggedNativeCommand -Value { param($Executable,$Arguments,$LogPath,$CommandLabel) $script:MenuRaceChildStarted = $true; return 0 }
+            $raceCases = @(
+                @{ Id='install-upstream'; Snapshots=@($emptySnapshot,$switchSnapshot); Calls=2; Launch=$false; Name='install blocked when backend switch starts after confirmation' },
+                @{ Id='switch-backend'; Snapshots=@($emptySnapshot,$installSnapshot); Calls=2; Launch=$false; Name='switch blocked when upstream install starts after confirmation' },
+                @{ Id='install-upstream'; Snapshots=@($emptySnapshot,$emptySnapshot); Calls=2; Launch=$true; Name='install proceeds when no conflict appears' },
+                @{ Id='status'; Snapshots=@($installSnapshot); Calls=1; Launch=$true; Name='information action remains available during another operation' }
+            )
+            foreach ($case in $raceCases) {
+                $script:MenuRaceSnapshots = $case.Snapshots
+                $script:MenuRaceSnapshotIndex = 0
+                $script:MenuRaceConfirmed = $false
+                $script:MenuRaceChildStarted = $false
+                Invoke-Entry -Entry ($entries | Where-Object { $_.Id -eq $case.Id } | Select-Object -First 1)
+                $passed = $script:MenuRaceSnapshotIndex -eq $case.Calls -and $script:MenuRaceConfirmed -and $script:MenuRaceChildStarted -eq $case.Launch
+                if (-not $passed) {
+                    $failures += ('Menu post-confirmation conflict recheck: ' + $case.Name)
+                    Write-Host ('[FAIL] Menu post-confirmation conflict recheck: ' + $case.Name) -ForegroundColor Red
+                } else {
+                    Write-Host ('[PASS] Menu post-confirmation conflict recheck: ' + $case.Name) -ForegroundColor Green
+                }
+            }
+        } finally {
+            $script:Root = $savedRoot
+            foreach ($name in $mockNames) { Set-Item ("Function:\" + $name) -Value $savedFunctions[$name] }
+            Remove-Item -LiteralPath $raceRoot -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Variable MenuRaceSnapshots,MenuRaceSnapshotIndex,MenuRaceConfirmed,MenuRaceChildStarted -Scope Script -ErrorAction SilentlyContinue
+        }
         $snapshot = Get-ProcessSnapshot
         if (-not $snapshot.ProcessScanAvailable) { Write-Host '[WARN] Win32_Process scan unavailable; runtime safety gates will fail closed.' -ForegroundColor Yellow }
         Write-Host ('Entries: {0}; PowerShell AST checks: {1}; failures: {2}' -f $entries.Count,$psEntries.Count,$failures.Count)

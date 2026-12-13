@@ -10,21 +10,21 @@
 
 | Приложение | Роль в рабочем окружении | Официальный сайт |
 |---|---|---|
-| **LM Studio** | Устанавливает и обслуживает локальный llama.cpp CUDA backend, который использует серверный launcher проекта. | [lmstudio.ai/download](https://lmstudio.ai/download) |
+| **LM Studio** | Менеджер локальных моделей и сохранённый альтернативный llama.cpp CUDA backend. Текущий сервер использует выбранный upstream backend проекта. | [lmstudio.ai/download](https://lmstudio.ai/download) |
 | **LM Studio Bionic** | Отдельное agent-приложение LM Studio для работы с локальными моделями, документами и кодом. Это самостоятельное приложение, не замена установленному LM Studio runtime. | [Bionic — официальный сайт](https://lmstudio.ai/) · [документация Bionic](https://lmstudio.ai/docs/bionic) |
 | **OpenCode** | Coding-agent клиент. В проекте есть собственный provider `qwen4-abl`, синхронизация конфигурации и verify/chat. | [opencode.ai](https://opencode.ai/) |
 
-LM Studio runtime необходим для используемого в проекте расположения backend и CUDA vendor libraries. Bionic и OpenCode — клиентские приложения: сам `llama-server` может работать независимо от них, но соответствующие пользовательские интеграции требуют установленного клиента.
+Bionic и OpenCode — клиентские приложения. Upstream backend и его CUDA runtime устанавливаются в проект; LM Studio runtime нужен только при переключении на сохранённую альтернативу. Сам `llama-server` может работать независимо от клиентских приложений.
 
 Дополнительно:
 
 - Embedded CPython 3.13.3 в `core/python313/`. Системный Python, если он установлен у пользователя, проектом не обнаруживается и не используется;
 - NVIDIA GPU, совместимый драйвер CUDA и `nvidia-smi`;
-- установленный через LM Studio llama.cpp CUDA backend с поддержкой Qwen4 и требуемых CLI-параметров.
+- выбранный upstream llama.cpp backend с поддержкой Qwen4 и требуемых CLI-параметров; LM Studio backend остаётся альтернативой.
 
 ## 2. Установка и первый запуск
 
-1. Установите LM Studio и скачайте/установите подходящий llama.cpp CUDA backend.
+1. При необходимости переключения на альтернативный backend установите LM Studio и подходящий llama.cpp CUDA backend. Текущий upstream backend можно установить и проверить через меню проекта.
 2. Установите Bionic и/или OpenCode, если планируете использовать эти интерфейсы.
 3. Распакуйте проект в `%USERPROFILE%\.lmstudio\qwen4-abl` либо в другой рабочий каталог.
 4. Проверьте `config/qwen4.psd1`: backend directory, CUDA vendor directory, `ModelDirectory`, имена двух GGUF shard, порт и параметры.
@@ -101,26 +101,28 @@ LM Studio runtime необходим для используемого в про
 
 `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` → `UD-IQ4_XS` → два GGUF shard.
 
-Основной backend — установленный LM Studio llama.cpp CUDA backend. В конфигурации закреплены alias `qwen4-abliterated-ud-iq4-xs`, loopback endpoint и отдельный порт проекта.
+Сейчас выбран **Upstream llama.cpp b13145**; установленный LM Studio 2.86.1 сохранён как альтернативный backend. В конфигурации закреплены alias `qwen4-abliterated-ud-iq4-xs`, loopback endpoint и отдельный порт проекта.
 
 ### Текущий рабочий профиль
 
-Это выбранный оператором рабочий профиль, а не утверждение о найденном глобальном оптимуме:
+Это выбранный оператором профиль личной пробной эксплуатации на момент обновления README, а не утверждение о найденном глобальном оптимуме:
 
 | Параметр | Значение |
 |---|---:|
+| Backend | Upstream llama.cpp b13145; LM Studio 2.86.1 оставлен альтернативой |
 | Context | `131072` |
-| Batch | `512` |
-| UBatch | `256` |
+| Batch | `1024` |
+| UBatch | `512` |
 | Threads | `6` |
 | K cache | `q8_0` |
 | V cache | `q8_0` |
-| MTP | OFF |
+| MTP | Включается только отдельным параметром запуска; не является постоянным состоянием профиля |
 | Flash Attention | ON |
 | Fit | ON, автоматический |
 | Load / Lazy | mmap / on |
+| Vision projector | `mmproj-BF16.gguf`, загружается на CPU через `--no-mmproj-offload` |
 
-Конфигурация: `config/qwen4.psd1`. Исторический baseline Q8/Q8 U128 хранится отдельно и не переписывается. Рабочий профиль зафиксирован в `optimization/baselines/working-profile-q8_0-128k-u256.json`.
+Конфигурация: `config/qwen4.psd1`. Исторический V4 reference Q8/Q8 B512/U256 сохранён в `optimization/baselines/working-profile-q8_0-128k-u256.json`; это запись прежнего исследования, а не текущий профиль. Исторический baseline Q8/Q8 U128 не переписывается.
 
 Эксперименты не должны автоматически менять постоянную конфигурацию. Переключение профиля — отдельное операторское решение с backup и diff.
 
@@ -218,7 +220,7 @@ Python suite не ограничивается проверкой функций
 
 ## 6. Adaptive Optimization Matrix v4
 
-V4 — следующий этап поиска оптимума. Рабочий reference: **Q8/Q8, Batch 512, UBatch 256, Threads 6, MTP OFF**. Это текущая рабочая конфигурация, но не заявление о найденном глобальном оптимуме. Reference измеряется заново в той же серии, что и кандидаты.
+Исторический V4 screening использовал reference **Q8/Q8, Batch 512, UBatch 256, Threads 6, MTP OFF**. Он остаётся сравнительной базой тех измерений и не описывает текущие эксплуатационные настройки. Это не заявление о найденном глобальном оптимуме; reference измерялся заново в каждой серии с кандидатами.
 
 Для обычного использования не нужно вручную вызывать `make-host`, `v4-probe` и `v4-plan` по отдельности. Откройте **Dev1 Lab → V4: пошаговая подготовка и запуск screening**. Мастер последовательно проведёт все подготовительные этапы и объяснит, что делает каждый из них.
 
@@ -306,6 +308,8 @@ UBatch 768/1024 и Expert Cache могут упереться в доступн�
 - `verify_opencode.py` — сверка с живым сервером и короткий chat verify.
 
 Синхронизация обновляет model ID и context window по данным сервера и создаёт backup конфигурации. `verify-chat` выполняет реальный inference-запрос и поэтому не должен запускаться параллельно с матрицей или другим inference.
+
+`UpstreamLora` в `config/qwen4.psd1` включает языковой адаптер на Upstream с силой 1.0. Пустое или отсутствующее значение отключает адаптер. При активном адаптере сервер использует thinking-пресет из `config/lora-sampling.json` для запросов без явных параметров генерации, даже если в шаблоне запроса отключён thinking. После штатного `sync` OpenCode отправляет параметры явно: HIGH использует thinking, FAST — non-thinking.
 
 ## 9. llama.cpp backends
 

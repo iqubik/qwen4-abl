@@ -15,6 +15,16 @@ POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 class PowerShellContractTests(unittest.TestCase):
     TEST_CATEGORY = "integration"
 
+    def test_windows_launcher_source_encodings(self):
+        bom = b"\xef\xbb\xbf"
+        self.assertTrue((ROOT / "qwen4-menu.bat").read_bytes().startswith(b"@echo off"))
+        for directory in ("core", "management", "optimization", "testing"):
+            for path in (ROOT / directory).rglob("*.ps1"):
+                with self.subTest(path=path.relative_to(ROOT)):
+                    source = path.read_bytes()
+                    if not source.isascii():
+                        self.assertTrue(source.startswith(bom), "Windows PowerShell 5.1 needs UTF-8 BOM")
+
     @unittest.skipUnless(POWERSHELL, "PowerShell is required for these contract tests")
     def run_powershell(self, script: Path, *arguments: str) -> str:
         result = subprocess.run(
@@ -37,7 +47,11 @@ class PowerShellContractTests(unittest.TestCase):
 
     def test_backend_preflight_captures_native_streams_and_contract(self):
         output = self.run_powershell(ROOT / "testing" / "tests" / "backend_preflight_selftest.ps1")
-        self.assertIn("Backend preflight contract self-test PASS (11 scenarios).", output)
+        self.assertIn("Backend preflight contract self-test PASS (13 scenarios).", output)
+
+    def test_backend_lifecycle_uses_both_installations_and_preserves_ownership_guards(self):
+        output = self.run_powershell(ROOT / "testing" / "tests" / "backend_lifecycle_selftest.ps1")
+        self.assertIn("Backend lifecycle self-test PASS (40 scenarios).", output)
 
     def test_backend_switch_keeps_profile_and_isolates_dll_paths(self):
         output = self.run_powershell(ROOT / "testing" / "tests" / "backend_switch_selftest.ps1")

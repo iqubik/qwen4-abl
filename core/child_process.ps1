@@ -1,4 +1,4 @@
-function ConvertTo-QwenProcessArgument {
+﻿function ConvertTo-QwenProcessArgument {
     param([AllowEmptyString()][string]$Value)
 
     if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
@@ -61,6 +61,7 @@ function Invoke-LoggedNativeCommand {
         $stdoutDone = $false
         $stderrDone = $false
         $nextHeartbeat = (Get-Date).AddSeconds(15)
+        $processExitDrainDeadline = $null
         while (-not ($process.HasExited -and $stdoutDone -and $stderrDone)) {
             if (-not $stdoutDone -and $stdoutTask.IsCompleted) {
                 $line = $stdoutTask.GetAwaiter().GetResult()
@@ -79,6 +80,14 @@ function Invoke-LoggedNativeCommand {
                 $null = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$pendingTasks, 1000)
             } elseif (-not $process.HasExited) {
                 $null = $process.WaitForExit(1000)
+            }
+            if ($process.HasExited) {
+                if ($null -eq $processExitDrainDeadline) {
+                    $processExitDrainDeadline = (Get-Date).AddSeconds(2)
+                } elseif ((Get-Date) -ge $processExitDrainDeadline) {
+                    $writer.WriteLine('INFO: Child exited; a detached descendant retained redirected output, so draining ended after 2 seconds.')
+                    break
+                }
             }
             if ((Get-Date) -ge $nextHeartbeat) {
                 Write-Host ("Дочерний процесс ещё работает (PID {0}); ожидание его завершения..." -f $process.Id) -ForegroundColor DarkGray

@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 . (Join-Path $root 'core\backend_preflight.ps1')
 $testRoot = Join-Path (Join-Path $root 'tmp\tests\native child Ω') ([guid]::NewGuid().ToString('N'))
@@ -24,14 +24,15 @@ switch ($Mode) {
     'wrong-commit' { [Console]::Out.WriteLine('version: 1.1.0-dev (build 1, commit deadbee)') }
     'help-missing' { [Console]::Out.WriteLine('--ctx-size --batch-size') }
     'echo' { [Console]::Out.WriteLine($Value) }
+    'sleep' { Start-Sleep -Seconds 30 }
 }
 '@
 Set-Content -LiteralPath $childPath -Value $source -Encoding UTF8
 $shellPath = (Get-Process -Id $PID -ErrorAction Stop).Path
 if (-not $shellPath) { throw 'Could not resolve current PowerShell executable for native-process tests.' }
-function Invoke-Fixture([string]$Mode, [string]$Value = '') {
+function Invoke-Fixture([string]$Mode, [string]$Value = '', [int]$TimeoutSeconds = 30) {
     Invoke-QwenNativeProcess -Executable $shellPath -Arguments @('-NoLogo','-NoProfile',
-        '-ExecutionPolicy','Bypass','-File',$childPath,$Mode,$Value)
+        '-ExecutionPolicy','Bypass','-File',$childPath,$Mode,$Value) -TimeoutSeconds $TimeoutSeconds
 }
 function Assert-Pf($Condition, [string]$Id, [string]$Message) {
     if (-not $Condition) { throw "$Id failed: $Message" }
@@ -92,7 +93,25 @@ try {
     $marker = Join-Path $testRoot 'argument path Ω with spaces.txt'
     $result = Invoke-Fixture 'echo' $marker
     Assert-Pf ($result.ExitCode -eq 0 -and $result.StdOut.Trim() -ceq $marker) 'PF-11' 'Unicode and spaces survive native argument quoting'
-    Write-Host 'Backend preflight contract self-test PASS (11 scenarios).' -ForegroundColor Green
+
+    $control = Start-Process -FilePath $shellPath -ArgumentList '-NoLogo -NoProfile -Command "Start-Sleep -Seconds 30"' -PassThru -WindowStyle Hidden
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $timeoutError = ''
+        try { $null = Invoke-Fixture 'sleep' '' 1 } catch { $timeoutError = $_.Exception.Message }
+        $timer.Stop()
+        $controlAlive = $null -ne (Get-Process -Id $control.Id -ErrorAction SilentlyContinue)
+        Assert-Pf ($timeoutError -match 'exceeded 1 seconds' -and $timer.Elapsed.TotalSeconds -lt 8 -and $controlAlive) `
+            'PF-12' 'a hung diagnostic child is stopped promptly without touching a control process'
+
+        $afterTimeout = Invoke-Fixture 'stdout' '' 5
+        Assert-Pf ($afterTimeout.ExitCode -eq 0 -and $afterTimeout.StdOut -match 'commit 59b7165') `
+            'PF-13' 'a normal diagnostic call succeeds after timeout cleanup'
+    } finally {
+        try { if (-not $control.HasExited) { $control.Kill(); $null = $control.WaitForExit(5000) } } catch {}
+        $control.Dispose()
+    }
+    Write-Host 'Backend preflight contract self-test PASS (13 scenarios).' -ForegroundColor Green
 } finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force
 }

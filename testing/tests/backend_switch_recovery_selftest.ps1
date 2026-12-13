@@ -21,11 +21,11 @@ function New-SwitchFakeProcess {
     return $process
 }
 function Reset-SwitchState {
-    param([string]$Active='lmstudio',[bool]$Running=$true,[string[]]$Failures=@())
+    param([string]$Active='lmstudio',[bool]$Running=$true,[string[]]$Failures=@(),[bool]$PortBusy=$false)
     $script:SwitchState = [pscustomobject]@{
         Active=$Active; Running=$Running; LiveBackend=$(if($Running){$Active}else{''})
         Process=$(if($Running){New-SwitchFakeProcess -Id 9101 -Backend $Active}else{$null})
-        Failures=@($Failures); PortBusy=$false; StopCalls=0; StartCalls=@(); PreflightCalls=0
+        Failures=@($Failures); PortBusy=$PortBusy; StopCalls=0; StartCalls=@(); PreflightCalls=0
         RestoreCalls=0; ConfigSetCalls=0; TargetChild=$null; TargetChildPid=0; ChildPidPath=(Join-Path $script:FixtureRoot 'target-child.pid')
     }
     Remove-Item -LiteralPath $script:SwitchState.ChildPidPath -Force -ErrorAction SilentlyContinue
@@ -181,8 +181,19 @@ try {
     Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.StartCalls.Count -eq 0) 'Selecting current backend caused a restart.'
 
     # A stop error with the old server still alive verifies it instead of launching a duplicate.
-    $null=Invoke-SwitchExpectFailure 'injected stop error before process exit' @('old-stop')
-    Assert-SwitchTest ($script:SwitchState.Running -and $script:SwitchState.StartCalls.Count -eq 0) 'Rollback launched a duplicate while old server was still alive.'
+    Reset-SwitchState -Failures @('old-stop') -PortBusy:$true
+    $message=''
+    try { Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart; throw 'expected old stop failure did not occur' }
+    catch { $message=$_.Exception.Message }
+    Assert-SwitchTest ($script:SwitchState.Running -and $script:SwitchState.PortBusy -and $script:SwitchState.StartCalls.Count -eq 0 -and $message -match 'previous server remained running and READY') `
+        'Rollback did not recognize the READY old server that still owned the port.'
+
+    Reset-SwitchState -Failures @('old-stop','old-not-ready') -PortBusy:$true
+    $message=''
+    try { Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart; throw 'expected old readiness failure did not occur' }
+    catch { $message=$_.Exception.Message }
+    Assert-SwitchTest ($script:SwitchState.Running -and $script:SwitchState.PortBusy -and $script:SwitchState.StartCalls.Count -eq 0 -and $message -match 'alive but failed readiness/ownership verification') `
+        'Rollback misstated a live non-ready previous server or launched a duplicate.'
 
     # A foreign listener blocks recovery; only the owned target child is stopped.
     $message=Invoke-SwitchExpectFailure 'port 18082 is occupied' @('target-ready','foreign-port')
@@ -190,7 +201,8 @@ try {
 
     # Exercise the real wrapper wait: caller returns while its lightweight child lives.
     $wrapperRoot=Join-Path $script:FixtureRoot 'wrapper'
-    New-Item -ItemType Directory -Force -Path $wrapperRoot | Out-Null
+    $wrapperLogs=Join-Path $wrapperRoot 'logs'
+    New-Item -ItemType Directory -Force -Path $wrapperRoot,$wrapperLogs | Out-Null
     $fixture=Join-Path $wrapperRoot 'wrapper.ps1'; $childPath=Join-Path $wrapperRoot 'child.pid'
     @(
         'param([int]$ContextSize,[int]$Port,[switch]$EnableMtp)',
@@ -200,15 +212,39 @@ try {
         "Write-Output ('Server is READY (wrapper behavior test; ctx={0}; port={1}; mtp={2})' -f `$ContextSize,`$Port,[bool]`$EnableMtp)"
     ) | Set-Content -LiteralPath $fixture -Encoding UTF8
     $timer=[Diagnostics.Stopwatch]::StartNew()
-    $wrapperOutput=& $script:RealStartQwenSwitchTarget -StartParameters @{ContextSize=131072;Port=18082;EnableMtp=$true} -StartupTimeoutSeconds 10 -StartScriptPath $fixture
+    $wrapperOutput=& $script:RealStartQwenSwitchTarget -StartParameters @{ContextSize=131072;Port=18082;EnableMtp=$true} -StartupTimeoutSeconds 10 -StartScriptPath $fixture -LogDirectoryOverride $wrapperLogs
     $timer.Stop()
     $childPid=[int](Get-Content -LiteralPath $childPath -Raw)
     $childProcess=Get-Process -Id $childPid -ErrorAction Stop
     Assert-SwitchTest ($timer.Elapsed.TotalSeconds -lt 5 -and $wrapperOutput -match 'Server is READY.*ctx=131072; port=18082; mtp=True' -and -not $childProcess.HasExited) 'Wrapper did not forward individual launch arguments or waited for its child.'
-    $childProcess.Kill(); $childProcess.WaitForExit(5000); $childProcess.Dispose()
+    $childProcess.Kill(); $null=$childProcess.WaitForExit(5000); $childProcess.Dispose()
     if (Get-Process -Id $childPid -ErrorAction SilentlyContinue) { throw 'Wrapper behavior test did not clean up its child process.' }
 
-    Write-Host 'Backend switch recovery self-test PASS (failure rollback, live profile, wrapper lifecycle).' -ForegroundColor Green
+    $expectedBudget=Get-QwenSwitchWrapperTimeoutSeconds -StartupTimeoutSeconds 5 -DiagnosticTimeoutSeconds 2 `
+        -ReadinessApiTimeoutSeconds 1 -ReadinessPollDelaySeconds 1 -InferenceTimeoutSeconds 3 `
+        -StopTimeoutSeconds 4 -PortReleaseTimeoutSeconds 2 -SafetyMarginSeconds 1
+    Assert-SwitchTest ($expectedBudget -eq 23) 'Wrapper timeout formula omitted a bounded startup stage.'
+    Assert-SwitchTest ((Get-QwenSwitchWrapperTimeoutSeconds -StartupTimeoutSeconds 600) -eq 912) `
+        'The default wrapper budget does not cover preflight, readiness, smoke, cleanup, and margin.'
+
+    $hangFixture=Join-Path $wrapperRoot 'hang.ps1'
+    'Start-Sleep -Seconds 30' | Set-Content -LiteralPath $hangFixture -Encoding UTF8
+    $control=Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoLogo -NoProfile -Command "Start-Sleep -Seconds 30"' -PassThru -WindowStyle Hidden
+    try {
+        $timer=[Diagnostics.Stopwatch]::StartNew(); $timeoutMessage=''
+        try { $null=& $script:RealStartQwenSwitchTarget -StartParameters @{} -StartupTimeoutSeconds 1 `
+            -StartScriptPath $hangFixture -WrapperTimeoutOverrideSeconds 1 -LogDirectoryOverride $wrapperLogs }
+        catch { $timeoutMessage=$_.Exception.Message }
+        $timer.Stop()
+        $controlAlive=$null -ne (Get-Process -Id $control.Id -ErrorAction SilentlyContinue)
+        Assert-SwitchTest ($timeoutMessage -match 'exceeded 1 seconds' -and $timer.Elapsed.TotalSeconds -lt 10 -and $controlAlive) `
+            'A hung startup wrapper was not stopped clearly, or an unrelated process was affected.'
+    } finally {
+        try { if(-not $control.HasExited){$control.Kill();$null=$control.WaitForExit(5000)} } catch {}
+        $control.Dispose()
+    }
+
+    Write-Host 'Backend switch recovery self-test PASS (rollback, timeout budget, wrapper lifecycle).' -ForegroundColor Green
 } finally {
     if ($script:SwitchState.TargetChildPid -gt 0) {
         try { $leftover=Get-Process -Id $script:SwitchState.TargetChildPid -ErrorAction SilentlyContinue; if($leftover){$leftover.Kill();$leftover.WaitForExit()} } catch {}

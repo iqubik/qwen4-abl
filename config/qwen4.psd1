@@ -14,6 +14,7 @@
     ModelDirectory = "%USERPROFILE%\.lmstudio\models\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF"
     Shard1 = "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"
     Shard2 = "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf"
+    UpstreamLora = "%USERPROFILE%\.lmstudio\models\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF\qwen4-35b-a3b-multilingual-fix.gguf"
 
     # Optional. Leave empty for text-only OpenCode coding.
     VisionProjector = "%USERPROFILE%\.lmstudio\models\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF\mmproj-BF16.gguf"

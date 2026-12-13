@@ -1,3 +1,8 @@
+$script:QwenBackendDiagnosticTimeoutSeconds = 30
+$script:QwenStartupApiTimeoutSeconds = 3
+$script:QwenStartupPollDelaySeconds = 3
+$script:QwenStartupInferenceTimeoutSeconds = 120
+
 function ConvertTo-QwenProcessArgument {
     param([AllowEmptyString()][string]$Value)
     if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
@@ -25,7 +30,8 @@ function Invoke-QwenNativeProcess {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Executable,
-        [string[]]$Arguments = @()
+        [string[]]$Arguments = @(),
+        [ValidateRange(1,600)][int]$TimeoutSeconds = $script:QwenBackendDiagnosticTimeoutSeconds
     )
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $Executable
@@ -46,7 +52,20 @@ function Invoke-QwenNativeProcess {
         }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
-        $process.WaitForExit()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $terminated = $false
+            try {
+                $process.Kill()
+                $terminated = $process.WaitForExit(2000)
+            } catch {}
+            try { $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask,$stderrTask), 2000) } catch {}
+            $command = (@($Arguments | ForEach-Object { ConvertTo-QwenProcessArgument -Value ([string]$_) }) -join ' ')
+            $termination = if ($terminated) { 'the owned process was stopped' } else { 'termination could not be confirmed' }
+            throw "Backend diagnostic command '$Executable $command' exceeded $TimeoutSeconds seconds; $termination."
+        }
+        if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask,$stderrTask), 2000)) {
+            throw "Backend diagnostic command '$Executable' exited, but stdout/stderr did not close within 2 seconds."
+        }
         return [pscustomobject]@{
             ExitCode = [int]$process.ExitCode
             StdOut = $stdoutTask.GetAwaiter().GetResult()

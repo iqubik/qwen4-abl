@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId,
     [switch]$ConfirmRunningRestart
@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 
 function Invoke-QwenSwitchPreflight {
     param([string]$TargetBackend, [bool]$EnableMtp)
+    $null = Get-QwenLoraArguments -Config (Get-QwenConfig -BackendId $TargetBackend)
     $args = @{ BackendId = $TargetBackend; Quiet = $true }
     if ($EnableMtp) { $args.EnableMtp = $true }
     $null = & (Join-Path $PSScriptRoot '..\..\testing\smoke\test-backend.ps1') @args
@@ -54,8 +55,32 @@ function Get-QwenSwitchStartParameters {
     return $map
 }
 
+function Get-QwenSwitchWrapperTimeoutSeconds {
+    param(
+        [Parameter(Mandatory)][ValidateRange(1,3600)][int]$StartupTimeoutSeconds,
+        [ValidateRange(1,600)][int]$DiagnosticTimeoutSeconds = $script:QwenBackendDiagnosticTimeoutSeconds,
+        [ValidateRange(1,60)][int]$ReadinessApiTimeoutSeconds = $script:QwenStartupApiTimeoutSeconds,
+        [ValidateRange(1,60)][int]$ReadinessPollDelaySeconds = $script:QwenStartupPollDelaySeconds,
+        [ValidateRange(1,3600)][int]$InferenceTimeoutSeconds = $script:QwenStartupInferenceTimeoutSeconds,
+        [ValidateRange(0,600)][int]$StopTimeoutSeconds = $script:QwenLifecycleStopTimeoutSeconds,
+        [ValidateRange(0,600)][int]$PortReleaseTimeoutSeconds = $script:QwenLifecyclePortReleaseTimeoutSeconds,
+        [ValidateRange(0,300)][int]$SafetyMarginSeconds = 30
+    )
+    # Budget both preflight commands, the final readiness poll (sleep plus 3 API calls),
+    # inference smoke, possible cleanup, and a small process/logging margin.
+    return ($StartupTimeoutSeconds + 2 * $DiagnosticTimeoutSeconds +
+        $ReadinessPollDelaySeconds + 3 * $ReadinessApiTimeoutSeconds +
+        $InferenceTimeoutSeconds + $StopTimeoutSeconds + $PortReleaseTimeoutSeconds + $SafetyMarginSeconds)
+}
+
 function Start-QwenSwitchTarget {
-    param([System.Collections.IDictionary]$StartParameters, [int]$StartupTimeoutSeconds, [string]$StartScriptPath = '')
+    param(
+        [System.Collections.IDictionary]$StartParameters,
+        [int]$StartupTimeoutSeconds,
+        [string]$StartScriptPath = '',
+        [ValidateRange(0,3600)][int]$WrapperTimeoutOverrideSeconds = 0,
+        [string]$LogDirectoryOverride = ''
+    )
     $startScript = if ($StartScriptPath) { $StartScriptPath } else { Join-Path $PSScriptRoot 'start-qwen4-abliterated.ps1' }
     $args = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$startScript,'-StopOnStartupFailure')
     foreach ($name in $StartParameters.Keys) {
@@ -69,26 +94,75 @@ function Start-QwenSwitchTarget {
     $shell = (Get-Process -Id $PID -ErrorAction Stop).Path
     $argLine = (@($args | ForEach-Object { ConvertTo-QwenProcessArgument ([string]$_) }) -join ' ')
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-    $logRoot = Join-Path $script:Qwen4ProjectRoot 'data\logs'
+    $logRoot = if ($LogDirectoryOverride) { $LogDirectoryOverride } else { Join-Path $script:Qwen4ProjectRoot 'data\logs' }
+    New-Item -ItemType Directory -Force -Path $logRoot | Out-Null
     $outLog = Join-Path $logRoot "backend-switch-$stamp.out.log"
     $errLog = Join-Path $logRoot "backend-switch-$stamp.err.log"
-    $child = Start-Process -FilePath $shell -ArgumentList $argLine -WorkingDirectory $script:Qwen4ProjectRoot `
-        -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($outLog, '', $utf8)
+    [IO.File]::WriteAllText($errLog, '', $utf8)
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $shell
+    $startInfo.Arguments = $argLine
+    $startInfo.WorkingDirectory = $script:Qwen4ProjectRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = $utf8
+    $startInfo.StandardErrorEncoding = $utf8
+    $child = New-Object System.Diagnostics.Process
+    $child.StartInfo = $startInfo
+    $processStarted = $false
+    $timedOut = $false
     try {
-        $timeoutMs = ($StartupTimeoutSeconds + 60) * 1000
-        if (-not $child.WaitForExit($timeoutMs)) {
-            try { $child.Kill() } catch {}
-            $null = $child.WaitForExit(10000)
-            throw "Startup wrapper exceeded $([int]($timeoutMs / 1000)) seconds; wrapper PID $($child.Id) stopped."
+        $wrapperTimeoutSeconds = if ($WrapperTimeoutOverrideSeconds -gt 0) {
+            $WrapperTimeoutOverrideSeconds
+        } else {
+            Get-QwenSwitchWrapperTimeoutSeconds -StartupTimeoutSeconds $StartupTimeoutSeconds
         }
-        $child.Refresh()
-        $stdout = if (Test-Path -LiteralPath $outLog) { Get-Content -LiteralPath $outLog -Raw } else { '' }
-        $stderr = if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog -Raw } else { '' }
-        if ($child.ExitCode -ne 0 -or $stdout -notmatch 'Server is READY') {
-            throw "Startup wrapper exited $($child.ExitCode). stdout: $($stdout.Trim()) stderr: $($stderr.Trim())"
+        $timeoutMs = $wrapperTimeoutSeconds * 1000
+        if (-not $child.Start()) { throw "Could not start backend launcher process '$shell'." }
+        $processStarted = $true
+        $stdoutTask = $child.StandardOutput.ReadToEndAsync()
+        $stderrTask = $child.StandardError.ReadToEndAsync()
+        if (-not $child.WaitForExit($timeoutMs)) {
+            $timedOut = $true
+            $terminated = $false
+            try { $child.Kill(); $terminated = $child.WaitForExit(2000) } catch {}
+            try { $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask,$stderrTask), 2000) } catch {}
+            $stdout = ''
+            $stderr = ''
+            if ($stdoutTask.IsCompleted) { try { $stdout = [string]$stdoutTask.GetAwaiter().GetResult() } catch {} }
+            if ($stderrTask.IsCompleted) { try { $stderr = [string]$stderrTask.GetAwaiter().GetResult() } catch {} }
+            [IO.File]::WriteAllText($outLog, $stdout, $utf8)
+            [IO.File]::WriteAllText($errLog, $stderr, $utf8)
+            $termination = if ($terminated) { 'the owned launcher process was stopped' } else { 'termination could not be confirmed' }
+            throw "Startup wrapper exceeded $wrapperTimeoutSeconds seconds; PID $($child.Id); $termination."
+        }
+        if (-not [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask,$stderrTask), 2000)) {
+            throw "Startup wrapper PID $($child.Id) exited, but stdout/stderr did not close within 2 seconds."
+        }
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        [IO.File]::WriteAllText($outLog, $stdout, $utf8)
+        [IO.File]::WriteAllText($errLog, $stderr, $utf8)
+        $exitCode = [int]$child.ExitCode
+        if ($exitCode -ne 0 -or $stdout -notmatch 'Server is READY') {
+            throw "Startup wrapper exited $exitCode. stdout: $($stdout.Trim()) stderr: $($stderr.Trim())"
         }
         return $stdout.Trim()
-    } finally { $child.Dispose() }
+    } finally {
+        if ($processStarted) {
+            try {
+                if (-not $child.HasExited) {
+                    $child.Kill()
+                    if (-not $timedOut) { $null = $child.WaitForExit(10000) }
+                }
+            } catch {}
+        }
+        $child.Dispose()
+    }
 }
 
 function Confirm-QwenSwitchServerReady {
@@ -212,9 +286,6 @@ function Invoke-QwenBackendSwitch {
         $previousServerDetail = 'the server was stopped before this operation'
         if ($wasRunning -and $configRestored -and $targetCleanupOk) {
             try {
-                if (Test-QwenPortListening -Port $oldPort) {
-                    throw "port $oldPort is occupied; no process was terminated"
-                }
                 $previousCurrent = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort -RecoverListener
                 if ($previousCurrent.Process -and -not $previousCurrent.Process.HasExited) {
                     $previousServerReady = Confirm-QwenSwitchServerReady -Config $previous -Paths $previousPaths -Port $oldPort -Context $oldContext
@@ -223,6 +294,9 @@ function Invoke-QwenBackendSwitch {
                     $previousServerDetail = 'previous server remained running and READY'
                 } else {
                     if ($previousCurrent.Process) { $previousCurrent.Process.Dispose() }
+                    if (Test-QwenPortListening -Port $oldPort) {
+                        throw "port $oldPort is occupied by a process that is not the previous managed server; no process was terminated"
+                    }
                     $started = Start-QwenSwitchTarget -StartParameters $startParameters -StartupTimeoutSeconds ([int]$previous.StartupTimeoutSeconds)
                     $previousServerReady = Confirm-QwenSwitchServerReady -Config $previous -Paths $previousPaths -Port $oldPort -Context $oldContext
                     if (-not $previousServerReady) { throw 'previous backend start returned without passing readiness/ownership verification' }

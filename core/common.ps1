@@ -99,6 +99,24 @@ function Resolve-QwenPath {
     return [IO.Path]::GetFullPath($expanded)
 }
 
+function Get-QwenLoraArguments {
+    param([hashtable]$Config)
+
+    if ($Config.BackendId -ne 'upstream' -or -not $Config['UpstreamLora']) { return }
+    $adapter = Resolve-QwenPath $Config['UpstreamLora']
+    if (-not (Test-Path -LiteralPath $adapter -PathType Leaf)) {
+        throw "Configured Upstream LoRA file not found: $adapter"
+    }
+    $presets = Get-Content -LiteralPath (Join-Path $script:Qwen4ProjectRoot 'config/lora-sampling.json') -Raw | ConvertFrom-Json
+    # --lora uses scale 1.0.
+    '--lora', ('"{0}"' -f $adapter)
+    foreach ($setting in $presets.thinking.PSObject.Properties) {
+        if ($setting.Name -eq 'temperature') { '--temp' }
+        else { '--' + $setting.Name.Replace('_', '-') }
+        ([IFormattable]$setting.Value).ToString($null, [Globalization.CultureInfo]::InvariantCulture)
+    }
+}
+
 function Get-QwenPaths {
     param([hashtable]$Config)
 
@@ -200,6 +218,92 @@ function Get-QwenProcessById {
     }
 }
 
+function Split-QwenWindowsCommandLine {
+    param([AllowEmptyString()][string]$CommandLine)
+
+    # Microsoft C/C++ argv rules: space/tab delimit arguments; backslashes only
+    # escape quotes. Reject malformed or noncanonical argv[0] rather than guess.
+    if ([string]::IsNullOrWhiteSpace($CommandLine) -or $CommandLine -match '[\x00-\x08\x0A-\x1F\x7F]') {
+        throw 'Missing or invalid Windows command line.'
+    }
+    $program = [regex]::Match($CommandLine, '^(?:"[^"]+"|[^" \t]+)(?=[ \t]|$)')
+    if (-not $program.Success -or [string]::IsNullOrWhiteSpace($program.Value.Trim('"'))) { throw 'Ambiguous Windows program name.' }
+    $tokens = New-Object 'System.Collections.Generic.List[string]'
+    $tokens.Add($program.Value.Trim('"'))
+    $i = $program.Length
+    while ($i -lt $CommandLine.Length) {
+        while ($i -lt $CommandLine.Length -and ($CommandLine[$i] -eq ' ' -or $CommandLine[$i] -eq "`t")) { $i++ }
+        if ($i -ge $CommandLine.Length) { break }
+        $value = New-Object System.Text.StringBuilder
+        $quoted = $false
+        while ($i -lt $CommandLine.Length) {
+            $ch = $CommandLine[$i]
+            if (-not $quoted -and ($ch -eq ' ' -or $ch -eq "`t")) { break }
+            $slashes = 0
+            while ($i -lt $CommandLine.Length -and $CommandLine[$i] -eq '\') { $slashes++; $i++ }
+            if ($i -lt $CommandLine.Length -and $CommandLine[$i] -eq '"') {
+                [void]$value.Append([char]'\', [int][Math]::Floor($slashes / 2))
+                if (($slashes % 2) -eq 1) {
+                    [void]$value.Append('"')
+                } else {
+                    # Reject adjacent structural quotes inside a quoted argument:
+                    # different Windows runtime parsers can disagree on this form.
+                    if ($quoted -and $i + 1 -lt $CommandLine.Length -and $CommandLine[$i + 1] -eq '"') {
+                        throw 'Ambiguous adjacent Windows quotes.'
+                    }
+                    $quoted = -not $quoted
+                }
+                $i++
+                continue
+            }
+            [void]$value.Append([char]'\', $slashes)
+            if ($i -ge $CommandLine.Length) { break }
+            if (-not $quoted -and ($CommandLine[$i] -eq ' ' -or $CommandLine[$i] -eq "`t")) { break }
+            [void]$value.Append($CommandLine[$i]); $i++
+        }
+        if ($quoted) { throw 'Unterminated Windows argument.' }
+        $tokens.Add($value.ToString())
+    }
+    return $tokens.ToArray()
+}
+
+function Get-QwenLaunchIdentity {
+    param([AllowEmptyString()][string]$CommandLine)
+
+    try { $tokens = @(Split-QwenWindowsCommandLine -CommandLine $CommandLine) }
+    catch { return $null }
+
+    # Ownership is only claimed for the argument grammar of our launcher.
+    # Unknown options/arity and duplicate identity options fail closed. In
+    # particular, an option-looking value cannot become another option.
+    $valueOptions = @('--model','-m','--port','--alias','--host','--fit','--fit-target',
+        '--load-mode','--lazy-mode','--ctx-size','--cache-type-k','--cache-type-v',
+        '--flash-attn','--batch-size','--ubatch-size','--threads','--threads-batch',
+        '--parallel','--api-key-file','--lora','--mmproj','--spec-type','--spec-draft-n-max',
+        '--temp','--top-p','--top-k','--min-p','--presence-penalty','--repeat-penalty')
+    $switchOptions = @('--no-webui','--jinja','--no-mmproj-offload','--verbose')
+    $model = $null
+    $port = $null
+    for ($i = 1; $i -lt $tokens.Count; $i++) {
+        $option = $tokens[$i]
+        if ($option -cin $switchOptions) { continue }
+        if ($option -cnotin $valueOptions -or $i + 1 -ge $tokens.Count) { return $null }
+        $value = $tokens[++$i]
+        if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith('-')) { return $null }
+        if ($option -cin @('--model','-m')) {
+            if ($null -ne $model) { return $null }
+            $model = $value
+        } elseif ($option -ceq '--port') {
+            if ($null -ne $port -or $value -cnotmatch '^[0-9]{1,5}$') { return $null }
+            $number = 0
+            if (-not [int]::TryParse($value, [ref]$number) -or $number -lt 1 -or $number -gt 65535) { return $null }
+            $port = $number
+        }
+    }
+    if ($null -eq $model) { return $null }
+    return [pscustomobject]@{ Model = $model; Port = $port }
+}
+
 function Test-QwenManagedProcess {
     param(
         $ProcessInfo,
@@ -208,18 +312,28 @@ function Test-QwenManagedProcess {
     )
 
     if (-not $ProcessInfo) { return $false }
-    $expectedServer = [IO.Path]::GetFullPath($ServerPath)
-    $actualServer = [string]$ProcessInfo.ExecutablePath
-    if ([string]::IsNullOrWhiteSpace($actualServer)) { return $false }
-
-    if (-not [string]::Equals(
-        [IO.Path]::GetFullPath($actualServer),
-        $expectedServer,
-        [StringComparison]::OrdinalIgnoreCase
-    )) { return $false }
-
-    $cmd = [string]$ProcessInfo.CommandLine
-    return ($cmd.IndexOf($Shard1Path, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+    try {
+        $identity = Get-QwenLaunchIdentity -CommandLine ([string]$ProcessInfo.CommandLine)
+        if (-not $identity) { return $false }
+        $actualModel = $identity.Model
+        $actualServer = [string]$ProcessInfo.ExecutablePath
+        foreach ($actualPath in @($actualServer,$actualModel)) {
+            if ([string]::IsNullOrWhiteSpace($actualPath) -or $actualPath.Contains('"')) { return $false }
+            $pathRoot = [IO.Path]::GetPathRoot($actualPath)
+            if (-not $pathRoot -or $pathRoot.Length -lt 3 -or -not ($pathRoot.EndsWith('\') -or $pathRoot.EndsWith('/'))) { return $false }
+        }
+        return [string]::Equals(
+            [IO.Path]::GetFullPath($actualServer),
+            [IO.Path]::GetFullPath($ServerPath),
+            [StringComparison]::OrdinalIgnoreCase
+        ) -and [string]::Equals(
+            [IO.Path]::GetFullPath($actualModel),
+            [IO.Path]::GetFullPath($Shard1Path),
+            [StringComparison]::OrdinalIgnoreCase
+        )
+    } catch {
+        return $false
+    }
 }
 
 function Get-QwenBackendNameForProcess {

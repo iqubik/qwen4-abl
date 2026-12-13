@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\core\common.ps1')
 . (Join-Path $PSScriptRoot '..\..\core\backend_preflight.ps1')
 
