@@ -225,12 +225,19 @@ class TelemetryAuditTest(unittest.TestCase):
         self.assertTrue(evidence['lines']['errors'])
 
     def test_memory_critical_actually_stops_owned_process(self):
-        proc=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],stdin=subprocess.DEVNULL,
+        ready=Path(self.tmp.name)/'owned-child.ready'
+        child="import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(60)"
+        proc=subprocess.Popen([sys.executable,'-c',child,str(ready)],stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name=='nt' else 0,
                               start_new_session=os.name!='nt')
         self.addCleanup(lambda: proc.wait(timeout=5))
         self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        deadline=time.monotonic()+5
+        while not ready.exists() and proc.poll() is None and time.monotonic()<deadline:
+            time.sleep(.02)
+        self.assertTrue(ready.exists(),f'owned child failed to become ready (exit code {proc.poll()})')
+        self.assertIsNone(proc.poll(),'owned child exited before the memory guard test began')
         server=OwnedServer(Mock(spec=Host),Profile(),'unused',Path(self.tmp.name)/'critical-stop')
         server.proc=proc
         t=Telemetry(self.host,Path(self.tmp.name)/'critical-stop.jsonl',lambda:proc,server.abort,
