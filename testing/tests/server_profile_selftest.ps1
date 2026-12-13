@@ -6,6 +6,10 @@ function Assert-Equal($Actual, $Expected, [string]$Label) {
 }
 $cmd = '"C:\Program Files\llama-server.exe" --model "C:\models\fake --batch-size 999\model.gguf" --alias qwen4-abliterated-ud-iq4-xs --host 127.0.0.1 --port 18082 --ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --fit on --fit-target 1024 --flash-attn on --load-mode mmap --lazy-mode on --batch-size 2048 --ubatch-size 1024 --threads 6 --parallel 1 --api-key "secret --batch-size 777" --api-key-file "C:\private\secret.txt"'
 $p = Get-QwenLaunchProfile -CommandLine $cmd
+Assert-Equal $p.LoraEnabled $false 'no adapter'
+$adapterProfile = Get-QwenLaunchProfile -CommandLine ($cmd + ' --lora "C:\private\test adapter.gguf"')
+Assert-Equal $adapterProfile.LoraEnabled $true 'LoRA enabled'
+if (($adapterProfile | ConvertTo-Json) -match 'private') { throw 'Adapter path leaked.' }
 Assert-Equal $p.CommandLineAvailable $true 'available'
 Assert-Equal $p.Context '131072' 'context'
 Assert-Equal $p.Batch '2048' 'batch'

@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 . (Join-Path $projectRoot 'management\server\switch-qwen-backend.ps1') -BackendId upstream -ConfirmRunningRestart
 $script:RealStartQwenSwitchTarget = (Get-Command Start-QwenSwitchTarget).ScriptBlock
@@ -36,6 +36,7 @@ function Get-QwenConfig {
     $id=if($BackendId){$BackendId}else{$script:SwitchState.Active}
     if ($script:SwitchState.Active -eq 'invalid') { throw 'injected invalid config' }
     return [ordered]@{
+        VisionProjector=$(if ('missing-vision' -in $script:SwitchState.Failures) { Join-Path $script:FixtureRoot 'missing.gguf' })
         BackendId=$id; BackendName=$(if($id -eq 'lmstudio'){'LM Studio'}else{'Upstream llama.cpp'})
         BackendDirectory=(Join-Path $script:FixtureRoot $id); CudaVendorDirectory=(Join-Path $script:FixtureRoot $id)
         ModelDirectory=(Join-Path $script:FixtureRoot $id); Shard1='model-00001-of-00002.gguf'; Shard2='model-00002-of-00002.gguf'
@@ -136,6 +137,10 @@ function Invoke-SwitchExpectFailure {
 }
 
 try {
+    Reset-SwitchState -Failures @('missing-vision')
+    try { Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart; throw 'Missing projector accepted' }
+    catch { if ($_.Exception.Message -notmatch 'vision projector not found') { throw } }
+    Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.ConfigSetCalls -eq 0) 'Missing projector disrupted server'
     # Successful switch preserves supported live overrides, including MTP.
     Reset-SwitchState
     Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart
@@ -226,6 +231,8 @@ try {
     Assert-SwitchTest ($expectedBudget -eq 23) 'Wrapper timeout formula omitted a bounded startup stage.'
     Assert-SwitchTest ((Get-QwenSwitchWrapperTimeoutSeconds -StartupTimeoutSeconds 600) -eq 912) `
         'The default wrapper budget does not cover preflight, readiness, smoke, cleanup, and margin.'
+
+    Assert-SwitchTest ((Get-QwenSwitchWrapperTimeoutSeconds -StartupTimeoutSeconds 600 -RestartWithFailureCleanup) -eq 1002) 'Matrix must budget both stop operations.'
 
     $hangFixture=Join-Path $wrapperRoot 'hang.ps1'
     'Start-Sleep -Seconds 30' | Set-Content -LiteralPath $hangFixture -Encoding UTF8

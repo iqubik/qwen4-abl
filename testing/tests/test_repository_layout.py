@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class RepositoryLayoutTest(unittest.TestCase):
     def test_root_contains_documentation_launchers_and_ignore_file(self):
-        expected_files = {'README.md', '.gitignore', 'qwen4-menu.bat', 'testgate.bat', 'LICENSE', '.gitattributes'}
+        expected_files = {'README.md', '.gitignore', 'qwen4-menu.bat', 'testgate.bat', 'LICENSE',
+                          '.gitattributes', '.editorconfig'}
         # Generated transfer exports live in the root and are ignored by Git.
         generated_export = re.compile(r'(?:diff|source_\d{8}-\d{6}(?:_\d{2})?)\.zip')
         export_metadata = {'SOURCE_MANIFEST.json', 'SOURCE_TREE_INDEX.txt'}
@@ -20,7 +21,8 @@ class RepositoryLayoutTest(unittest.TestCase):
             and p.name not in export_metadata
             and not generated_export.fullmatch(p.name)
         }
-        self.assertEqual(actual_files, expected_files)
+        # Local agent guidance is optional in a source-only checkout.
+        self.assertEqual(actual_files - {'AGENTS.md'}, expected_files)
 
     def test_embedded_python_runtime_is_committed_and_system_python_is_not_resolved(self):
         self.assertTrue((ROOT / 'core' / 'python313' / 'python.exe').is_file())

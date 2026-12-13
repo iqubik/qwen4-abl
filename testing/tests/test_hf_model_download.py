@@ -343,6 +343,44 @@ class HFModelDownloadTests(unittest.TestCase):
         self.assertEqual(calls[0][1:3], ["-I", "-B"])
         self.assertEqual(Path(calls[0][3]), self.cli_script)
 
+    def test_current_installs_enabled_extras_and_repairs_only_missing_files(self):
+        import hashlib
+        self.make_managed_venv()
+        config = self.config.read_text(encoding="utf-8").split("}")[0]
+        extras = {key: (repo, name, 4, hashlib.sha256(b"good").hexdigest())
+                  for key, (repo, name, _, _) in hf_model.EXTRAS.items()}
+        for key, (_, name, _, _) in extras.items():
+            config += f' {key} = "{self.target / name}"\n'
+        self.config.write_text(config + ' ActiveBackend = "upstream"\n}', encoding="utf-8")
+        calls = []
+        def fake(repo, patterns, *, local_dir, **kwargs):
+            calls.append((repo, patterns))
+            for pattern in patterns:
+                dest = local_dir / pattern
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"good")
+            return subprocess.CompletedProcess([], 0, stdout="")
+        with patch.object(hf_model, "EXTRAS", extras), patch.object(
+                hf_model, "EXPECTED_SIZES", {"shard1":4, "shard2":4}), patch.object(
+                hf_model, "_run_hf", side_effect=fake):
+            result = hf_model.download_current(execute=True)
+            self.assertEqual(len(result["extras"]), 2)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(hf_model.download_current(execute=True)["status"], "already_present")
+            self.assertEqual(len(calls), 2)
+            with patch.object(hf_model, "hf_venv", return_value=self.root / "absent"):
+                self.assertEqual(hf_model.inspect_installation()["model"]["state"], "installed")
+            adapter = Path(result["extras"][1])
+            adapter.unlink()
+            with patch.object(hf_model, "hf_venv", return_value=self.root / "absent"):
+                self.assertEqual(hf_model.inspect_installation()["model"]["state"], "partial_or_invalid")
+            hf_model.download_current(execute=True)
+            self.assertEqual(calls[2:], [(extras["UpstreamLora"][0], [adapter.name])])
+            adapter.write_bytes(b"oops")
+            with self.assertRaises(hf_model.DownloadError): hf_model.download_current(execute=True)
+            self.config.write_text(config + ' ActiveBackend = "lmstudio"\n}', encoding="utf-8")
+            self.assertEqual(hf_model.download_current(execute=True)["status"], "already_present")
+
     def test_current_download_stages_then_flattens_exact_pair(self):
         self.make_managed_venv()
         def fake(args, **kwargs):

@@ -17,6 +17,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\core\common.ps1')
+. (Join-Path $PSScriptRoot '..\core\lifecycle.ps1')
+. (Join-Path $PSScriptRoot '..\core\backend_preflight.ps1')
 
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
@@ -63,6 +65,7 @@ $summaryCsv = Join-Path $runDir 'summary.csv'
 $summaryJson = Join-Path $runDir 'summary.json'
 $script:TelemetryRows = New-Object System.Collections.ArrayList
 $script:RequestTimedOut = $false
+$script:LaunchStateUnknown = $false
 $script:RequestStarted = $false
 $script:RequestCompleted = $false
 $script:CandidateStarted = $false
@@ -180,22 +183,27 @@ function Get-QwenSlotContext {
 
 function Test-QwenSlotBusy {
     try {
-        $slots = @(Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 10)
-        $hasState = $false
+        # Invoke-RestMethod may return the entire JSON array as one pipeline item.
+        $response = Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 10
+        $slots = @($response)
+        $unknown = $slots.Count -eq 0
         foreach ($slot in $slots) {
-            if ($slot.PSObject.Properties.Name -contains 'is_processing') {
-                $hasState = $true
-                $stateValue = $slot.is_processing
-                if ($stateValue -is [string]) {
-                    $isBusy = $stateValue -match '^(?i:true|1|yes)$'
-                } else {
-                    $isBusy = [bool]$stateValue
-                }
-                if ($isBusy) { return $true }
+            if ($null -eq $slot -or -not $slot.PSObject.Properties['is_processing']) {
+                $unknown = $true
+                continue
+            }
+            $state = $slot.is_processing
+            if ($state -is [bool]) {
+                if ($state) { return $true }
+            } else {
+                # Retain legacy busy signals, but only JSON false proves idle.
+                if ($state -is [string] -and $state -match '^(true|1|yes)$') { return $true }
+                if ($state -isnot [string] -and [bool]$state) { return $true }
+                $unknown = $true
             }
         }
-        if ($hasState) { return $false }
-    } catch {}
+        if (-not $unknown) { return $false }
+    } catch { return $null }
     return $null
 }
 
@@ -353,19 +361,20 @@ function Start-QwenProfile {
     $child = Start-Process -FilePath $hostExe -ArgumentList $argLine -PassThru `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden
 
-    $startupTimeout = [int]$config.StartupTimeoutSeconds
-    $launcherDeadline = (Get-Date).AddSeconds($startupTimeout + 30)
-    $launcherExited = $false
-    while ((Get-Date) -lt $launcherDeadline) {
-        $child.Refresh()
-        if ($child.HasExited) { $launcherExited = $true; break }
-        Start-Sleep -Seconds 1
+    # Until the launcher has exited, a second -Restart could race the first.
+    $script:LaunchStateUnknown = $true
+    try {
+        $null = $child.Handle
+        $startupTimeout = [int]$config.StartupTimeoutSeconds
+        $wrapperTimeout = Get-QwenSwitchWrapperTimeoutSeconds -StartupTimeoutSeconds $startupTimeout
+        if (-not $child.WaitForExit($wrapperTimeout * 1000)) {
+            throw "Launcher PowerShell PID $($child.Id) did not exit within $($wrapperTimeout) seconds. Inspect '$stdout' and '$stderr' before retrying."
+        }
+        $launcherExitCode = $child.ExitCode
+        $script:LaunchStateUnknown = $false
+    } finally {
+        $child.Dispose()
     }
-    if (-not $launcherExited) {
-        throw "Launcher PowerShell PID $($child.Id) did not exit within $($startupTimeout + 30) seconds. The server may already be running; inspect '$stdout' and '$stderr' before retrying."
-    }
-    $launcherExitCode = $child.ExitCode
-    $child.Dispose()
     if ($launcherExitCode -ne 0) {
         $tail = @()
         if (Test-Path -LiteralPath $stderr) { $tail += Get-Content -LiteralPath $stderr -Tail 40 }
@@ -708,38 +717,42 @@ try {
     try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-failed' } catch {}
 }
 
-# Restore the known Q8_0 serving profile by default. Never restart after a client-side timeout
-# or while the server reports an active slot: preserve the live process for diagnosis instead.
-$shouldRestore = ((-not $KeepExperimentalServer) -or ($runStatus -ne 'PASS')) -and (-not $script:RequestTimedOut)
-if ($script:RequestStarted -and $script:RequestCompleted) {
-    $stillBusy = Test-QwenSlotBusy
-    if ($stillBusy -eq $true) {
-        $shouldRestore = $false
-        Write-RunLog 'Server still reports an active slot after the client request ended; skipping automatic rollback to avoid interrupting inference.' 'WARN'
+function Invoke-QwenProfileRollback {
+    if ($script:LaunchStateUnknown) {
+        $script:RollbackStatus = 'SKIPPED_LAUNCH_STATE_UNKNOWN'
+        Write-RunLog 'Launcher exit not confirmed. Automatic rollback skipped to avoid a second restart.' 'WARN'
+        return
     }
-} elseif ($script:RequestStarted -and -not $script:RequestCompleted) {
-    $shouldRestore = $false
-}
+    if ($KeepExperimentalServer -and $runStatus -eq 'PASS') {
+        $script:RollbackStatus = 'KEPT_EXPERIMENTAL_SERVER'
+        Write-RunLog 'KeepExperimentalServer was selected; Q4_0 remains active.' 'WARN'
+        return
+    }
+    if ($script:RequestTimedOut -or ($script:RequestStarted -and -not $script:RequestCompleted)) {
+        $script:RollbackStatus = 'SKIPPED_POSSIBLY_ACTIVE_REQUEST'
+        Write-RunLog 'Automatic rollback skipped because the request may still be active. Inspect server status/logs before restarting.' 'WARN'
+        return
+    }
 
-if ($shouldRestore) {
+    # Check immediately before every automatic restart, even after a pre-request failure.
+    $busy = Test-QwenSlotBusy
+    if ($busy -isnot [bool] -or $busy) {
+        $script:RollbackStatus = if ($busy -eq $true) { 'SKIPPED_BUSY_SLOT' } else { 'SKIPPED_SLOT_STATE_UNKNOWN' }
+        Write-RunLog "Automatic rollback skipped ($script:RollbackStatus). Cannot confirm all slots idle. Check /slots before restarting." 'WARN'
+        return
+    }
     try {
         $rollback = Start-QwenProfile -Label 'rollback-q8_0' -ProfileCacheK 'q8_0' -ProfileCacheV 'q8_0'
         $script:RollbackStatus = 'RESTORED_Q8_0'
         $script:RollbackLogCopy = Copy-QwenServerLogs -Label 'rollback-q8_0'
         Write-RunLog "Restored baseline Q8_0 server at context $ContextSize (PID $($rollback.PID))." 'PASS'
     } catch {
-        $script:RollbackStatus = 'ROLLBACK_FAILED'
+        $script:RollbackStatus = if ($script:LaunchStateUnknown) { 'ROLLBACK_LAUNCH_STATE_UNKNOWN' } else { 'ROLLBACK_FAILED' }
         Write-RunLog "Could not restore Q8_0 automatically: $($_.Exception.Message)" 'ERROR'
     }
-} elseif ($KeepExperimentalServer -and $runStatus -eq 'PASS') {
-    $script:RollbackStatus = 'KEPT_EXPERIMENTAL_SERVER'
-    Write-RunLog 'KeepExperimentalServer was selected; Q4_0 remains active.' 'WARN'
-} elseif ($script:RequestTimedOut -or ($script:RequestStarted -and -not $script:RequestCompleted)) {
-    $script:RollbackStatus = 'SKIPPED_POSSIBLY_ACTIVE_REQUEST'
-    Write-RunLog 'Automatic rollback skipped because the request may still be active. Inspect server status/logs before restarting.' 'WARN'
-} else {
-    $script:RollbackStatus = 'SKIPPED'
 }
+
+Invoke-QwenProfileRollback
 
 $peaks = Get-QwenTelemetryPeaks
 $finalSample = @($script:TelemetryRows | Where-Object { $_.Stage -eq 'after-inference' } | Select-Object -Last 1)[0]

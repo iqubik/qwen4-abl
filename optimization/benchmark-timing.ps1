@@ -1,4 +1,4 @@
-function ConvertFrom-QwenTimingLine {
+﻿function ConvertFrom-QwenTimingLine {
     param([string]$Line)
     if ([string]::IsNullOrWhiteSpace($Line)) { return $null }
     $pattern = '(?:prompt eval time|eval time)\s*=\s*(?<ms>[0-9]+(?:\.[0-9]+)?)\s*ms\s*/\s*(?<tokens>[0-9]+)\s*tokens\s*\(\s*(?<mspt>[0-9]+(?:\.[0-9]+)?)\s*ms per token,\s*(?<tps>[0-9]+(?:\.[0-9]+)?)\s*tokens per second'

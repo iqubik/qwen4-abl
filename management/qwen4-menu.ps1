@@ -422,7 +422,8 @@ function New-QwenProcessSnapshot {
         [AllowEmptyCollection()][object[]]$ServerProcesses = @(),
         [bool]$ProcessScanAvailable
     )
-    $all = @($ProcessRecords)
+    $all = @($ProcessRecords | Where-Object { $_ -and $_.PSObject.Properties['CommandLine'] })
+    if ($all.Count -ne $ProcessRecords.Count) { $ProcessScanAvailable = $false }
     $matrix = @($all | Where-Object { [string]$_.CommandLine -match '(?i)run-qwen4-matrix\.ps1' })
     $optimizer = @($all | Where-Object { [string]$_.CommandLine -match '(?i)optimize-qwen4\.ps1' })
     $benchmark = @($all | Where-Object { [string]$_.CommandLine -match '(?i)benchmark-qwen4\.ps1' })
@@ -434,7 +435,12 @@ function New-QwenProcessSnapshot {
     $backendSwitch = @($all | Where-Object { [string]$_.CommandLine -match '(?i)switch-qwen-backend\.ps1' })
     $backendInstall = @($all | Where-Object { [string]$_.CommandLine -match '(?i)install-upstream\.ps1' })
     $llama = @($ServerProcesses)
-    $llamaInfo = @($all | Where-Object { $_.Name -ieq 'llama-server.exe' })
+    $llamaInfo = @($all | Where-Object { $_.Name -ieq 'llama-server.exe' -and $_.PSObject.Properties['ProcessId'] })
+    foreach ($server in $llama) {
+        if (-not ($llamaInfo | Where-Object { $_.ProcessId -eq $server.Id -and -not [string]::IsNullOrWhiteSpace($_.CommandLine) })) {
+            $ProcessScanAvailable = $false
+        }
+    }
     [pscustomobject]@{
         Matrix = $matrix; Optimizer = $optimizer; Benchmark = $benchmark; Starter = $starter; ApiTest = $apiTest
         MockServer = $mockServer; V3Live = $v3Live; BackendSwitch = $backendSwitch; BackendInstall = $backendInstall
@@ -1320,6 +1326,7 @@ function Show-HFManagerStatus {
     if ($project.PSObject.Properties['error'] -and $project.error) { Write-Host ('    Причина: ' + $project.error) -ForegroundColor Yellow }
 
     Write-Host ('  Модель: {0}' -f $model.state) -ForegroundColor $(if ($model.state -eq 'installed') {'Green'} else {'Yellow'})
+    if ($model.state -eq 'config_error') { Write-Host $model.error -ForegroundColor Red }
     if ($model.target) { Write-Host ('    Каталог LM Studio: ' + $model.target) -ForegroundColor DarkGray }
     foreach ($file in $model.files) {
         $actual = if ($null -eq $file.actual_bytes) {'нет файла'} else { '{0:N2} GiB' -f ($file.actual_bytes / 1GB) }
@@ -1428,16 +1435,16 @@ function Invoke-HFDownloadMenu {
     if ($selected.Id -eq 'download-current') {
         $hfArgs = @('download-current','--dry-run','--max-workers','2')
         Write-Host ''
-        Write-Host ('  Репозиторий: ' + 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF') -ForegroundColor DarkGray
+        if ($status.model.state -eq 'config_error') { throw $status.model.error }
         Write-Host ('  Целевой каталог: ' + $status.model.target) -ForegroundColor DarkGray
-        Write-Host '  Загружаются два shard из UD-IQ4_XS; после проверки размеров они размещаются непосредственно в ModelDirectory.' -ForegroundColor DarkGray
+        foreach ($file in $status.model.files) {
+            Write-Host ('  {0} — {1}' -f $file.name,$file.repo) -ForegroundColor DarkGray
+        }
         if ($status.model.state -eq 'installed') {
-            Write-Host '  Оба shard уже присутствуют и имеют ожидаемые размеры.' -ForegroundColor Green
-            if (-not (Read-YesNo -Prompt 'Повторно скачать и заменить оба shard? Старые файлы будут сохранены для отката до завершения установки.' -Default $false)) { return }
+            if (-not (Read-YesNo -Prompt 'Комплект проверен. Скачать заново и заменить все файлы?' -Default $false)) { return }
             $hfArgs += '--overwrite'
-        } elseif ($status.model.state -eq 'partial_or_invalid') {
-            Write-Host '  Найдена неполная или неверная пара shard. Без явного согласия файлы не будут заменяться.' -ForegroundColor Yellow
-            if (-not (Read-YesNo -Prompt 'Разрешить заменить найденные файлы только после полной загрузки и проверки обоих новых shard?' -Default $false)) { return }
+        } elseif (@($status.model.files | Where-Object { $_.exists -and -not $_.valid }).Count) {
+            if (-not (Read-YesNo -Prompt 'Заменить повреждённые файлы после проверки загрузки?' -Default $false)) { return }
             $hfArgs += '--overwrite'
         }
     } else {
@@ -1533,12 +1540,11 @@ function Show-Menu {
     if ($snapshot.AnyServer) {
         foreach ($serverProcess in $snapshot.Llama) {
             $info = $snapshot.LlamaInfo | Where-Object { $_.ProcessId -eq $serverProcess.Id } | Select-Object -First 1
-            $profile = Get-QwenLaunchProfile -CommandLine ([string]$info.CommandLine)
-            if (-not $profile.CommandLineAvailable) {
-                $backendName = Get-QwenBackendNameForProcess -ProcessInfo $info
-                Write-Host ('  PID {0} | Backend {1}: параметры запуска недоступны.' -f $serverProcess.Id,$backendName) -ForegroundColor Yellow
+            if (-not $info -or [string]::IsNullOrWhiteSpace($info.CommandLine)) {
+                Write-Host ('  PID {0} | Backend неизвестен | параметры запуска недоступны.' -f $serverProcess.Id) -ForegroundColor Yellow
                 continue
             }
+            $profile = Get-QwenLaunchProfile -CommandLine ([string]$info.CommandLine)
             $backendName = Get-QwenBackendNameForProcess -ProcessInfo $info
             Write-Host ('  PID {0} | {1} | Port {2} | Ctx {3} | B/U {4}/{5} | KV {6}/{7}' -f $serverProcess.Id,$backendName,$profile.Port,$profile.Context,$profile.Batch,$profile.UBatch,$profile.CacheK,$profile.CacheV) -ForegroundColor Cyan
             Write-Host ('  Threads {0}/{1} | Fit {2}/{3} MiB | Flash {4} | Parallel {5}' -f $profile.Threads,$profile.ThreadsBatch,$profile.Fit,$profile.FitTarget,$profile.Flash,$profile.Parallel) -ForegroundColor DarkGray
@@ -1718,6 +1724,19 @@ try {
             Set-Item Function:\Read-YesNo -Value { param($Prompt,[bool]$Default) $script:MenuRaceConfirmed = $true; return $true }
             Set-Item Function:\Read-MenuLine -Value { param($Prompt,$Candidates,$Default) return '' }
             Set-Item Function:\Invoke-LoggedNativeCommand -Value { param($Executable,$Arguments,$LogPath,$CommandLabel) $script:MenuRaceChildStarted = $true; return 0 }
+            $missingInfo = New-QwenProcessSnapshot -ServerProcesses @([pscustomobject]@{Id=98765}) -ProcessScanAvailable $false
+            $script:MenuRaceSnapshots = @($missingInfo)
+            $script:MenuRaceSnapshotIndex = 0
+            $script:MenuRaceConfirmed = $false
+            $diagnose = $entries | Where-Object Id -eq 'diagnose'
+            $rendered = (Show-Menu -Entries @($diagnose) 6>&1 | Out-String)
+            if ($rendered -notmatch 'PID 98765.*недоступны' -or $rendered -notmatch 'Справка' -or
+                $rendered -notmatch [regex]::Escape($diagnose.Title) -or
+                (Test-EntryBlocked -Entry $diagnose -Snapshot $missingInfo) -or
+                -not (Test-EntryBlocked -Entry ([pscustomobject]@{Risk='ServerMutation'}) -Snapshot $missingInfo)) {
+                throw 'Missing CIM record broke menu rendering or safety gates.'
+            }
+            Write-Host '[PASS] Menu remains usable without server CIM data.'
             $raceCases = @(
                 @{ Id='install-upstream'; Snapshots=@($emptySnapshot,$switchSnapshot); Calls=2; Launch=$false; Name='install blocked when backend switch starts after confirmation' },
                 @{ Id='switch-backend'; Snapshots=@($emptySnapshot,$installSnapshot); Calls=2; Launch=$false; Name='switch blocked when upstream install starts after confirmation' },

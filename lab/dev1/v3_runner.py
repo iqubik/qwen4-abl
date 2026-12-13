@@ -68,6 +68,8 @@ def execute_case(host,c,helptext,folder,prov,timeout,*,allow_mtp3=False):
     except Unsupported as exc:
         status='SKIPPED_UNSUPPORTED' if stage=='startup' else 'FAILED'; error=str(exc)
         if status=='FAILED': reason_code='RUNNER_FAILURE'
+    except (ThermalLimit, TelemetryLost) as exc:
+        status='FAILED'; error=str(exc); reason_code=exc.stop_code
     except UnsafeMemory as exc:
         status='SKIPPED_UNSAFE_MEMORY' if stage=='startup' and not (server.telemetry and server.telemetry.hard_error) else 'FAILED'; error=str(exc)
         reason_code=(server.telemetry.stop_code if server.telemetry and server.telemetry.stop_code else getattr(exc,'stop_code',None) or 'MEMORY_GUARD')

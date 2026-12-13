@@ -12,6 +12,7 @@ class FakeServer:
     def __init__(self, alias=ALIAS, context=32768, caps=None, key=KEY):
         self.alias, self.context, self.key = alias, context, key
         self.modalities = None
+        self.adapters = 404
         self.caps = caps if caps is not None else {
             'supports_reasoning_effort': True, 'reasoning_effort_levels': ['low', 'high']}
         outer = self
@@ -28,7 +29,9 @@ class FakeServer:
 
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.port = self.httpd.server_address[1]
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        # shutdown() waits for the next poll even when the last request is done.
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       kwargs={'poll_interval': 0.01}, daemon=True)
         self.thread.start()
 
     def handle(self, request):
@@ -43,6 +46,11 @@ class FakeServer:
                 payload['modalities'] = self.modalities
         elif request.path == '/v1/models':
             payload = {'data': [{'id': self.alias}]}
+        elif request.path == '/lora-adapters':
+            if isinstance(self.adapters, int):
+                request.send_error(self.adapters)
+                return
+            payload = self.adapters
         elif request.path == '/slots':
             payload = [{'is_processing': False}]
         elif request.path == '/v1/chat/completions':
@@ -61,6 +69,7 @@ class FakeServer:
 
     def close(self):
         self.httpd.shutdown()
+        self.thread.join()
         self.httpd.server_close()
 
 
@@ -169,6 +178,69 @@ class ProviderTest(unittest.TestCase):
                     self.assertEqual(models[name]['capabilities'],
                                      {'tools': True, 'input': expected, 'output': ['text']})
                 self.assertFalse(self.sync().changed)
+
+    def test_lora_probe_failure_preserves_config_and_verify_rejects_drift(self):
+        self.seed()
+        active = [{'path':'qwen4-35b-a3b-multilingual-fix.gguf','scale':1.0}]
+        self.server.adapters = active
+        self.sync()
+        verify(config_path=self.config)
+        original = self.config.read_bytes()
+        for bad in (503, {}, [{}]):
+            self.server.adapters = bad
+            with self.assertRaises(SyncError): self.sync()
+            with self.assertRaises(SyncError): verify(config_path=self.config)
+            self.assertEqual(self.config.read_bytes(), original)
+        self.server.adapters = active
+        for key in MODEL_KEYS:
+            config = read_config(self.config)[0]
+            del config['providers'][DEFAULT_PROVIDER_ID]['models'][key]['body']['min_p']
+            self.config.write_text(json.dumps(config), encoding='utf-8')
+            with self.assertRaisesRegex(SyncError, key): verify(config_path=self.config)
+            self.sync()
+        self.server.adapters = []
+        with self.assertRaises(SyncError): verify(config_path=self.config)
+        self.assertTrue(self.sync().changed)
+        verify(config_path=self.config)
+        self.assertFalse(self.sync().changed)
+
+    def test_unknown_lora_preserves_sampling_but_allows_sync(self):
+        self.seed()
+        self.server.adapters = [{'path': 'qwen4-35b-a3b-multilingual-fix.gguf', 'scale': 1}]
+        self.server.modalities = {'vision': True}
+        self.sync()
+        def current():
+            return read_config(self.config)[0]['providers'][DEFAULT_PROVIDER_ID]
+        original = current()
+        self.server.adapters = 404
+        before = self.config.read_bytes()
+        with self.assertRaises(SyncError):
+            verify(config_path=self.config)
+        for offline in (False, True):
+            with self.subTest(offline=offline):
+                opts = dict(offline=offline, model_id=ALIAS, context=32768)
+                self.assertFalse(self.sync(**opts).changed)
+                self.assertEqual(self.config.read_bytes(), before)
+                opts['context'] = 16384
+                self.assertTrue(self.sync(check=True, **opts).changed)
+                self.assertEqual(self.config.read_bytes(), before)
+                self.assertTrue(self.sync(**opts).changed)
+                updated = current()
+                self.assertEqual(updated['body'], original['body'])
+                for key in MODEL_KEYS:
+                    model = updated['models'][key]
+                    self.assertEqual(model['limit']['context'], 16384)
+                    self.assertEqual(model['body'], original['models'][key]['body'])
+                    self.assertEqual(model['capabilities']['input'], ['text', 'image'])
+                self.assertFalse(self.sync(**opts).changed)
+                self.sync(context=32768)
+                before = self.config.read_bytes()
+        self.server.adapters = []
+        self.assertTrue(self.sync().changed)
+        self.assertEqual(current()['body'], {'temperature': 0.5})
+        for key in MODEL_KEYS:
+            self.assertNotIn('repeat_penalty', current()['models'][key]['body'])
+        verify(config_path=self.config)
 
     def test_check_does_not_write(self):
         self.seed()

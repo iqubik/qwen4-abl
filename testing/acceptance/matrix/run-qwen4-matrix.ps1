@@ -10,6 +10,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\..\core\common.ps1')
+. (Join-Path $PSScriptRoot '..\..\..\core\lifecycle.ps1')
+. (Join-Path $PSScriptRoot '..\..\..\core\backend_preflight.ps1')
 
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
@@ -446,8 +448,11 @@ function Start-QwenMatrixProfile {
     $argLine = ($childArgs | ForEach-Object { Quote-QwenArgument ([string]$_) }) -join ' '
     Write-MatrixLog "Starting $($Case.Id): ctx=$($Case.ContextSize), KV=$($Case.K)/$($Case.V), batch=$($Case.Batch)/$($Case.UBatch), threads=$($Case.Threads), threads-batch=$($Case.ThreadsBatch), fit-target=$($Case.FitTarget), flash-attn=$($Case.FlashAttention), MTP=$($Case.MTP)."
     $launcher = Start-Process -FilePath $psExe -ArgumentList $argLine -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden
+    # Windows PowerShell 5.1 needs the handle retained to read ExitCode after exit.
+    $null = $launcher.Handle
     $startupTimeout = [int]$config.StartupTimeoutSeconds
-    $deadline = (Get-Date).AddSeconds($startupTimeout + 30)
+    $wrapperTimeout = Get-QwenSwitchWrapperTimeoutSeconds -StartupTimeoutSeconds $startupTimeout -RestartWithFailureCleanup
+    $deadline = (Get-Date).AddSeconds($wrapperTimeout)
     $exited = $false
     $lastLoadingSample = Get-Date
     while ((Get-Date) -lt $deadline) {
@@ -461,7 +466,7 @@ function Start-QwenMatrixProfile {
     }
     if (-not $exited) {
         $script:FatalStop = $true
-        $script:FatalReason = "Start-script launcher PID $($launcher.Id) did not exit within $($startupTimeout + 30) seconds. No further profile will be started because server ownership/loading state is uncertain."
+        $script:FatalReason = "Start-script launcher PID $($launcher.Id) did not exit within $($wrapperTimeout) seconds. No further profile will be started because server ownership/loading state is uncertain."
         try { $launcher.Dispose() } catch {}
         throw $script:FatalReason
     }

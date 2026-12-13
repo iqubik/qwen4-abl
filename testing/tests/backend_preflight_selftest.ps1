@@ -3,36 +3,36 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 . (Join-Path $root 'core\backend_preflight.ps1')
 $testRoot = Join-Path (Join-Path $root 'tmp\tests\native child Ω') ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
-$childPath = Join-Path $testRoot 'fixture child.ps1'
+$childPath = Join-Path $testRoot 'fixture child.py'
 $source = @'
-param([string]$Mode, [string]$Value)
-switch ($Mode) {
-    'stdout' { [Console]::Out.WriteLine('version: 1.1.0-dev (build 1, commit 59b7165)') }
-    'stderr' { [Console]::Error.WriteLine('version: 1.1.0-dev (build 1, commit 59b7165)') }
-    'both' {
-        [Console]::Out.WriteLine('version: 1.1.0-dev (build 1,')
-        [Console]::Error.WriteLine('commit 59b7165)')
-    }
-    'warning-stderr' {
-        [Console]::Out.WriteLine('version: 1.1.0-dev (build 1, commit 59b7165)')
-        [Console]::Error.WriteLine('harmless native warning')
-    }
-    'nonzero' {
-        [Console]::Out.WriteLine('version: 1.1.0-dev (build 1, commit 59b7165)')
-        exit 1
-    }
-    'wrong-commit' { [Console]::Out.WriteLine('version: 1.1.0-dev (build 1, commit deadbee)') }
-    'help-missing' { [Console]::Out.WriteLine('--ctx-size --batch-size') }
-    'echo' { [Console]::Out.WriteLine($Value) }
-    'sleep' { Start-Sleep -Seconds 30 }
-}
+import sys, time
+mode = sys.argv[1]
+version = 'version: 1.1.0-dev (build 1, commit 59b7165)'
+if mode == 'stdout': print(version)
+elif mode == 'stderr': print(version, file=sys.stderr)
+elif mode == 'both':
+    print('version: 1.1.0-dev (build 1,')
+    print('commit 59b7165)', file=sys.stderr)
+elif mode == 'warning-stderr':
+    print(version)
+    print('harmless native warning', file=sys.stderr)
+elif mode == 'nonzero':
+    print(version)
+    sys.exit(1)
+elif mode == 'wrong-commit': print(version.replace('59b7165', 'deadbee'))
+elif mode == 'help-missing': print('--ctx-size --batch-size')
+elif mode == 'echo': print(sys.argv[2])
+elif mode == 'sleep': time.sleep(30)
+else: sys.exit(2)
 '@
 Set-Content -LiteralPath $childPath -Value $source -Encoding UTF8
 $shellPath = (Get-Process -Id $PID -ErrorAction Stop).Path
-if (-not $shellPath) { throw 'Could not resolve current PowerShell executable for native-process tests.' }
+$python = Join-Path $root 'core\python313\python.exe'
+if ($env:OS -ne 'Windows_NT') {
+    $python = (Get-Command python3 -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
 function Invoke-Fixture([string]$Mode, [string]$Value = '', [int]$TimeoutSeconds = 30) {
-    Invoke-QwenNativeProcess -Executable $shellPath -Arguments @('-NoLogo','-NoProfile',
-        '-ExecutionPolicy','Bypass','-File',$childPath,$Mode,$Value) -TimeoutSeconds $TimeoutSeconds
+    Invoke-QwenNativeProcess -Executable $python -Arguments @('-B','-X','utf8',$childPath,$Mode,$Value) -TimeoutSeconds $TimeoutSeconds
 }
 function Assert-Pf($Condition, [string]$Id, [string]$Message) {
     if (-not $Condition) { throw "$Id failed: $Message" }

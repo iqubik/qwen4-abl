@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\core\common.ps1')
 $lm = Get-QwenConfig -BackendId lmstudio
 $upstream = Get-QwenConfig -BackendId upstream

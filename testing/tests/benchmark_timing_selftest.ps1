@@ -194,7 +194,7 @@ try {
     Add-Content -LiteralPath $stalePairPath -Value (Get-TestLine 3 71 'prompt eval time' 71) -Encoding UTF8
     Add-Content -LiteralPath $stalePairPath -Value (Get-TestLine 3 71 'eval time' 8) -Encoding UTF8
     $newFallbackPair = Get-QwenFirstTimingPairSinceCursor -Cursor $fallbackCursor
-    Assert-Equal $newFallbackPair.TaskId 71 'Matrix fallback selects a new post-cursor pair'
+    Assert-Equal $newFallbackPair.TaskId 71 'cursor order alone cannot identify the Matrix request'
 
     $mismatch = @(Add-QwenTimingEvents -Lines @(
         (Get-TestLine 0 40 'prompt eval time' 40),
@@ -219,6 +219,164 @@ try {
     $replacementDetected = $false
     try { $null = Read-QwenTimingCursor -Cursor $replaceCursor } catch { $replacementDetected = $_.Exception.Message -match 'replaced' }
     Assert-Equal $replacementDetected $true 'log replacement detection'
+
+    # Load production functions without executing the matrix.
+    . (Join-Path $root 'core\server_profile.ps1')
+    . (Join-Path $root 'core\lifecycle.ps1')
+    . (Join-Path $root 'core\backend_preflight.ps1')
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'optimization\benchmark-qwen4.ps1'),[ref]$null,[ref]$null)
+    foreach ($fn in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -in @('Start-QwenForContext','Quote-QwenArgument','Get-QwenPowerShellExe','Save-QwenRunMetadata')},$false)) {
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+    $runDir = $testRoot
+    $config = @{StartupTimeoutSeconds=2; BatchSize=512; UBatchSize=256; Threads=6}
+    $paths = @{}
+    $captureProfile = Get-QwenLaunchProfile 'server.exe --port 19001 --batch-size 2048 --ubatch-size 1024 --threads 8 --cache-type-k q4_0 --spec-type draft-mtp --lora "private path"'
+    foreach ($mode in @('CaptureCurrent','CaptureLatest')) {
+        Save-QwenRunMetadata -RunMode $mode -RunContexts @(131072)
+        $meta = Get-Content (Join-Path $runDir 'run-metadata.json') -Raw | ConvertFrom-Json
+        Assert-Equal $meta.BatchSize 2048 'live batch'
+        Assert-Equal $meta.UBatchSize 1024 'live ubatch'
+        Assert-Equal $meta.Threads 8 'live threads'
+        Assert-Equal $meta.CacheTypeK 'q4_0' 'live KV'
+        Assert-Equal $meta.LaunchProfile.SpecType 'draft-mtp' 'live MTP'
+        Assert-Equal $meta.LaunchProfile.LoraEnabled $true 'live LoRA'
+    }
+    function Write-RunLog {}
+    function Invoke-QwenApi { @{status='ok'} }
+    function Get-QwenSlotContext { 4096 }
+    function Get-QwenLatestLogPath { 'fixture' }
+    function Get-QwenPidFromFile { 1 }
+    $startScript = Join-Path $testRoot 'fixture launcher.ps1'
+    Set-Content -LiteralPath $startScript -Value @'
+param([switch]$Restart,[int]$ContextSize)
+if (-not $Restart -or $ContextSize -ne 4096) { exit 7 }
+$child = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command Start-Sleep 8' -WindowStyle Hidden -PassThru
+Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.Id
+'@
+    $result = Start-QwenForContext -ContextSize 4096
+    $descendant = Get-Process -Id ([int](Get-Content (Join-Path $testRoot 'fixture.pid'))) -ErrorAction Stop
+    try {
+        Assert-Equal $result.SlotContext 4096 'launcher returned before descendant exit'
+    } finally { $descendant.Kill(); $descendant.WaitForExit(5000) | Out-Null; $descendant.Dispose() }
+
+    # Exercise the actual Matrix loop with two complete, unrelated log pairs.
+    & {
+        $loop = $ast.Find({param($n) $n -is [Management.Automation.Language.ForEachStatementAst] -and
+            $n.Variable.VariablePath.UserPath -eq 'contextSize'}, $false)
+        $validContexts = @(4096)
+        $promptDir = $testRoot
+        $log = Join-Path $testRoot 'concurrent.log'
+        $PromptUtilization = 0.5
+        $TokensPerLine = 100
+        $RequestTimeoutSeconds = 1
+        function Start-QwenForContext { [pscustomobject]@{ PID=$PID; SlotContext=4096; ServerLog=$log } }
+        function Add-QwenTelemetry {}
+        function Get-QwenPeakTelemetry { @{} }
+        function Copy-QwenServerLogs {}
+        function Assert-QwenCaptureSource {}
+        function Add-QwenSummary { param($Row) $script:matrixRow = $Row }
+        function Invoke-QwenBenchmarkRequest {
+            foreach ($task in 91,92) {
+                Add-Content $log (Get-TestLine 0 $task 'prompt eval time' 70)
+                Add-Content $log (Get-TestLine 0 $task 'eval time' 7)
+            }
+            @{Response=$reply; WallSeconds=1}
+        }
+        foreach ($kind in 'missing','partial','complete') {
+            [IO.File]::WriteAllText($log,'')
+            $abortRemaining = $false
+            $script:matrixRow = $null
+            $reply = [pscustomobject]@{usage=[pscustomobject]@{prompt_tokens=70;completion_tokens=7}}
+            if ($kind -ne 'missing') {
+                $values = @{prompt_ms=50;prompt_per_second=1400;predicted_ms=500;predicted_per_second=14}
+                if ($kind -eq 'partial') { $values.Remove('predicted_ms') }
+                $reply | Add-Member -NotePropertyName timings -NotePropertyValue ([pscustomobject]$values)
+            }
+            . ([scriptblock]::Create($loop.Extent.Text))
+            if ($kind -eq 'complete') {
+                Assert-Equal $script:matrixRow.Status 'PASS' 'API timing attribution'
+                Assert-Equal $script:matrixRow.DecodeTokensPerSec 14 'API timing preferred'
+            } else {
+                Assert-Equal $script:matrixRow.Status 'UNVERIFIED' "$kind API timings with concurrent requests"
+                Assert-Equal ($null -eq $script:matrixRow.PrefillTokensPerSec) $true 'no unrelated log speed'
+                Assert-Equal $abortRemaining $true 'no automatic restart after unverified measurement'
+            }
+        }
+    }
+
+    & {
+        $parseErrors = $null
+        $opt = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'optimization\optimize-qwen4.ps1'),[ref]$null,[ref]$parseErrors)
+        if ($parseErrors.Count) { throw ($parseErrors.Message -join '; ') }
+        foreach ($fn in $opt.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $n.Name -in @('Start-QwenProfile','Invoke-QwenProfileRollback','Test-QwenSlotBusy')}, $false)) {
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        $script:launchCalls = 0
+        $script:LaunchStateUnknown = $false
+        $script:RequestTimedOut = $false
+        $script:RequestStarted = $false
+        $runStatus = 'FAIL'
+        $ContextSize = 4096
+        $script:launcherExited = $false
+        function Get-QwenSwitchWrapperTimeoutSeconds { 0 }
+        function Start-Process {
+            $script:launchCalls++
+            $fake = [pscustomobject]@{Handle=1;Id=98765;ExitCode=0}
+            $fake | Add-Member ScriptMethod Dispose {}
+            $fake | Add-Member ScriptMethod WaitForExit { param($ms) return $script:launcherExited }
+            $fake
+        }
+        try { Start-QwenProfile -Label candidate; throw 'Timeout was not reported' }
+        catch { if ($_.Exception.Message -notmatch 'did not exit') { throw } }
+        Invoke-QwenProfileRollback
+        Assert-Equal $script:launchCalls 1 'no second restart after launcher timeout'
+        Assert-Equal $script:RollbackStatus 'SKIPPED_LAUNCH_STATE_UNKNOWN' 'launcher timeout reported'
+        $script:LaunchStateUnknown = $false
+        $script:launcherExited = $true
+        function Get-QwenProcessById { @{CommandLine='server --cache-type-k q8_0 --cache-type-v q8_0'} }
+        function Test-QwenManagedProcess { $true }
+        function Copy-QwenServerLogs {}
+        $baseUri = 'http://127.0.0.1:1'
+        $idle = [pscustomobject]@{is_processing=$false}
+        $busy = [pscustomobject]@{is_processing=$true}
+        function Invoke-QwenApi {
+            param($Uri,$ApiKey,$TimeoutSec)
+            if ($Uri -eq "$baseUri/health") { return @{status='ok'} }
+            if ($Uri -ne "$baseUri/slots") { throw "Unexpected URI $Uri" }
+            if ($scenario.Name -eq 'unavailable') { throw 'Fixture: /slots unavailable' }
+            return ,$scenario.Slots
+        }
+        $unexpected = @()
+        foreach ($scenario in @(
+            @{Name='unavailable'},
+            @{Name='partial'; Slots=@($idle,[pscustomobject]@{id=1})},
+            @{Name='empty'; Slots=@()},
+            @{Name='null'; Slots=@([pscustomobject]@{is_processing=$null})},
+            @{Name='string'; Slots=@([pscustomobject]@{is_processing='false'})},
+            @{Name='busy'; Slots=@($idle,$busy)},
+            @{Name='before-request'; Slots=@([pscustomobject]@{id=0})},
+            @{Name='idle'; Slots=@($idle,$idle); Restore=$true},
+            @{Name='idle-before-request'; Slots=@($idle); Restore=$true}
+        )) {
+            $script:RequestStarted = $scenario.Name -notlike '*before-request'
+            $script:RequestCompleted = $script:RequestStarted
+            $script:RollbackStatus = 'NOT_ATTEMPTED'
+            $before = $script:launchCalls
+            Invoke-QwenProfileRollback
+            $expected = if ($scenario.Restore) { 'RESTORED_Q8_0' }
+                        elseif ($scenario.Name -eq 'busy') { 'SKIPPED_BUSY_SLOT' }
+                        else { 'SKIPPED_SLOT_STATE_UNKNOWN' }
+            $calls = $script:launchCalls - $before
+            if ($calls -ne [int][bool]$scenario.Restore -or $script:RollbackStatus -ne $expected) {
+                $unexpected += "$($scenario.Name) launches=$calls status=$script:RollbackStatus"
+            }
+        }
+        if ($unexpected.Count) { throw ($unexpected -join '; ') }
+        Write-Host 'Optimizer rollback slot checks PASS.'
+    }
 
     Write-Host 'Benchmark timing contract self-test PASS.' -ForegroundColor Green
 } finally {

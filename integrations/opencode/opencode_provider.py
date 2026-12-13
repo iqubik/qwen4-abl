@@ -27,6 +27,10 @@ class SyncError(RuntimeError):
     """A config, probe or write step failed; the caller prints the message."""
 
 
+class EndpointMissing(SyncError):
+    pass
+
+
 def default_key_path():
     return ROOT / 'data' / 'secrets' / 'api-key.txt'
 
@@ -192,6 +196,7 @@ def _request_json(url, key='', timeout=20.0, body=None):
     try:
         connection.request('POST' if body is not None else 'GET', p.path, body=body, headers=headers)
         response = connection.getresponse()
+        if response.status == 404: raise EndpointMissing(f'local endpoint {p.path}: HTTP 404')
         if response.status != 200: raise SyncError(f'local endpoint {p.path}: HTTP {response.status}')
         raw = response.read(32*1024*1024+1)
         if len(raw)>32*1024*1024: raise SyncError('local API response too large')
@@ -222,10 +227,17 @@ def probe_server(host=DEFAULT_HOST, port=DEFAULT_PORT, key='', *, model_id=None,
     modalities = props.get('modalities')
     try:
         adapters = _request_json(base + '/lora-adapters', key, timeout)
-    except SyncError:
-        adapters = []
-    multilingual = isinstance(adapters, list) and any(
-        isinstance(adapter, dict) and adapter.get('scale') == 1
+    except EndpointMissing:
+        # Legacy backends may have no adapter endpoint.
+        adapters = None
+    else:
+        if not isinstance(adapters, list) or any(
+            not isinstance(a, dict) or not isinstance(a.get('path'), str) or not a['path']
+            or type(a.get('scale')) not in (int, float) for a in adapters
+        ):
+            raise SyncError('Invalid /lora-adapters response; cannot determine LoRA state')
+    multilingual = None if adapters is None else any(
+        adapter['scale'] == 1
         and str(adapter.get('path', '')).replace('\\', '/').rsplit('/', 1)[-1]
         == 'qwen4-35b-a3b-multilingual-fix.gguf'
         for adapter in adapters
@@ -304,6 +316,15 @@ class SyncResult:
     key_reference: str
 
 
+def _has_lora_preset(provider):
+    if not isinstance(provider, dict):
+        return False
+    models = provider.get('models')
+    items = [provider, *models.values()] if isinstance(models, dict) else [provider]
+    return any(isinstance(item, dict) and isinstance(item.get('body'), dict)
+               and 'repeat_penalty' in item['body'] for item in items)
+
+
 def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=DEFAULT_PROVIDER_ID,
          key_file=default_key_path(), context=None, model_id=None, display=DEFAULT_DISPLAY,
          set_default=False, check=False, allow_comment_loss=False, backup_config=True,
@@ -319,7 +340,7 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
     if offline:
         if not model_id or not context:
             raise SyncError('--offline requires both --model-id and --context')
-        info = {'model_id': model_id, 'context': int(context), 'caps': {}}
+        info = {'model_id': model_id, 'context': int(context), 'caps': {}, 'multilingual_lora': None}
     else:
         info = probe_server(host, port, key, model_id=model_id, context=context, timeout=timeout)
         info['model_id'] = model_id or info['model_id']
@@ -335,6 +356,27 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
         providers = {}
     if not isinstance(providers, dict):
         raise SyncError(f'{path}: "providers" must be an object')
+    previous = providers.get(provider_id)
+    if info['multilingual_lora'] is None and isinstance(previous, dict):
+        # A legacy 404 is not evidence that the adapter was unloaded. Refresh
+        # known fields but retain sampling, including explicit zero values.
+        if 'body' in previous:
+            provider['body'] = previous['body']
+        prior_models = previous.get('models')
+        for name, model in provider['models'].items():
+            old = prior_models.get(name) if isinstance(prior_models, dict) else None
+            if not isinstance(old, dict):
+                continue
+            if offline:
+                for field in ('body', 'capabilities'):
+                    if field in old:
+                        model[field] = old[field]
+                    else:
+                        model.pop(field, None)
+            elif isinstance(old.get('body'), dict):
+                sampling = {k: v for k, v in old['body'].items() if k != 'chat_template_kwargs'}
+                if sampling:
+                    model.setdefault('body', {}).update(sampling)
     desired_default = f'{provider_id}/{MODEL_KEYS[0]}' if set_default else None
     changed = providers.get(provider_id) != provider or (
         desired_default is not None and config.get('model') != desired_default)
@@ -395,6 +437,17 @@ def verify(*, config_path=None, provider_id=DEFAULT_PROVIDER_ID, strict_context=
         raise SyncError(f'provider {provider_id} context {sorted(x for x in configured_ctx if x)} '
                         f'does not match the live server context {info["context"]} '
                         '(run sync_opencode.py; or pass --allow-context-mismatch)')
+
+    if info['multilingual_lora']:
+        expected = build_provider(port=port, model_id=info['model_id'], context=info['context'],
+                                  caps=info['caps'], multilingual_lora=True)
+        for label, actual, wanted in [(provider_id, provider, expected)] + [
+                (k, models[k], expected['models'][k]) for k in MODEL_KEYS]:
+            body = actual.get('body')
+            if not isinstance(body, dict) or any(body.get(k) != v for k, v in wanted['body'].items()):
+                raise SyncError(f'{label}: LoRA sampling preset mismatch; run sync_opencode.py')
+    elif _has_lora_preset(provider):
+        raise SyncError('LoRA presets configured but active adapter not confirmed; check server before sync_opencode.py')
 
     answer = None
     if chat:

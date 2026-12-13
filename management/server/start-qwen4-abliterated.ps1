@@ -64,14 +64,7 @@ foreach ($required in @($paths.Server, $paths.Shard1, $paths.Shard2)) {
         throw "Required file not found: $required"
     }
 }
-if (-not [string]::IsNullOrWhiteSpace([string]$config.VisionProjector)) {
-    $visionPath = Resolve-QwenPath $config.VisionProjector
-    if (-not (Test-Path -LiteralPath $visionPath -PathType Leaf)) {
-        throw "Vision projector was configured but not found: $visionPath"
-    }
-} else {
-    $visionPath = ""
-}
+$visionPath = Get-QwenVisionPath -Config $config
 
 $backendPreflight = $null
 if (-not $SkipBackendCheck) {

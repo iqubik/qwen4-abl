@@ -1,4 +1,4 @@
-﻿import contextlib, io, os, socket, sys, tempfile, unittest, zipfile
+﻿import contextlib, io, os, socket, sys, tempfile, time, unittest, zipfile
 from pathlib import Path
 from unittest.mock import patch
 from v3_core import *
@@ -18,14 +18,16 @@ def free_port():
 
 
 def fast_local_port_open(port, *, timeout=0.05):
-    """Fast, bounded probe for test-owned loopback sockets.
-
-    Runner integration tests exercise ownership decisions, not firewall timeout
-    behavior. Keep the actual 300 ms production probe intact and cover it in a
-    dedicated primitive test; use a 50 ms local probe for repeated guards so a
-    Windows security filter cannot multiply one timeout across every telemetry
-    sample and request guard.
-    """
+    """Avoid Windows' delayed connection refusal on unused fixture ports."""
+    if os.name == 'nt':
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                probe.bind(('127.0.0.1', port))
+            except OSError:
+                pass  # Occupied or inconclusive: check with real TCP below.
+            else:
+                return False
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         return sock.connect_ex(('127.0.0.1', port)) == 0
@@ -61,10 +63,6 @@ class RunnerTest(unittest.TestCase):
             'temperature.gpu':40,'power.draw':20,'clocks.sm':1000,
             'clocks.mem':1000,'driver_version':'mock-driver',
         }
-        # Do not let the live 300 ms socket timeout repeat across dozens of
-        # synthetic runner guards. This still uses real loopback TCP and catches
-        # a listening protected port; the production probe itself has a direct
-        # open/closed test in PortOpenPrimitiveTest.
         # These runner tests use fake backends and ephemeral owned ports. Keep
         # unrelated user servers on the globally protected production ports
         # from contaminating the test fixture; cover the guard branch below.
@@ -77,6 +75,20 @@ class RunnerTest(unittest.TestCase):
         self.mem.start(); self.addCleanup(self.mem.stop)
         self.gpu=patch('v3_host.gpu_sample',return_value=self.mock_gpu)
         self.gpu.start(); self.addCleanup(self.gpu.stop)
+
+        if os.name == 'nt':
+            # A connect begun before listen() can stall for ~2 s on Windows.
+            # Wait briefly for the mock listener, then run all real HTTP checks.
+            client = v3_host.Client
+            def ready_client(port, *args, **kwargs):
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    with socket.socket() as probe:
+                        probe.settimeout(.025)
+                        if probe.connect_ex(('127.0.0.1', port)) == 0:
+                            break
+                return client(port, *args, **kwargs)
+            self.enterContext(patch('v3_host.Client', ready_client))
 
         version=f'version: 1.1.0-dev (build 1, commit {COMMIT}) MOCK'
         fake_inspect=lambda host:(version,MOCK_SERVER_FLAGS)
@@ -174,6 +186,18 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(st['completed'][0]['status'],'PASS')
         _,_,_,rs=read_run(d); self.assertTrue(warm_ok(rs[0])); self.assertEqual(rs[0]['workload_result']['steps'][-1]['output_tokens'],1536)
         st=self.run_quiet(p,d,resume=True); self.assertTrue(st['completed'][0]['reused'])
+    def test_prelaunch_watchdog_stops_plan_before_second_case(self):
+        for reason,sample in [('THERMAL_LIMIT',self.mock_gpu|{'temperature.gpu':91}),
+                              ('TELEMETRY_LOST',OSError('no GPU sample'))]:
+            with self.subTest(reason=reason):
+                p=pilot_plan(); d=self.d/reason
+                # Provenance reads GPU identity first, then OwnedServer checks readiness.
+                with patch('v3_host.gpu_sample',side_effect=[self.mock_gpu,sample]), self.assertRaisesRegex(RuntimeError,'matrix stopped'):
+                    self.run_quiet(p,d)
+                _,_,_,results=read_run(d)
+                self.assertEqual([(r['status'],r['reason_code']) for r in results],[('FAILED',reason)])
+                self.assertFalse(attempts(d,p['cases'][1]))
+
     def test_memory_refusal(self):
         with patch('v3_host.system_memory',return_value={'total_ram_gib':32.0,'free_ram_gib':0.4}), \
              patch('v3_host.time.sleep'):

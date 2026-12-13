@@ -289,24 +289,27 @@ class TelemetryAuditTest(unittest.TestCase):
     @unittest.skipUnless(os.name=='nt','Windows Job Object lifecycle is Windows-only')
     def test_job_close_kills_owned_runner_and_descendant(self):
         pidfile=Path(self.tmp.name)/'job-child.pid'
-        child="import time; time.sleep(60)"
-        parent="import pathlib,subprocess,sys,time; time.sleep(.5); p=subprocess.Popen([sys.executable,'-c',sys.argv[2]]); pathlib.Path(sys.argv[1]).write_text(str(p.pid)); time.sleep(60)"
+        child="import os,pathlib,sys,time; p=pathlib.Path(sys.argv[1]); tmp=p.with_suffix('.tmp'); tmp.write_text(str(os.getpid())); tmp.replace(p); time.sleep(60)"
+        parent="import subprocess,sys,time; sys.stdin.readline(); subprocess.Popen([sys.executable,'-c',sys.argv[2],sys.argv[1]]); time.sleep(60)"
         unrelated=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         self.addCleanup(lambda: unrelated.wait(timeout=5))
         self.addCleanup(lambda: unrelated.kill() if unrelated.poll() is None else None)
-        proc=subprocess.Popen([sys.executable,'-c',parent,str(pidfile),child],stdin=subprocess.DEVNULL,
+        proc=subprocess.Popen([sys.executable,'-c',parent,str(pidfile),child],stdin=subprocess.PIPE,
                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         self.addCleanup(lambda: proc.wait(timeout=5))
         self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        self.addCleanup(proc.stdin.close)
         job=WindowsJob(proc)
         self.addCleanup(job.close)
+        proc.stdin.close()  # Spawn the descendant only after job assignment.
         deadline=time.monotonic()+5
         while not pidfile.exists() and time.monotonic()<deadline: time.sleep(.02)
         self.assertTrue(pidfile.exists(),'owned child did not start')
         child_pid=int(pidfile.read_text(encoding='ascii'))
+        self.assertTrue(pid_alive(child_pid),'descendant exited before job close')
         job.close()
         proc.wait(timeout=5)
         deadline=time.monotonic()+3

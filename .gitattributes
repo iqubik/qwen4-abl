@@ -1,10 +1,17 @@
 * text=auto
-# Windows-скрипты: CRLF, без нормализации
-*.bat -text
-*.bat whitespace=cr-at-eol
-*.ps1 -text
-*.ps1 whitespace=cr-at-eol
-*.cmd -text
+# Windows-скрипты. Кодировку и BOM проверяет TestGate.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+*.psm1 text eol=crlf
+*.psd1 text eol=crlf
+
+# Сохранить прежние правила для встроенного Python.
+core/python313/**/*.bat  -text !eol whitespace=cr-at-eol
+core/python313/**/*.cmd  -text !eol
+core/python313/**/*.ps1  -text !eol whitespace=cr-at-eol
+core/python313/**/*.psm1 text=auto !eol
+core/python313/**/*.psd1 text=auto !eol
 
 # Windows-документы: CRLF
 *.md  text eol=crlf
@@ -23,6 +30,7 @@
 .legacy text eol=lf
 .env text eol=lf
 .gitattributes text eol=lf
+.editorconfig text eol=lf
 
 # Архивы и большие файлы (без обработки текста!)
 *.zip filter=lfs diff=lfs merge=lfs -text

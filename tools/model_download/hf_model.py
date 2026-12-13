@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -84,11 +86,13 @@ class DownloadError(RuntimeError):
     pass
 
 
-def configured_value(name: str, config_path: Path | None = None) -> str:
+def configured_value(name: str, config_path: Path | None = None, *, default=None) -> str:
     config_path = config_path or CONFIG
     text = config_path.read_text(encoding="utf-8-sig")
     match = re.search(r"^\s*" + re.escape(name) + r"\s*=\s*\"([^\"]*)\"", text, re.M)
     if not match:
+        if default is not None and not re.search(r"^\s*" + re.escape(name) + r"\s*=", text, re.M):
+            return default
         raise DownloadError(f"Не найден параметр {name} в {config_path}")
     value = match.group(1)
     value = re.sub(r"%([^%]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), value)
@@ -107,6 +111,52 @@ def model_paths(config_path: Path | None = None) -> tuple[Path, str, str]:
     if Path(shard1).name != shard1 or Path(shard2).name != shard2 or shard1 == shard2:
         raise DownloadError("Некорректные имена GGUF shard в конфигурации")
     return target, shard1, shard2
+
+
+EXTRAS = {
+    "VisionProjector": (REPO_ID, "mmproj-BF16.gguf", 902822144,
+                        "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
+    "UpstreamLora": ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA",
+                     "qwen4-35b-a3b-multilingual-fix.gguf", 18527744,
+                     "b126f7b39ce909caab34ba9ab9eb5eb5d69d360bbd56f5367326f49e48979554"),
+}
+
+
+@dataclass(frozen=True)
+class ModelFile:
+    key: str
+    repo: str
+    remote: str
+    path: Path
+    size: int
+    sha256: str = ""
+
+    def valid(self, path: Path) -> bool:
+        if not path.is_file() or path.stat().st_size != self.size:
+            return False
+        if not self.sha256:
+            return True
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest() == self.sha256
+
+
+def current_files():
+    target, first, second = model_paths()
+    files = [ModelFile(key, REPO_ID, f"{SOURCE_SUBDIR}/{name}", target / name, EXPECTED_SIZES[key])
+             for key, name in (("shard1", first), ("shard2", second))]
+    for key, (repo, name, size, digest) in EXTRAS.items():
+        if key == "UpstreamLora" and configured_value("ActiveBackend", default="lmstudio").lower() != "upstream":
+            continue
+        value = configured_value(key, default="")
+        if not value:
+            continue
+        path = ROOT / value
+        if path != target / name:
+            raise DownloadError(f"{key}: автоматическая установка поддерживает только {target / name}")
+        files.append(ModelFile(key, repo, name, path, size, digest))
+    if len({item.path for item in files}) != len(files):
+        raise DownloadError("Пути компонентов GGUF совпадают")
+    return target, files
 
 
 def embedded_python() -> Path:
@@ -512,21 +562,15 @@ def inspect_installation(*, runner=subprocess.run) -> dict:
                     project["state"] = "venv_without_hf"
 
     try:
-        target, shard1, shard2 = model_paths()
-        files = []
-        for key, name in (("shard1", shard1), ("shard2", shard2)):
-            path = target / name
-            exists = path.is_file()
-            actual = path.stat().st_size if exists else None
-            expected = EXPECTED_SIZES[key]
-            files.append({"key": key, "name": name, "path": str(path), "exists": exists,
-                          "actual_bytes": actual, "expected_bytes": expected,
-                          "valid": exists and actual == expected})
-        valid_count = sum(1 for item in files if item["valid"])
-        present_count = sum(1 for item in files if item["exists"])
-        model_state = "installed" if valid_count == 2 else ("partial_or_invalid" if present_count else "missing")
+        target, components = current_files()
+        files = [{"key": item.key, "name": item.path.name, "path": str(item.path),
+                  "exists": item.path.is_file(), "repo": item.repo,
+                  "actual_bytes": item.path.stat().st_size if item.path.is_file() else None,
+                  "expected_bytes": item.size, "valid": item.valid(item.path)} for item in components]
+        model_state = "installed" if all(f["valid"] for f in files) else (
+            "partial_or_invalid" if any(f["exists"] for f in files) else "missing")
         model = {"target": str(target), "state": model_state, "files": files,
-                 "total_expected_bytes": sum(EXPECTED_SIZES.values())}
+                 "total_expected_bytes": sum(item.size for item in components)}
     except (OSError, DownloadError) as exc:
         model = {"target": None, "state": "config_error", "error": str(exc), "files": []}
 
@@ -639,21 +683,30 @@ def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
 
 def download_current(*, execute: bool, overwrite: bool = False, max_workers: int = 2,
                      venv: Path | None = None, runner=subprocess.run) -> dict:
-    target, shard1, shard2 = model_paths()
-    final1, final2 = target / shard1, target / shard2
-    present = [p.is_file() and p.stat().st_size == EXPECTED_SIZES[k]
-               for p, k in ((final1, "shard1"), (final2, "shard2"))]
-    if all(present) and not overwrite:
-        return {"status": "already_present", "target": str(target), "shards": [str(final1), str(final2)]}
-    if execute and any(p.exists() for p in (final1, final2)) and not overwrite:
-        raise DownloadError("В целевой папке уже есть неполная/неожиданная пара shard. Проверьте файлы; для явной замены используйте --overwrite.")
-    patterns = [f"{SOURCE_SUBDIR}/{shard1}", f"{SOURCE_SUBDIR}/{shard2}"]
+    target, components = current_files()
+    paths = {"target": str(target), "shards": [str(f.path) for f in components[:2]],
+             "extras": [str(f.path) for f in components[2:]]}
+    needed = [f for f in components if not f.valid(f.path)]
+    if not needed:
+        if not overwrite:
+            return {"status": "already_present", **paths}
+        needed = components
+    if execute and not overwrite and any(f.path.exists() for f in needed):
+        raise DownloadError("Неверный файл GGUF уже существует. Проверьте файлы; для замены используйте --overwrite.")
+
+    def fetch(directory):
+        outputs = []
+        for repo in dict.fromkeys(f.repo for f in needed):
+            patterns = [f.remote for f in needed if f.repo == repo]
+            result = _run_hf(repo, patterns, local_dir=directory, dry_run=directory is None,
+                             max_workers=max_workers, venv=venv, runner=runner)
+            if result.returncode:
+                raise DownloadError(f"hf download {repo}: exit {result.returncode}: {_stdout(result)[-2000:]}")
+            outputs.append(_stdout(result))
+        return "\n".join(outputs)
+
     if not execute:
-        result = _run_hf(REPO_ID, patterns, local_dir=None, dry_run=True, max_workers=max_workers,
-                         venv=venv, runner=runner)
-        if result.returncode != 0:
-            raise DownloadError(f"hf download --dry-run завершился с кодом {result.returncode}: {_stdout(result)[-2000:]}")
-        return {"status": "dry_run", "target": str(target), "patterns": patterns, "stdout": _stdout(result)}
+        return {"status": "dry_run", **paths, "patterns": [f.remote for f in needed], "stdout": fetch(None)}
 
     target.mkdir(parents=True, exist_ok=True)
     stage = target / ".hf-qwen4-download"
@@ -675,32 +728,32 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
     installed: list[Path] = []
     succeeded = False
     try:
-        result = _run_hf(REPO_ID, patterns, local_dir=stage, dry_run=False,
-                         max_workers=max_workers, venv=venv, runner=runner)
-        if result.returncode != 0:
-            raise DownloadError(f"hf download завершился с кодом {result.returncode}: {_stdout(result)[-2000:]}")
-        source1, source2 = stage / SOURCE_SUBDIR / shard1, stage / SOURCE_SUBDIR / shard2
-        for key, path in (("shard1", source1), ("shard2", source2)):
-            if not path.is_file() or path.stat().st_size != EXPECTED_SIZES[key]:
-                actual = path.stat().st_size if path.is_file() else "missing"
-                raise DownloadError(f"Проверка {key} не пройдена: {path}; size={actual}; expected={EXPECTED_SIZES[key]}")
+        output = fetch(stage)
+        for item in needed:
+            if not item.valid(stage / item.remote):
+                raise DownloadError(f"Проверка размера или SHA-256 не пройдена: {item.remote}")
         if overwrite:
             backup_dir = stage / "previous"
-            backup_dir.mkdir()
-            for path in (final1, final2):
-                if path.exists():
-                    backup = backup_dir / path.name
-                    os.replace(path, backup)
-                    backups.append((backup, path))
-        for source, dest in ((source1, final1), (source2, final2)):
-            os.replace(source, dest)
-            installed.append(dest)
-        for key, path in (("shard1", final1), ("shard2", final2)):
-            if path.stat().st_size != EXPECTED_SIZES[key]:
-                raise DownloadError(f"Размер установленного {key} изменился после перемещения")
+            backup_dir.mkdir(exist_ok=True)
+            if backup_dir.is_symlink() or backup_dir.is_junction() or any(backup_dir.iterdir()):
+                raise DownloadError(f"Проверьте предыдущую резервную копию: {backup_dir}")
+            for item in needed:
+                if item.path.exists():
+                    if not item.path.is_file():
+                        raise DownloadError(f"Не файл: {item.path}")
+                    backup = backup_dir / item.path.name
+                    os.replace(item.path, backup)
+                    backups.append((backup, item.path))
+        for item in needed:
+            if item.path.exists():
+                raise DownloadError(f"Файл появился во время загрузки: {item.path}")
+            os.replace(stage / item.remote, item.path)
+            installed.append(item.path)
+        for item in components:
+            if item.path.stat().st_size != item.size:
+                raise DownloadError(f"Размер установленного {item.key} изменился после перемещения")
         succeeded = True
-        return {"status": "downloaded", "target": str(target), "shards": [str(final1), str(final2)],
-                "bytes": sum(p.stat().st_size for p in (final1, final2)), "hf_output": _stdout(result)}
+        return {"status": "downloaded", **paths, "bytes": sum(f.size for f in components), "hf_output": output}
     except BaseException:
         for path in reversed(installed):
             path.unlink(missing_ok=True)
@@ -709,9 +762,9 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
                 os.replace(backup, original)
         raise
     finally:
-        lock.unlink(missing_ok=True)
         if succeeded:
             shutil.rmtree(stage, ignore_errors=True)
+        lock.unlink(missing_ok=True)
 
 
 def download_custom(repo_id: str, patterns: list[str], target: Path, *, execute: bool,
@@ -759,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
     reinstall.add_argument("--yes", action="store_true", help="подтвердить замену project HF venv")
     uninstall = sub.add_parser("uninstall", help="удалить только .venv/hf")
     uninstall.add_argument("--yes", action="store_true", help="подтвердить удаление project HF venv")
-    current = sub.add_parser("download-current", help="скачать оба IQ4_XS shard в ModelDirectory из config")
+    current = sub.add_parser("download-current", help="скачать IQ4_XS и включённые компоненты vision/LoRA")
     mode = current.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute", action="store_true")
@@ -797,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
             result = download_current(execute=args.execute, overwrite=args.overwrite,
                                       max_workers=args.max_workers)
             print(f"[{result['status'].upper()}] Target: {result['target']}")
-            for item in result.get("shards", []):
+            for item in result["shards"] + result["extras"]:
                 print(item)
             if result.get("stdout"):
                 print(result["stdout"])

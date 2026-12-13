@@ -13,17 +13,39 @@ POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 
 class PowerShellContractTests(unittest.TestCase):
+    # Each script has its own process and temporary files. No shared patches.
+    PARALLEL_TESTS = True
     TEST_CATEGORY = "integration"
 
     def test_windows_launcher_source_encodings(self):
         bom = b"\xef\xbb\xbf"
         self.assertTrue((ROOT / "qwen4-menu.bat").read_bytes().startswith(b"@echo off"))
-        for directory in ("core", "management", "optimization", "testing"):
-            for path in (ROOT / directory).rglob("*.ps1"):
+        batch = {".bat", ".cmd"}
+        windows = batch | {".ps1", ".psm1", ".psd1"}
+        for folder, dirs, names in os.walk(ROOT):
+            directory = Path(folder)
+            if directory == ROOT:
+                dirs[:] = [d for d in dirs if d in {
+                    "config", "core", "integrations", "lab", "management", "optimization", "testing", "tools"
+                }]
+            if directory == ROOT / "core" and "python313" in dirs:
+                dirs.remove("python313")
+            for name in names:
+                path = directory / name
+                suffix = path.suffix.lower()
+                if suffix not in windows:
+                    continue
                 with self.subTest(path=path.relative_to(ROOT)):
                     source = path.read_bytes()
-                    if not source.isascii():
+                    if suffix in batch:
+                        self.assertTrue(source.isascii(), "cmd.exe needs ASCII without BOM")
+                    else:
                         self.assertTrue(source.startswith(bom), "Windows PowerShell 5.1 needs UTF-8 BOM")
+                        self.assertFalse(source.decode("utf-8-sig").startswith("\ufeff"), "Duplicate BOM")
+                    remaining = source.replace(b"\r\n", b"")
+                    self.assertFalse(b"\r" in remaining, "Unexpected bare CR")
+                    if os.name == "nt":
+                        self.assertFalse(b"\n" in remaining, "Expected CRLF on Windows")
 
     @unittest.skipUnless(POWERSHELL, "PowerShell is required for these contract tests")
     def run_powershell(self, script: Path, *arguments: str) -> str:
@@ -113,8 +135,14 @@ class PowerShellContractTests(unittest.TestCase):
             runner = temp / "runner.ps1"
             child.write_text(
                 "Write-Output 'LIVE-CHILD-OUTPUT'\n"
+                "$ack = Join-Path $PSScriptRoot 'received'\n"
+                "$timer = [Diagnostics.Stopwatch]::StartNew()\n"
+                "while (-not [IO.File]::Exists($ack)) {\n"
+                "    if ($timer.Elapsed.TotalSeconds -ge 5) { exit 9 }\n"
+                "    Start-Sleep -Milliseconds 10\n"
+                "}\n"
                 "1..50 | ForEach-Object { Write-Output ('CHILD-LINE-' + $_) }\n"
-                "Start-Sleep -Seconds 2\n",
+                "Write-Output 'ACK-RECEIVED'\n",
                 encoding="utf-8",
             )
             runner.write_text(
@@ -135,7 +163,11 @@ class PowerShellContractTests(unittest.TestCase):
                 first_line = process.stdout.readline()
                 self.assertIn("LIVE-CHILD-OUTPUT", first_line)
                 self.assertIsNone(process.poll(), "the child had already exited before its output appeared")
+                (temp / "received").touch()
                 output, _ = process.communicate(timeout=10)
+                self.assertIn("ACK-RECEIVED", output)
+                self.assertEqual([line for line in output.splitlines() if line.startswith("CHILD-LINE-")],
+                                 [f"CHILD-LINE-{i}" for i in range(1, 51)])
                 elapsed = time.perf_counter() - started
                 self.assertEqual(process.returncode, 0, first_line + output)
                 self.assertLess(elapsed, 4.0, f"streamed child output was drained too slowly ({elapsed:.2f}s)")

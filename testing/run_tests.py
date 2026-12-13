@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
@@ -181,6 +182,11 @@ class TimedTextTestResult(unittest.TextTestResult):
         self._mark(test, "FAIL")
         super().addFailure(test, err)
 
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self._mark(test, "FAIL" if issubclass(err[0], test.failureException) else "ERROR")
+        super().addSubTest(test, subtest, err)
+
     def addError(self, test, err) -> None:
         self._mark(test, "ERROR")
         super().addError(test, err)
@@ -221,6 +227,31 @@ class TimedTextTestResult(unittest.TextTestResult):
                 f"elapsed={elapsed:.3f}s test={record['test']}"
             )
         super().stopTest(test)
+
+
+class GateSuite(unittest.TestSuite):
+    """Only opt-in, independent subprocess tests may overlap."""
+
+    def run(self, result, debug=False):
+        if (debug or result.failfast or result.buffer or not isinstance(result, TimedTextTestResult)
+                or not all(getattr(t, "PARALLEL_TESTS", False) for t in self)):
+            return super().run(result, debug)
+
+        def run_one(test):
+            local = TimedTextTestResult(result.stream, result.descriptions, 0,
+                                        heartbeat_initial=result.heartbeat_initial,
+                                        heartbeat_interval=result.heartbeat_interval)
+            local._output_lock = result._output_lock
+            unittest.TestSuite([test]).run(local)
+            return local
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for local in pool.map(run_one, self):
+                result.testsRun += local.testsRun
+                for field in ("records", "failures", "errors", "skipped",
+                              "expectedFailures", "unexpectedSuccesses"):
+                    getattr(result, field).extend(getattr(local, field))
+        return result
 
 
 class TimedTextTestRunner(unittest.TextTestRunner):
@@ -273,6 +304,7 @@ def format_timing_summary(records: list[dict[str, object]], suite_seconds: float
     categories = summarize_records(records)
     lines = [
         "", "========== TEST TIMING SUMMARY ==========",
+        "Category totals sum test durations. ALL TESTS shows wall time including overlap.",
         "CATEGORY       TESTS  PASS  FAIL  ERROR  SKIP    TOTAL",
     ]
     for category in CATEGORIES:
@@ -349,7 +381,9 @@ def main() -> int:
             print(f"[FAIL] Test category configuration: {error}", flush=True)
         return 2
 
-    suite = unittest.defaultTestLoader.discover(str(test_dir), pattern="test_*.py")
+    loader = unittest.TestLoader()
+    loader.suiteClass = GateSuite
+    suite = loader.discover(str(test_dir), pattern="test_*.py")
     started_at = datetime.now().astimezone().isoformat()
     started = perf_counter()
     result = TimedTextTestRunner().run(suite)

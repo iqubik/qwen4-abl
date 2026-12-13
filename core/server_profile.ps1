@@ -21,7 +21,7 @@ function Get-QwenLaunchProfile {
         '--moe-cache-mib'='MoeCache'; '--n-cpu-moe'='CpuMoe'
     }
     $numeric = @('Port','Context','Batch','UBatch','Threads','ThreadsBatch','FitTarget','Parallel','MtpDraftMax','MoeCache','CpuMoe')
-    $profile = [ordered]@{ CommandLineAvailable = -not [string]::IsNullOrWhiteSpace($CommandLine) }
+    $profile = [ordered]@{ LoraEnabled = $false; CommandLineAvailable = -not [string]::IsNullOrWhiteSpace($CommandLine) }
     foreach ($field in @($options.Values | Sort-Object -Unique)) {
         $profile[$field] = if ($profile.CommandLineAvailable) { 'not set' } else { 'unknown' }
     }
@@ -35,7 +35,8 @@ function Get-QwenLaunchProfile {
         $parts = $token -split '=', 2
         $option = $parts[0]
         # Never inspect/print API credentials or paths as profile values.
-        if ($option -in @('--api-key','--api-key-file','--model','-m','--mmproj','--chat-template','--chat-template-file','--override-tensor','-ot')) {
+        if ($option -eq '--lora') { $profile.LoraEnabled = $true }
+        if ($option -in @('--lora','--api-key','--api-key-file','--model','-m','--mmproj','--chat-template','--chat-template-file','--override-tensor','-ot')) {
             if ($parts.Count -eq 1 -and $i + 1 -lt $tokens.Count) { $i++ }
             continue
         }

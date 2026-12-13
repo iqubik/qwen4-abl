@@ -1,4 +1,4 @@
-$script:QwenBackendDiagnosticTimeoutSeconds = 30
+﻿$script:QwenBackendDiagnosticTimeoutSeconds = 30
 $script:QwenStartupApiTimeoutSeconds = 3
 $script:QwenStartupPollDelaySeconds = 3
 $script:QwenStartupInferenceTimeoutSeconds = 120
@@ -130,4 +130,26 @@ function Assert-QwenBackendPreflightContract {
         ApiKeyFileSupported = $HelpText.IndexOf('--api-key-file', [StringComparison]::OrdinalIgnoreCase) -ge 0
         ApiKeyEnvSupported = $HelpText.IndexOf('LLAMA_API_KEY', [StringComparison]::OrdinalIgnoreCase) -ge 0
     }
+}
+
+function Get-QwenSwitchWrapperTimeoutSeconds {
+    param(
+        [Parameter(Mandatory)][ValidateRange(1,3600)][int]$StartupTimeoutSeconds,
+        [ValidateRange(1,600)][int]$DiagnosticTimeoutSeconds = $script:QwenBackendDiagnosticTimeoutSeconds,
+        [ValidateRange(1,60)][int]$ReadinessApiTimeoutSeconds = $script:QwenStartupApiTimeoutSeconds,
+        [ValidateRange(1,60)][int]$ReadinessPollDelaySeconds = $script:QwenStartupPollDelaySeconds,
+        [ValidateRange(1,3600)][int]$InferenceTimeoutSeconds = $script:QwenStartupInferenceTimeoutSeconds,
+        [ValidateRange(0,600)][int]$StopTimeoutSeconds = $script:QwenLifecycleStopTimeoutSeconds,
+        [ValidateRange(0,600)][int]$PortReleaseTimeoutSeconds = $script:QwenLifecyclePortReleaseTimeoutSeconds,
+        [ValidateRange(0,300)][int]$SafetyMarginSeconds = 30,
+        [switch]$RestartWithFailureCleanup
+    )
+    # Budget both preflight commands, the final readiness poll (sleep plus 3 API calls),
+    # smoke, one stop (restart or cleanup), and process/logging margin.
+    # Matrix can stop both the previous server and a failed replacement.
+    $stopBudget = $StopTimeoutSeconds + $PortReleaseTimeoutSeconds
+    if ($RestartWithFailureCleanup) { $stopBudget *= 2 }
+    return ($StartupTimeoutSeconds + 2 * $DiagnosticTimeoutSeconds +
+        $ReadinessPollDelaySeconds + 3 * $ReadinessApiTimeoutSeconds +
+        $InferenceTimeoutSeconds + $stopBudget + $SafetyMarginSeconds)
 }

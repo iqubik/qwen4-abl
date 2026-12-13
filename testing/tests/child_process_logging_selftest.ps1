@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\core\child_process.ps1')
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path

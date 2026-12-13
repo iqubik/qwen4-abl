@@ -99,6 +99,15 @@ function Resolve-QwenPath {
     return [IO.Path]::GetFullPath($expanded)
 }
 
+function Get-QwenVisionPath {
+    param([System.Collections.IDictionary]$Config)
+    $path = Resolve-QwenPath $Config['VisionProjector']
+    if ($path -and -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Configured vision projector not found: $path"
+    }
+    return $path
+}
+
 function Get-QwenLoraArguments {
     param([hashtable]$Config)
 

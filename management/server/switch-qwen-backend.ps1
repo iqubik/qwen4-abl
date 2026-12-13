@@ -55,24 +55,6 @@ function Get-QwenSwitchStartParameters {
     return $map
 }
 
-function Get-QwenSwitchWrapperTimeoutSeconds {
-    param(
-        [Parameter(Mandatory)][ValidateRange(1,3600)][int]$StartupTimeoutSeconds,
-        [ValidateRange(1,600)][int]$DiagnosticTimeoutSeconds = $script:QwenBackendDiagnosticTimeoutSeconds,
-        [ValidateRange(1,60)][int]$ReadinessApiTimeoutSeconds = $script:QwenStartupApiTimeoutSeconds,
-        [ValidateRange(1,60)][int]$ReadinessPollDelaySeconds = $script:QwenStartupPollDelaySeconds,
-        [ValidateRange(1,3600)][int]$InferenceTimeoutSeconds = $script:QwenStartupInferenceTimeoutSeconds,
-        [ValidateRange(0,600)][int]$StopTimeoutSeconds = $script:QwenLifecycleStopTimeoutSeconds,
-        [ValidateRange(0,600)][int]$PortReleaseTimeoutSeconds = $script:QwenLifecyclePortReleaseTimeoutSeconds,
-        [ValidateRange(0,300)][int]$SafetyMarginSeconds = 30
-    )
-    # Budget both preflight commands, the final readiness poll (sleep plus 3 API calls),
-    # inference smoke, possible cleanup, and a small process/logging margin.
-    return ($StartupTimeoutSeconds + 2 * $DiagnosticTimeoutSeconds +
-        $ReadinessPollDelaySeconds + 3 * $ReadinessApiTimeoutSeconds +
-        $InferenceTimeoutSeconds + $StopTimeoutSeconds + $PortReleaseTimeoutSeconds + $SafetyMarginSeconds)
-}
-
 function Start-QwenSwitchTarget {
     param(
         [System.Collections.IDictionary]$StartParameters,
@@ -198,6 +180,7 @@ function Invoke-QwenBackendSwitch {
     $previousPaths = Get-QwenPaths -Config $previous
     $targetConfig = Get-QwenConfig -BackendId $TargetBackendId
     $targetPaths = Get-QwenPaths -Config $targetConfig
+    $null = Get-QwenVisionPath -Config $targetConfig
     foreach ($required in @($targetPaths.Server,$targetPaths.Shard1,$targetPaths.Shard2)) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Backend file is missing: $required" }
     }
