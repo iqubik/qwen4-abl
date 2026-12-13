@@ -410,7 +410,7 @@ class HFModelDownloadTests(unittest.TestCase):
             self.assertEqual(result["status"], "downloaded")
             self.assertEqual((self.target / "qwen-shard-00001-of-00002.gguf").stat().st_size, fixture_sizes["shard1"])
             self.assertEqual((self.target / "qwen-shard-00002-of-00002.gguf").stat().st_size, fixture_sizes["shard2"])
-        self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["qwen-shard-00001-of-00002.gguf", "qwen-shard-00002-of-00002.gguf"])
+        self.assertEqual(sorted(p.name for p in self.target.iterdir()), [".hf-qwen4-download.guard", "qwen-shard-00001-of-00002.gguf", "qwen-shard-00002-of-00002.gguf"])
 
     def test_equal_size_corruption_fails_full_check_and_never_replaces_existing_file(self):
         target, shard1, shard2 = hf_model.model_paths()
@@ -458,6 +458,78 @@ class HFModelDownloadTests(unittest.TestCase):
         stage = self.target / ".hf-qwen4-download"
         self.assertTrue((stage / hf_model.SOURCE_SUBDIR / "partial.incomplete").is_file())
         self.assertFalse((self.target / ".hf-qwen4-download.lock").exists())
+
+    def test_process_death_cannot_strand_published_or_previous_shards(self):
+        test_driver = r"""
+import hashlib, os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import hf_model as h
+h.CONFIG=Path(sys.argv[2])
+h.EXPECTED_SIZES={'shard1':4,'shard2':4}
+h.EXPECTED_SHA256=dict.fromkeys(h.EXPECTED_SIZES,hashlib.sha256(b'new!').hexdigest())
+cut=sys.argv[3]
+def fake(repo,patterns,local_dir,**kwargs):
+    for pattern in patterns:
+        p=local_dir/pattern
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_bytes(b'new!')
+    return subprocess.CompletedProcess([],0,stdout='ok')
+h._run_hf=fake
+replace=os.replace
+def stop(source,destination):
+    replace(source,destination)
+    a,b=Path(source),Path(destination)
+    if (cut=='backup' and b.parent.name=='previous'
+        or cut=='install' and a.parent.name==h.SOURCE_SUBDIR and b.suffix=='.gguf'
+        or cut=='commit' and b.name=='publication.json' and '"committed"' in b.read_text()):
+        os._exit(47)
+os.replace=stop
+h.download_current(execute=True,overwrite=True)
+"""
+        for cut in ('backup','install','commit'):
+            with self.subTest(cut=cut):
+                target=self.target / cut
+                target.mkdir(parents=True)
+                config=self.config.read_text(encoding='utf-8').replace(str(self.target),str(target))
+                config_path=self.root / f'case-{cut}.psd1'
+                config_path.write_text(config,encoding='utf-8')
+                names=('qwen-shard-00001-of-00002.gguf','qwen-shard-00002-of-00002.gguf')
+                for name in names:
+                    (target/name).write_bytes(b'old!')
+                child=subprocess.run([sys.executable,'-I','-B','-c',test_driver,
+                                      str(ROOT/'tools'/'model_download'),str(config_path),cut],
+                                     capture_output=True,text=True,timeout=12)
+                self.assertEqual(child.returncode,47,child.stderr)
+                self.assertTrue((target/'.hf-qwen4-download'/'publication.json').exists())
+                observed = []
+                def fake(repo, patterns, local_dir, **kwargs):
+                    observed.append([(target/name).read_bytes() for name in names])
+                    for item in patterns:
+                        path=local_dir/item
+                        path.parent.mkdir(parents=True,exist_ok=True)
+                        path.write_bytes(b'new!')
+                    return subprocess.CompletedProcess([],0,stdout='')
+                sizes=dict.fromkeys(('shard1','shard2'),4)
+                hashes=dict.fromkeys(sizes,hashlib.sha256(b'new!').hexdigest())
+                with patch.object(hf_model,'CONFIG',config_path), patch.object(hf_model,'EXPECTED_SIZES',sizes), \
+                     patch.object(hf_model,'EXPECTED_SHA256',hashes), patch.object(hf_model,'_run_hf',side_effect=fake):
+                    outcome=hf_model.download_current(execute=True,overwrite=True)
+                self.assertEqual(observed,[] if cut=='commit' else [[b'old!',b'old!']])
+                self.assertEqual(outcome['publication_recovered'],'committed' if cut=='commit' else 'publishing')
+                self.assertEqual([(target/name).read_bytes() for name in names],[b'new!',b'new!'])
+                self.assertFalse((target/'.hf-qwen4-download').exists())
+
+    def test_live_kernel_lock_and_abandoned_fetch_fail_closed(self):
+        self.target.mkdir(parents=True)
+        with hf_model._publication_guard(self.target):
+            with self.assertRaises(hf_model.DownloadError):
+                hf_model.download_current(execute=True,runner=lambda *a, **k: self.fail('must not fetch'))
+        stage=self.target/'.hf-qwen4-download'
+        stage.mkdir()
+        (stage/'fetching.json').write_text('{}', encoding='utf-8')
+        with self.assertRaisesRegex(hf_model.DownloadError,'fetching.json'):
+            hf_model.download_current(execute=True,runner=lambda *a, **k: self.fail('must not fetch'))
 
     def test_stale_download_lock_fails_closed(self):
         self.make_managed_venv()

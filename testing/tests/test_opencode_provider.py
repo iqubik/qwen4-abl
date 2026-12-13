@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 from opencode_provider import *
+import opencode_provider as provider_module
 
 KEY = 'unit-test-key'
 ALIAS = 'qwen4-test-model'
@@ -98,6 +99,48 @@ class ProviderTest(unittest.TestCase):
         options = dict(config_path=self.config, port=self.server.port, key_file=self.key, timeout=5)
         options.update(kwargs)
         return sync(**options)
+
+    def test_probe_preserves_concurrent_unrelated_provider_and_theme(self):
+        self.seed()
+        def probe(*args, **kwargs):
+            current=json.loads(self.config.read_text(encoding='utf-8'))
+            current['theme']='new-theme'
+            current['providers']['other']={'name':'new-provider'}
+            self.config.write_text(json.dumps(current),encoding='utf-8')
+            return {'model_id':ALIAS,'context':32768,'caps':{},'multilingual_lora':False}
+        with mock.patch.object(provider_module,'probe_server',side_effect=probe):
+            result=self.sync()
+        final=json.loads(self.config.read_text(encoding='utf-8'))
+        self.assertEqual(final['theme'],'new-theme')
+        self.assertEqual(final['providers']['other'],{'name':'new-provider'})
+        self.assertIn(DEFAULT_PROVIDER_ID,final['providers'])
+        self.assertEqual(json.loads(result.backup_path.read_text(encoding='utf-8'))['theme'],'new-theme')
+
+    def test_managed_provider_change_during_probe_stops(self):
+        self.seed()
+        def probe(*args, **kwargs):
+            current=json.loads(self.config.read_text(encoding='utf-8'))
+            current['providers'][DEFAULT_PROVIDER_ID]={'name':'manual'}
+            self.config.write_text(json.dumps(current),encoding='utf-8')
+            return {'model_id':ALIAS,'context':32768,'caps':{},'multilingual_lora':False}
+        with mock.patch.object(provider_module,'probe_server',side_effect=probe):
+            with self.assertRaisesRegex(SyncError,'changed during probe'):
+                self.sync()
+        self.assertEqual(json.loads(self.config.read_text(encoding='utf-8'))['providers'][DEFAULT_PROVIDER_ID],{'name':'manual'})
+
+    def test_late_write_conflict_stops_without_replacing_config(self):
+        self.seed()
+        real=provider_module.atomic_text
+        def atomic(path,text,*,before_replace):
+            def race():
+                path.write_bytes(b'{"theme":"late edit"}')
+                before_replace()
+            return real(path,text,before_replace=race)
+        with mock.patch.object(provider_module,'atomic_text',side_effect=atomic):
+            with self.assertRaisesRegex(SyncError,'config changed during sync'):
+                self.sync(offline=True,model_id=ALIAS,context=32768)
+        self.assertEqual(self.config.read_bytes(),b'{"theme":"late edit"}')
+        self.assertEqual(len(list(self.root.glob('.opencode.json.*'))),0)
 
     def test_strip_jsonc(self):
         text = '''{

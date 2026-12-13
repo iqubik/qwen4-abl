@@ -126,7 +126,12 @@ def answer_object_diagnostics(text):
 
 
 def score(manifest, text):
-    expected=manifest['expected']; groups=manifest['groups']
+    if not isinstance(manifest,dict): raise ValueError('oracle must be an object')
+    expected=manifest.get('expected'); groups=manifest.get('groups')
+    if not isinstance(expected,dict) or not expected or any(not isinstance(k,str) or not k.strip() for k in expected):
+        raise ValueError('oracle needs a non-empty expected object with non-empty keys')
+    if not isinstance(groups,dict) or groups.keys()!=expected.keys() or any(not isinstance(v,str) or not v.strip() for v in groups.values()):
+        raise ValueError('oracle groups must label exactly the expected keys')
     fmt,obj,error=answer_object_diagnostics(text)
     if obj is None:
         return {'valid_json':False,'error':error,'correct':0,'total':len(expected),'passed':False,'per_key':{},'per_group':{},
@@ -142,12 +147,24 @@ def score(manifest, text):
 
 def score_response(manifest, response):
     # Works with raw assistant text or a complete /v1/chat/completions response.
-    if not isinstance(response,dict) or 'choices' not in response:
-        raise ValueError('API response with choices required')
-    choice=response['choices'][0]; result=score(manifest, choice['message'].get('content') or '')
+    choices=response.get('choices') if isinstance(response,dict) else None
+    if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],dict):
+        raise ValueError('API response must contain exactly one choice')
+    choice=choices[0]; message=choice.get('message')
+    if (type(choice.get('index',0)) is not int or choice.get('index',0)!=0 or not isinstance(message,dict)
+            or message.get('role','assistant')!='assistant' or not isinstance(message.get('content'),str)
+            or message.get('tool_calls') or message.get('function_call')):
+        raise ValueError('API response must contain one text-only assistant message')
+    if 'model' in response and (not isinstance(response['model'],str) or not response['model'].strip()):
+        raise ValueError('invalid API model alias')
+    usage=response.get('usage')
+    if not isinstance(usage,dict): raise ValueError('API usage object required')
+    details=usage.get('prompt_tokens_details')
+    if details is not None and not isinstance(details,dict): raise ValueError('invalid API prompt token details')
+    result=score(manifest,message['content'])
     result['finish_reason']=choice.get('finish_reason')
-    usage=response.get('usage') or {}; result['prompt_tokens']=usage.get('prompt_tokens')
-    result['cached_tokens']=(usage.get('prompt_tokens_details') or {}).get('cached_tokens')
+    result['prompt_tokens']=usage.get('prompt_tokens')
+    result['cached_tokens']=(details or {}).get('cached_tokens')
     result['timings']=response.get('timings')
     # Quality validity is distinct from answer correctness. Actual prompt size must be independently checked.
     result['context_measurement_valid']=isinstance(result['prompt_tokens'],int) and 100000<=result['prompt_tokens']<=125000
@@ -171,8 +188,8 @@ def main():
         else:
             for label,path in (('manifest',a.manifest),('response',a.response)):
                 if not path.is_file(): p.error(f'{label} file does not exist or is not a file: {path}')
-            m=json.loads(a.manifest.read_text(encoding='utf-8-sig')); raw=a.response.read_text(encoding='utf-8-sig')
-            result=score_response(m,json.loads(raw)) if a.api_response else score(m,raw)
+            m=strict_json(a.manifest.read_text(encoding='utf-8-sig')); raw=a.response.read_text(encoding='utf-8-sig')
+            result=score_response(m,strict_json(raw)) if a.api_response else score(m,raw)
             if a.out: dump(a.out,result)
             print(json.dumps(result,ensure_ascii=False,indent=2))
             raise SystemExit(0 if result.get('quality_gate_passed',result['passed']) else 1)

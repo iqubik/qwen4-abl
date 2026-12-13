@@ -157,7 +157,7 @@ def is_generated_path(relative: PurePosixPath | str) -> bool:
         return True
     if name.startswith("tester_tmp_") or name.startswith("tester_log_"):
         return True
-    if rel.parts and rel.parts[0].casefold() == "tmp" and rel.as_posix().casefold() != "tmp/agents.md":
+    if rel.parts and rel.parts[0].casefold() == "tmp":
         return True
     # One-off handoff archive created to send core/python313 to an auditor.
     # It is not a project source file and must not appear even in tree metadata.
@@ -171,8 +171,8 @@ def is_excluded_directory(relative: PurePosixPath | str) -> bool:
     parts = [part.casefold() for part in rel.parts]
     if not parts:
         return False
-    # Keep tmp/ visible for the maintained AGENTS.md, but never traverse generated temp subtrees.
-    if len(parts) > 1 and parts[0] == "tmp":
+    # Everything under tmp/ is generated output; never traverse it.
+    if parts[0] == "tmp":
         return True
     # Keep the runtime root visible, but never traverse vendor subtrees.
     if is_embedded_python_path(rel) and len(parts) > 2:

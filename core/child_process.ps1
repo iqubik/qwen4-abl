@@ -27,7 +27,8 @@ function Invoke-LoggedNativeCommand {
         [Parameter(Mandatory)][string]$Executable,
         [string[]]$Arguments = @(),
         [Parameter(Mandatory)][string]$LogPath,
-        [string]$CommandLabel = ''
+        [string]$CommandLabel = '',
+        [scriptblock]$DisplayLine
     )
 
     $parent = Split-Path -Parent $LogPath
@@ -66,12 +67,22 @@ function Invoke-LoggedNativeCommand {
             if (-not $stdoutDone -and $stdoutTask.IsCompleted) {
                 $line = $stdoutTask.GetAwaiter().GetResult()
                 if ($null -eq $line) { $stdoutDone = $true }
-                else { $writer.WriteLine($line); [Console]::WriteLine($line); $stdoutTask = $process.StandardOutput.ReadLineAsync() }
+                else {
+                    $writer.WriteLine($line)
+                    if ($DisplayLine) { & $DisplayLine $line | Out-Null }
+                    else { [Console]::WriteLine($line) }
+                    $stdoutTask = $process.StandardOutput.ReadLineAsync()
+                }
             }
             if (-not $stderrDone -and $stderrTask.IsCompleted) {
                 $line = $stderrTask.GetAwaiter().GetResult()
                 if ($null -eq $line) { $stderrDone = $true }
-                else { $writer.WriteLine($line); [Console]::WriteLine($line); $stderrTask = $process.StandardError.ReadLineAsync() }
+                else {
+                    $writer.WriteLine($line)
+                    if ($DisplayLine) { & $DisplayLine $line | Out-Null }
+                    else { [Console]::WriteLine($line) }
+                    $stderrTask = $process.StandardError.ReadLineAsync()
+                }
             }
             $pendingTasks = @()
             if (-not $stdoutDone) { $pendingTasks += $stdoutTask }

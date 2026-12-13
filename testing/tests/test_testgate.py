@@ -2,14 +2,17 @@
 
 import contextlib
 import io
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from testgate import _isolated_test_environment, _run_step
+from testgate import _enable_ansi, _highlights, _isolated_test_environment, _run_step, _source_snapshot, _source_verdict, _styled
 
 
 class TestGateLoggingTests(unittest.TestCase):
@@ -34,6 +37,120 @@ class TestGateLoggingTests(unittest.TestCase):
             self.assertIn("TESTGATE_LOG_MARKER", step_log.read_text(encoding="utf-8"))
             self.assertIn("TESTGATE_LOG_MARKER", combined_log.read_text(encoding="utf-8"))
 
+    def test_palette_colors_only_progress_tags(self):
+        heading = "===== QWEN4 LOCAL LAB - TEST GATE ====="
+        normal = "[TEST DONE] category=unit status=PASS elapsed=0.1s"
+        failure = "[TEST DONE] category=unit status=ERROR elapsed=0.1s"
+        self.assertIn("\x1b[36m", _styled(heading, True))
+        self.assertIn("\x1b[32m", _styled("[PASS] TEST GATE: ok", True))
+        self.assertEqual("\x1b[32m[TEST DONE]\x1b[0m" + normal[len("[TEST DONE]"):], _styled(normal, True))
+        self.assertEqual("\x1b[36m[TEST START]\x1b[0m test=sample", _styled("[TEST START] test=sample", True))
+        skipped = normal.replace("PASS", "SKIP")
+        self.assertEqual("\x1b[33m[TEST DONE]\x1b[0m" + skipped[len("[TEST DONE]"):], _styled(skipped, True))
+        self.assertEqual("\x1b[32m[PASS]\x1b[0m menu check", _styled("[PASS] menu check", True))
+        self.assertEqual("\x1b[31m[TEST DONE]\x1b[0m" + failure[len("[TEST DONE]"):], _styled(failure, True))
+        self.assertEqual(failure, _styled(failure, False))
+
+    def test_summary_highlights_only_meaningful_fields_and_keeps_layout(self):
+        cases = {
+            "CATEGORY       TESTS  PASS  FAIL  ERROR  SKIP    TOTAL":
+                [("CATEGORY       TESTS  PASS  FAIL  ERROR  SKIP    TOTAL", "Cyan")],
+            "integration     128   120     1      2     5    48.592s":
+                [("120", "Green"), ("1", "Red"), ("2", "Red"), ("5", "Yellow")],
+            "unit            131   131     0      0     0    4.866s": [("131", "Green")],
+            "entrypoint        0     0     0      0     0    0.000s": [],
+            "ALL TESTS       263                            42.317s":
+                [("ALL TESTS", "Cyan"), ("263", "Cyan"), ("42.317s", "Cyan")],
+            "TOP 10 SLOWEST TESTS": [("TOP 10 SLOWEST TESTS", "Cyan")],
+            " 1.    5.489s [integration/PASS] test_name":
+                [("5.489s", "Cyan"), ("PASS", "Green")],
+            "10.    2.281s [unit/ERROR] test_name": [("2.281s", "Cyan"), ("ERROR", "Red")],
+            " 2.    2.000s [unit/XFAIL] test_name": [("2.000s", "Cyan"), ("XFAIL", "Yellow")],
+            "[PASS] management/server/start-qwen4-abliterated.ps1": [("[PASS]", "Green")],
+            "[TEST TIMINGS JSON] C:/test.json": [("[TEST TIMINGS JSON]", "Cyan")],
+            "Entries: 23; PowerShell AST checks: 14; failures: 1":
+                [("Entries:", "Cyan"), ("PowerShell AST checks:", "Cyan"), ("1", "Red")],
+            "[TESTGATE SOURCE] UNVERIFIED": [("[TESTGATE SOURCE]", "Cyan"), ("UNVERIFIED", "Yellow")],
+            "  ЗАБЛОКИРОВАНО: sample": [("ЗАБЛОКИРОВАНО:", "Yellow")],
+            "  Каталог: C:/repo/tmp": [],
+        }
+        for row, expected in cases.items():
+            with self.subTest(row=row):
+                self.assertEqual([(row[a:b], c) for a,b,c in _highlights(row)], expected)
+                styled = _styled(row + "\n", True)
+                import re
+                self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", styled), row + "\n")
+
+    @unittest.skipUnless(shutil.which("powershell.exe") or shutil.which("pwsh"), "PowerShell required")
+    def test_menu_and_direct_summary_share_color_spans(self):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        samples = [
+            "===== section =====", "CATEGORY       TESTS  PASS  FAIL  ERROR  SKIP    TOTAL",
+            "unit            131   131     0      0     0    4.866s",
+            "integration     128   120     1      2     5    48.592s",
+            "entrypoint        0     0     0      0     0    0.000s",
+            "ALL TESTS       263                            42.317s", "TOP 10 SLOWEST TESTS",
+            " 1.    5.489s [integration/PASS] test_name", "10.    2.281s [unit/ERROR] test_name",
+            " 2.    2.000s [unit/XFAIL] test_name", "  something without a tag",
+            "[TEST START] category=unit test=sample", "[TEST DONE] category=unit status=SKIP elapsed=0.1s",
+            "[PASS] management/server/start-qwen4-abliterated.ps1", "[TEST TIMINGS JSON] C:/test.json",
+            "Entries: 23; PowerShell AST checks: 14; failures: 1",
+            "[TESTGATE SOURCE] UNCHANGED", "[TESTGATE SOURCE] CHANGED", "[TESTGATE SOURCE] UNVERIFIED",
+            "  ЗАБЛОКИРОВАНО: sample",
+        ]
+        driver = """
+param($Menu, $Samples)
+$ErrorActionPreference = 'Stop'
+$t=$null; $e=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Menu,[ref]$t,[ref]$e)
+if ($e) { throw ($e -join '; ') }
+$fn=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-QwenTestGateHighlights'},$true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$result = foreach ($line in (Get-Content -LiteralPath $Samples -Raw | ConvertFrom-Json)) {
+    [pscustomobject]@{Spans=@(Get-QwenTestGateHighlights $line)}
+}
+ConvertTo-Json -InputObject @($result) -Depth 6 -Compress
+"""
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            ps, sample = path / "colors.ps1", path / "samples.json"
+            ps.write_text(driver, encoding="utf-8-sig")
+            sample.write_text(json.dumps(samples), encoding="ascii")
+            result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                     "-File", str(ps), str(root / "management" / "qwen4-menu.ps1"), str(sample)],
+                                    capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        spans = [[(s["Start"],s["End"],s["Color"]) for s in row["Spans"]]
+                 for row in json.loads(result.stdout)]
+        self.assertEqual(spans, [_highlights(sample) for sample in samples])
+
+    def test_color_respects_redirected_console_and_no_color(self):
+        with mock.patch.dict(os.environ, {"NO_COLOR": ""}), mock.patch("testgate.sys.stdout") as console:
+            console.isatty.return_value = True
+            self.assertFalse(_enable_ansi())
+        with mock.patch("testgate.sys.stdout") as console:
+            console.isatty.return_value = False
+            self.assertFalse(_enable_ansi())
+
+    def test_children_get_eof_and_escape_codes_never_enter_logs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            step, combined = folder / "child.log", folder / "combined.log"
+            code = ("import sys; assert sys.stdin.read() == ''; "
+                    "print('\\x1b[92m[PASS] quiet child\\x1b[0m'); "
+                    "print('[WARN] example')")
+            terminal = io.StringIO()
+            with contextlib.redirect_stdout(terminal):
+                self.assertEqual(_run_step("isolation", [sys.executable, "-B", "-c", code],
+                                           os.environ.copy(), step, combined, ansi=True), 0)
+            for log in (step, combined):
+                lines = log.read_text(encoding="utf-8")
+                self.assertIn("[PASS] quiet child\n", lines)
+                self.assertNotIn(chr(27), lines)
+            self.assertNotIn("\x1b[92m", terminal.getvalue())
+            self.assertIn("\x1b[33m[WARN]\x1b[0m", terminal.getvalue())
+
     def test_unittest_temporary_directory_uses_repository_tmp(self):
         root = Path(__file__).resolve().parents[2]
         temp_root = Path(tempfile.gettempdir()).resolve()
@@ -55,6 +172,37 @@ class TestGateLoggingTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("must be inside repository tmp", result.stdout)
         self.assertFalse(outside.exists(), "rejected external temp path must not be created")
+
+    def test_source_receipt_detects_staging_deletion_and_new_file_edits(self):
+        env=_isolated_test_environment(os.environ)
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp).resolve()
+            def git(*args):
+                subprocess.run(['git','-c',f'safe.directory={root.as_posix()}','-C',str(root),*args],
+                               env=env,check=True,capture_output=True,timeout=10)
+            self.assertEqual(_source_snapshot(root,env)['status'],'NOT_AVAILABLE')
+            git('init','-q')
+            (root/'tracked.py').write_bytes(b'original')
+            (root/'.gitignore').write_bytes(b'ignored.txt\n')
+            git('add','--','tracked.py','.gitignore')
+            git('-c','user.name=TestGate Fixture','-c','user.email=fixture@example.invalid',
+                '-c','commit.gpgsign=false','-c','core.hooksPath=./.git/nohooks','commit','-qm','fixture')
+            clean=_source_snapshot(root,env)
+            self.assertEqual(clean['status'],'CAPTURED')
+            (root/'ignored.txt').write_bytes(b'not source')
+            self.assertEqual(_source_verdict(clean,_source_snapshot(root,env)),'UNCHANGED')
+            (root/'new.py').write_bytes(b'first')
+            first=_source_snapshot(root,env)
+            self.assertEqual(_source_verdict(clean,first),'CHANGED')
+            (root/'new.py').write_bytes(b'other')
+            second=_source_snapshot(root,env)
+            self.assertEqual(_source_verdict(first,second),'CHANGED')
+            git('add','--','new.py')
+            staged=_source_snapshot(root,env)
+            self.assertEqual(second['worktree_sha256'],staged['worktree_sha256'])
+            self.assertNotEqual(second['index_sha256'],staged['index_sha256'])
+            (root/'tracked.py').unlink()
+            self.assertEqual(_source_verdict(staged,_source_snapshot(root,env)),'CHANGED')
 
     def test_testgate_log_layout_is_under_repository_tmp(self):
         root = Path(__file__).resolve().parents[2]

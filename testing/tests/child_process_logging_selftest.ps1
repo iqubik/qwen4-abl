@@ -10,6 +10,19 @@ $logPath = Join-Path $tempRoot ($stamp + '.log')
 $descendantPath = $null
 $descendantLog = $null
 $descendantPidPath = $null
+function Get-RegressionDescendant([string]$ReceiptPath, [string]$ExpectedExecutable) {
+    if (-not $ReceiptPath -or -not (Test-Path -LiteralPath $ReceiptPath)) { return $null }
+    $receipt = (Get-Content -LiteralPath $ReceiptPath -Raw).Trim() -split ';',2
+    if ($receipt.Count -ne 2 -or $receipt[0] -notmatch '^[1-9][0-9]*$' -or $receipt[1] -notmatch '^[1-9][0-9]*$') { return $null }
+    try {
+        $process = Get-Process -Id ([int]$receipt[0]) -ErrorAction Stop
+        if ($process.Path -ieq $ExpectedExecutable -and $process.StartTime.ToUniversalTime().Ticks -eq [long]$receipt[1]) {
+            return $process
+        }
+    } catch {}
+    return $null
+}
+
 try {
     @(
         "Write-Output 'CHILD-STDOUT-REGRESSION'",
@@ -19,11 +32,20 @@ try {
 
     $currentProcess = Get-Process -Id $PID -ErrorAction Stop
     $executable = $currentProcess.Path
+    $displayed = New-Object 'System.Collections.Generic.List[string]'
     $exitCode = Invoke-LoggedNativeCommand -Executable $executable `
         -Arguments @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$childPath) `
-        -LogPath $logPath -CommandLabel 'child-process logging self-test'
+        -LogPath $logPath -CommandLabel 'child-process logging self-test' -DisplayLine {
+            param($Line)
+            $displayed.Add("display:$Line")
+            'rendering must not contaminate the native exit code'
+        }
     $content = Get-Content -LiteralPath $logPath -Raw
     if ($exitCode -ne 7) { throw "Expected child exit code 7, got $exitCode." }
+    foreach ($expected in @('CHILD-STDOUT-REGRESSION','CHILD-STDERR-REGRESSION')) {
+        if (-not $displayed.Contains("display:$expected")) { throw "Renderer missed '$expected'." }
+    }
+    if ($content.Contains('display:') -or $content.Contains('rendering must not contaminate')) { throw 'Renderer contaminated plain log.' }
     foreach ($expected in @('CHILD-STDOUT-REGRESSION','CHILD-STDERR-REGRESSION','EXIT_CODE: 7')) {
         if (-not $content.Contains($expected)) { throw "Child output log missed '$expected'. Content: $content" }
     }
@@ -39,7 +61,7 @@ try {
         '$startInfo.UseShellExecute = $false',
         '$startInfo.CreateNoWindow = $true',
         '$grandchild = [System.Diagnostics.Process]::Start($startInfo)',
-        "Set-Content -LiteralPath '$descendantPidPath' -Value `$grandchild.Id",
+        (("Set-Content -LiteralPath '{0}' -Value " -f $descendantPidPath) + '("{0};{1}" -f $grandchild.Id,$grandchild.StartTime.ToUniversalTime().Ticks)'),
         "Write-Output 'CHILD-EXITED-WITH-LIVE-DESCENDANT'",
         'exit 0'
     ) | Set-Content -LiteralPath $descendantPath -Encoding UTF8
@@ -50,10 +72,9 @@ try {
     $startedAt.Stop()
     if ($descendantExitCode -ne 0) { throw "Expected descendant regression child exit code 0, got $descendantExitCode." }
     if (-not (Test-Path -LiteralPath $descendantPidPath)) { throw 'Descendant regression did not record its child PID.' }
-    $grandchildProcessId = [int](Get-Content -LiteralPath $descendantPidPath -Raw)
     if ($startedAt.Elapsed.TotalSeconds -ge 5) { throw "Wrapper waited for an inherited output handle after its child exited ($([math]::Round($startedAt.Elapsed.TotalSeconds, 2)) seconds)." }
-    $grandchild = Get-CimInstance Win32_Process -Filter "ProcessId=$grandchildProcessId" -ErrorAction SilentlyContinue
-    if (-not $grandchild -or $grandchild.CommandLine -notmatch 'Start-Sleep -Seconds 12') {
+    $grandchild = Get-RegressionDescendant $descendantPidPath $executable
+    if (-not $grandchild) {
         throw 'The output-holding descendant was not still alive when the wrapper returned.'
     }
     $descendantContent = Get-Content -LiteralPath $descendantLog -Raw
@@ -62,13 +83,10 @@ try {
     }
     Write-Host 'Child-process logging contract self-test PASS.' -ForegroundColor Green
 } finally {
-    if (Test-Path -LiteralPath $descendantPidPath) {
-        $descendantProcessId = [int](Get-Content -LiteralPath $descendantPidPath -Raw)
-        $descendant = Get-CimInstance Win32_Process -Filter "ProcessId=$descendantProcessId" -ErrorAction SilentlyContinue
-        if ($descendant -and $descendant.Name -in @('pwsh.exe','powershell.exe') -and $descendant.CommandLine -match 'Start-Sleep -Seconds 12') {
-            Stop-Process -Id $descendantProcessId -Force -ErrorAction SilentlyContinue
-            try { Wait-Process -Id $descendantProcessId -Timeout 3 -ErrorAction SilentlyContinue } catch {}
-        }
+    $descendant = Get-RegressionDescendant $descendantPidPath $executable
+    if ($descendant) {
+        Stop-Process -InputObject $descendant -Force -ErrorAction SilentlyContinue
+        try { Wait-Process -InputObject $descendant -Timeout 3 -ErrorAction SilentlyContinue } catch {}
     }
     Remove-Item -LiteralPath $descendantPath,$descendantLog,$descendantPidPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $childPath,$logPath -Force -ErrorAction SilentlyContinue

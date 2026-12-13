@@ -57,6 +57,64 @@ class PowerShellContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         return result.stdout
 
+    def test_menu_accepts_literal_and_current_profile_defaults_without_evaluating_expressions(self):
+        driver = r"""
+param($Root,$Fixture)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'core\common.ps1')
+$t=$null; $e=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'management\qwen4-menu.ps1'),[ref]$t,[ref]$e)
+if ($e) { throw ($e -join '; ') }
+foreach ($name in @('Get-AstLiteralValue','Get-TopLevelParameterSchema','Get-EntryParameterSchema',
+                   'Get-PromptMeta','Get-ArgumentValue','Convert-ToBooleanDefault','Complete-QwenMenuLine',
+                   'Get-QwenMenuStartDefaults','Format-QwenMenuDefault','Get-EntryParameters')) {
+    $def=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    . ([scriptblock]::Create($def.Extent.Text))
+}
+function Get-QwenConfig {
+    return @{ContextSize=98304;Port=20082;BatchSize=1024;UBatchSize=512;Threads=7;CacheTypeK='q8_0';CacheTypeV='q5_0'}
+}
+function Read-YesNo { param($Prompt,$Default) return ($script:custom -and $Prompt -match 'KV, batch') }
+function Read-RequiredText {
+    param($Prompt,$Default,$Candidates,[switch]$PathCompletion,[switch]$Required)
+    if ($script:custom -and $Prompt -eq 'Batch override') { return '768' }
+    return $Default
+}
+$start = [pscustomobject]@{
+    Id='start'; Kind='PowerShell'; GenericWizard=$false; AskSwitches=@()
+    Prompts=@{ ContextSize=@{Label='Context'}; Port=@{Label='Port'};
+               BatchSize=@{Label='Batch override';Advanced=$true}; UBatchSize=@{Advanced=$true};
+               CacheTypeK=@{Advanced=$true}; CacheTypeV=@{Advanced=$true}; Threads=@{Advanced=$true};
+               FitTarget=@{Advanced=$true}; FlashAttention=@{Label='Flash';Advanced=$true} }
+}
+$script:custom=$false
+$startPath=Join-Path $Root 'management\server\start-qwen4-abliterated.ps1'
+$d=Get-EntryParameters $start $startPath
+if ($d.ContextSize -ne 98304 -or $d.Port -ne 20082 -or $d.BatchSize -ne 1024 -or
+    $d.UBatchSize -ne 512 -or $d.FitTarget -ne 1024 -or $d.Threads -ne 7 -or
+    $d.CacheTypeV -ne 'q5_0' -or $d.FlashAttention -ne 'on' -or $d.ContainsKey('Restart')) {
+    throw 'Menu did not preserve the current profile defaults.'
+}
+$script:custom=$true
+$d=Get-EntryParameters $start $startPath
+if ($d.BatchSize -ne 768 -or $d.UBatchSize -ne 512 -or $d.FitTarget -ne 1024) { throw 'Explicit input must override only its field.' }
+$generic=[pscustomobject]@{Id='fixture';Kind='PowerShell';GenericWizard=$true;AskSwitches=@();
+                          Prompts=@{ Count=@{Label='Count'} }}
+$d=Get-EntryParameters $generic $Fixture
+if ($d['Count'] -ne 1024 -or $d.Mode -ne 'only' -or $d.ContainsKey('Computed')) { throw 'Literal defaults or delegation failed.' }
+if ((Complete-QwenMenuLine -Text '' -Default '1024') -ne '1024') { throw 'Enter did not choose the visible default.' }
+if ((Complete-QwenMenuLine -Text '512' -Default '1024') -ne '512') { throw 'Explicit input did not win.' }
+'Menu parameter defaults contract PASS.'
+"""
+        fixture_source = "param([int]$Count=1024,[ValidateSet('only')][string]$Mode,[string]$Computed=$(throw 'must not evaluate'))"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            ps, fixture = path / "defaults.ps1", path / "parameters.ps1"
+            ps.write_text(driver, encoding="utf-8-sig")
+            fixture.write_text(fixture_source, encoding="utf-8-sig")
+            output = self.run_powershell(ps, str(ROOT), str(fixture))
+        self.assertIn("Menu parameter defaults contract PASS.", output)
+
     def test_api_smoke_accepts_null_and_empty_tool_calls_but_rejects_calls(self):
         output = self.run_powershell(
             ROOT / "testing" / "smoke" / "test-qwen4-api.ps1", "-ContractSelfTest"
@@ -66,6 +124,10 @@ class PowerShellContractTests(unittest.TestCase):
     def test_benchmark_timing_pairs_by_slot_and_task_and_reads_appends(self):
         output = self.run_powershell(ROOT / "testing" / "tests" / "benchmark_timing_selftest.ps1")
         self.assertIn("Benchmark timing contract self-test PASS.", output)
+
+    def test_legacy_matrix_fails_closed_on_missing_evidence_and_unknown_launch(self):
+        output = self.run_powershell(ROOT / "testing" / "tests" / "legacy_matrix_selftest.ps1")
+        self.assertIn("Legacy matrix self-test PASS.", output)
 
     def test_backend_preflight_captures_native_streams_and_contract(self):
         output = self.run_powershell(ROOT / "testing" / "tests" / "backend_preflight_selftest.ps1")
@@ -112,6 +174,7 @@ class PowerShellContractTests(unittest.TestCase):
             [powershell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass",
              "-File", str(ROOT / "management" / "qwen4-menu.ps1"), "-Filter", "diagnose"],
             cwd=ROOT, input="\ny\nq\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
             env=env, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout[-3000:])

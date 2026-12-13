@@ -32,4 +32,19 @@ class ApiTest(unittest.TestCase):
             with self.assertRaises(ProtocolError): s.feed(json.dumps(bad),.1)
         s.feed(json.dumps({'id':'r','model':ALIAS,'system_fingerprint':'f'}),.2)
         with self.assertRaises(ProtocolError): s.feed(json.dumps({'id':'r','model':ALIAS,'system_fingerprint':'g'}),.3)
+    def test_terminal_rejects_late_choice_even_with_duplicate_finish(self):
+        for late in ({'delta':{'content':'late'}}, {'finish_reason':'stop'}, {'delta':{'tool_calls':[{}]}}):
+            s=SSE()
+            s.feed(json.dumps({'choices':[{'finish_reason':'stop'}]}),.1)
+            with self.assertRaisesRegex(ProtocolError,'after terminal'):
+                s.feed(json.dumps({'choices':[late]}),.2)
+
+    def test_terminal_metadata_can_repeat_exactly_but_cannot_change(self):
+        for field in ('usage','timings'):
+            s=SSE()
+            s.feed(json.dumps({'choices':[{'finish_reason':'stop'}], field:{'n':1}}),.1)
+            s.feed(json.dumps({'choices':[],field:{'n':1}}),.2)
+            with self.assertRaisesRegex(ProtocolError,'conflicting SSE'):
+                s.feed(json.dumps({'choices':[],field:{'n':True}}),.3)
+
     def test_prefix(self): self.assertEqual(common_prefix([1,2,3,4],[1,2,5]),2)

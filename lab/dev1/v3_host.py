@@ -365,7 +365,6 @@ class Telemetry:
         try: self.host.assert_exclusive(check_own_port=False)
         except OwnershipError as exc: self._fail(str(exc),'RUNNER_FAILURE')
         age=max(0.,observed_at-self.last_gpu_at) if self.last_gpu_at is not None else None
-        gpu_for_memory=self.last_gpu if age is not None and age<30 else None
         row['gpu_sample_age_seconds']=age
         ram=row.get('free_ram_gib'); ram_mib=ram*1024 if number(ram) else None
         vram_mib=gpu.get('memory.free') if gpu is not None else None

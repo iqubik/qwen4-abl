@@ -120,9 +120,10 @@ class RepositoryLayoutTest(unittest.TestCase):
         # One-off transfer archives are not repository runtime artifacts and
         # are deliberately not part of this contract.
         for rel in ('data/secrets/api-key.txt', 'data/state/server.pid', 'data/state/matrix-runner.pid'):
-            ignored = subprocess.run(['git', 'check-ignore', '--quiet', rel], cwd=ROOT)
+            ignored = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', 'check-ignore', '--quiet', rel], cwd=ROOT)
             self.assertEqual(ignored.returncode, 0, f'{rel} is not ignored by Git')
-            tracked = subprocess.run(['git', 'ls-files', '--', rel], cwd=ROOT, stdout=subprocess.PIPE)
+            tracked = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', 'ls-files', '--', rel], cwd=ROOT, stdout=subprocess.PIPE)
+            self.assertEqual(tracked.returncode, 0)
             self.assertEqual(tracked.stdout.strip(), b'', f'{rel} is tracked by Git')
 
     def test_only_deepseek_opencode_connector_is_registered(self):
@@ -203,10 +204,8 @@ class RepositoryLayoutTest(unittest.TestCase):
         self.assertIn('/source_*.zip', ignore)
         self.assertIn('/data/state/latest-log.txt', ignore)
         self.assertIn('/tmp/*', ignore)
-        ignored = subprocess.run(['git', 'check-ignore', '--quiet', 'tmp/testgate/run/testgate.log'], cwd=ROOT)
+        ignored = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', 'check-ignore', '--quiet', 'tmp/testgate/run/testgate.log'], cwd=ROOT)
         self.assertEqual(ignored.returncode, 0, 'project-local temp/log output must be ignored')
-        maintained = subprocess.run(['git', 'check-ignore', '--quiet', 'tmp/AGENTS.md'], cwd=ROOT)
-        self.assertNotEqual(maintained.returncode, 0, 'tmp/AGENTS.md must remain visible')
 
     def test_menu_uses_english_y_n_defaults(self):
         menu = (ROOT / 'management' / 'qwen4-menu.ps1').read_text(encoding='utf-8-sig')

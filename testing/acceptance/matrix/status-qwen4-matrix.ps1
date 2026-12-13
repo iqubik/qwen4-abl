@@ -11,6 +11,11 @@ if (Test-Path -LiteralPath $pidPath) {
 }
 $proc = if ($runnerPid -gt 0) { Get-Process -Id $runnerPid -ErrorAction SilentlyContinue } else { $null }
 Write-Host '=== QWEN4 128K MATRIX RUNNER ==='
+$marker = Join-Path $paths.StateDirectory 'matrix-launch.pending'
+if (Test-Path -LiteralPath $marker) {
+    Write-Host "Launcher has not confirmed exit: $marker" -ForegroundColor Yellow
+    Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue
+}
 if ($proc) {
     [pscustomobject]@{ PID = $runnerPid; Running = $true; CPUSeconds = [math]::Round($proc.CPU, 1); Started = $proc.StartTime }
 } else {

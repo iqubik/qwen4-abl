@@ -160,9 +160,8 @@ def review_git_diff(root: Path, args: list[str], *, check: bool = True) -> bytes
     Never pass vendored runtime payload to a patch-producing Git invocation.
     Review metadata is captured separately, including staged changes/deletions.
     """
-    metadata = [":(top,icase,glob)tmp/AGENTS.md"]
-    metadata += [f":(top,icase,glob)core/python313/{name}"
-                 for name in EMBEDDED_RUNTIME_REVIEW_FILES]
+    metadata = [f":(top,icase,glob)core/python313/{name}"
+                for name in EMBEDDED_RUNTIME_REVIEW_FILES]
     metadata += [f":(exclude,icase,glob)core/python313/{name}/**"
                  for name in EMBEDDED_RUNTIME_REVIEW_FILES]
     result = []

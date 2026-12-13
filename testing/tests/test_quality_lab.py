@@ -42,6 +42,22 @@ class QualityTest(unittest.TestCase):
         self.assertTrue(score_response(self.m,r)['quality_gate_passed'])
         r['usage']['prompt_tokens']=500; self.assertFalse(score_response(self.m,r)['quality_gate_passed'])
         r['usage']['prompt_tokens']=109000; r['choices'][0]['finish_reason']='length'; self.assertFalse(score_response(self.m,r)['quality_gate_passed'])
+    def test_invalid_oracles_are_not_scored(self):
+        for oracle in ({'expected':{},'groups':{}}, {'expected':{'x':1},'groups':{}},
+                       {'expected':{'x':1},'groups':{'x':'g','extra':'g'}},
+                       {'expected':{'x':1},'groups':{'x':[]}}):
+            with self.subTest(oracle=oracle), self.assertRaises(ValueError):
+                score(oracle,'{}')
+
+    def test_api_rejects_multiple_choices_unexpected_tool_or_invalid_usage(self):
+        good={'message':{'content':json.dumps(self.m['expected'])},'finish_reason':'stop'}
+        for choices in ([], [good,good], [good|{'index':1}],
+                        [good|{'message':good['message']|{'tool_calls':[{}]}}]):
+            with self.subTest(choices=choices), self.assertRaises(ValueError):
+                score_response(self.m,{'choices':choices,'usage':{'prompt_tokens':109000}})
+        with self.assertRaisesRegex(ValueError,'usage'):
+            score_response(self.m,{'choices':[good],'usage':[]})
+
     def test_cli_missing_paths_are_user_errors_without_traceback(self):
         result=subprocess.run([sys.executable,'-B',str(ROOT/'lab'/'dev1'/'quality_lab.py'),'score',
                                str(ROOT/'tmp'/'definitely-missing-manifest.json'),

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 from dataclasses import dataclass
 import json
@@ -551,7 +552,7 @@ def inspect_installation(*, runner=subprocess.run, verify_hashes: bool = False) 
         else:
             try:
                 _assert_managed_venv(venv)
-                probe = _validate_venv_runtime(venv, runner)
+                _validate_venv_runtime(venv, runner)
             except DownloadError as exc:
                 project["state"] = "invalid_runtime"
                 project["error"] = str(exc)
@@ -692,21 +693,137 @@ def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
     return runner(command, check=False)
 
 
+@contextmanager
+def _publication_guard(target: Path):
+    # The kernel releases this lock if the process dies. Never unlink the guard:
+    # another process may already hold a handle to the same file.
+    guard = target / ".hf-qwen4-download.guard"
+    _check_plain(guard, directory=False)
+    with guard.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                # Windows supports locking a byte beyond EOF.
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise DownloadError(f"Другая загрузка держит блокировку: {guard}") from exc
+        legacy = target / ".hf-qwen4-download.lock"
+        if os.path.lexists(legacy):
+            raise DownloadError(f"Остался lock предыдущей версии: {legacy}. Сначала проверьте процесс и резервные копии вручную.")
+        yield
+
+
+def _check_plain(path: Path, *, directory: bool):
+    if not os.path.lexists(path):
+        return
+    if path.is_symlink() or path.is_junction() or not (path.is_dir() if directory else path.is_file()):
+        raise DownloadError(f"Небезопасный путь публикации: {path}")
+
+
+def _identity(path: Path):
+    _check_plain(path, directory=False)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    if not st.st_ino:
+        raise DownloadError(f"Файловая система не сообщила идентификатор: {path}")
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def _publication_paths(stage, target, item):
+    if item.path.parent != target:
+        raise DownloadError(f"Файл не в каталоге публикации: {item.path}")
+    incoming = stage / item.remote
+    for parent in incoming.parents:
+        if parent == stage:
+            break
+        _check_plain(parent, directory=True)
+    return incoming, item.path, stage / "previous" / item.path.name
+
+
+def _save_publication(journal, state):
+    fd, temp = tempfile.mkstemp(prefix=".publish-", dir=journal.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, journal)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _recover_publication(stage, target, components):
+    """Recover every completed rename, even if killed during recovery itself."""
+    journal = stage / "publication.json"
+    backup_dir = stage / "previous"
+    _check_plain(journal, directory=False)
+    _check_plain(backup_dir, directory=True)
+    if not journal.exists():
+        if backup_dir.exists() and any(backup_dir.iterdir()):
+            raise DownloadError(f"Резервная копия без журнала: {backup_dir}. Файлы оставлены для ручного восстановления.")
+        return None
+    try:
+        state = json.loads(journal.read_text(encoding="utf-8"))
+        entries = state["entries"]
+        phase = state["phase"]
+        by_name = {item.path.name: item for item in components}
+        if (state["schema"] != 1 or phase not in ("publishing", "committed")
+                or not isinstance(entries, dict) or not entries or not entries.keys() <= by_name.keys()):
+            raise ValueError("invalid publication schema/manifest")
+        paths = []
+        for name, entry in entries.items():
+            src, dst, saved = _publication_paths(stage, target, by_name[name])
+            old, new = entry["old"], entry["new"]
+            for ident in (new,) if old is None else (new, old):
+                if not isinstance(ident, list) or len(ident) != 4 or any(type(n) is not int for n in ident):
+                    raise ValueError("invalid file identity")
+            if new[2] != by_name[name].size or old == new:
+                raise ValueError("inconsistent file identity")
+            current = (_identity(src), _identity(dst), _identity(saved))
+            allowed = ([(None, new, old), (None, new, None)] if phase == "committed" else
+                       [(new, old, None), (new, None, old), (None, new, old)])
+            if current not in allowed:
+                raise ValueError(f"{name}: file identity changed outside the transaction")
+            paths.append((src, dst, saved, old, new, current))
+        if backup_dir.exists() and any(path.name not in entries for path in backup_dir.iterdir()):
+            raise ValueError("unexpected files in previous")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise DownloadError(f"Не удалось подтвердить журнал публикации {journal}: {exc}. Файлы оставлены без изменений.") from exc
+
+    for src, dst, saved, old, new, current in reversed(paths):
+        if (_identity(src), _identity(dst), _identity(saved)) != current:
+            raise DownloadError(f"Файлы изменились во время восстановления: {dst}. Журнал сохранён.")
+        if phase == "committed":
+            saved.unlink(missing_ok=True)
+        else:
+            if current[1] == new:
+                os.replace(dst, src)
+            if old is not None and current[2] == old:
+                os.replace(saved, dst)
+    journal.unlink()
+    return phase
+
+
 def download_current(*, execute: bool, overwrite: bool = False, max_workers: int = 2,
                      venv: Path | None = None, verify_hashes: bool = False,
                      runner=subprocess.run) -> dict:
     target, components = current_files()
     paths = {"target": str(target), "shards": [str(f.path) for f in components[:2]],
              "extras": [str(f.path) for f in components[2:]]}
-    needed = [f for f in components
-              if not f.valid(f.path, check_sha256=verify_hashes or f.key not in EXPECTED_SIZES)]
-    if not needed:
-        if not overwrite:
-            return {"status": "already_present",
-                    "existing_shards_verified_by": "sha256" if verify_hashes else "size", **paths}
-        needed = components
-    if execute and not overwrite and any(f.path.exists() for f in needed):
-        raise DownloadError("Неверный файл GGUF уже существует. Проверьте файлы; для замены используйте --overwrite.")
+    def needed_files():
+        needed = [f for f in components
+                  if not f.valid(f.path, check_sha256=verify_hashes or f.key not in EXPECTED_SIZES)]
+        return needed or (components if overwrite else [])
+
+    def already_present():
+        return {"status": "already_present",
+                "existing_shards_verified_by": "sha256" if verify_hashes else "size", **paths}
 
     def fetch(directory):
         outputs = []
@@ -721,65 +838,79 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         return "\n".join(outputs)
 
     if not execute:
+        needed = needed_files()
+        if not needed:
+            return already_present()
         return {"status": "dry_run", **paths, "patterns": [f.remote for f in needed], "stdout": fetch(None)}
 
     target.mkdir(parents=True, exist_ok=True)
     stage = target / ".hf-qwen4-download"
-    lock = target / ".hf-qwen4-download.lock"
-    if stage.exists() and (stage.is_symlink() or bool(getattr(stage, "is_junction", lambda: False)()) or not stage.is_dir()):
-        raise DownloadError(f"Небезопасный staging path: {stage}")
-    try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.write(fd, str(os.getpid()).encode("ascii"))
-        os.close(fd)
-    except FileExistsError as exc:
-        raise DownloadError(f"Похоже, другая загрузка уже выполняется или остался lock: {lock}. Удаляйте lock только после проверки, что hf download не работает.") from exc
-    try:
-        stage.mkdir(exist_ok=True)
-    except Exception:
-        lock.unlink(missing_ok=True)
-        raise
-    backups: list[tuple[Path, Path]] = []
-    installed: list[Path] = []
-    succeeded = False
-    try:
-        output = fetch(stage)
-        for item in needed:
-            if not item.valid(stage / item.remote):
-                raise DownloadError(f"Проверка размера или SHA-256 не пройдена: {item.remote}")
-        if overwrite:
-            backup_dir = stage / "previous"
-            backup_dir.mkdir(exist_ok=True)
-            if backup_dir.is_symlink() or backup_dir.is_junction() or any(backup_dir.iterdir()):
-                raise DownloadError(f"Проверьте предыдущую резервную копию: {backup_dir}")
-            for item in needed:
-                if item.path.exists():
-                    if not item.path.is_file():
-                        raise DownloadError(f"Не файл: {item.path}")
-                    backup = backup_dir / item.path.name
-                    os.replace(item.path, backup)
-                    backups.append((backup, item.path))
-        for item in needed:
-            if item.path.exists():
-                raise DownloadError(f"Файл появился во время загрузки: {item.path}")
-            os.replace(stage / item.remote, item.path)
-            installed.append(item.path)
-        for item in components:
-            if item.path.stat().st_size != item.size:
-                raise DownloadError(f"Размер установленного {item.key} изменился после перемещения")
-        succeeded = True
-        return {"status": "downloaded", **paths, "bytes": sum(f.size for f in components), "hf_output": output}
-    except BaseException:
-        for path in reversed(installed):
-            path.unlink(missing_ok=True)
-        for backup, original in reversed(backups):
-            if backup.exists():
-                os.replace(backup, original)
-        raise
-    finally:
-        if succeeded:
+    with _publication_guard(target):
+        _check_plain(stage, directory=True)
+        fetching = stage / "fetching.json"
+        if os.path.lexists(fetching):
+            raise DownloadError(f"Предыдущий процесс мог оставить работающий hf download: {fetching}. Проверьте, что процесс завершён, прежде чем убирать маркер.")
+        recovered = _recover_publication(stage, target, components)
+        if recovered == "committed":
+            # The previous invocation committed but was interrupted during cleanup.
             shutil.rmtree(stage, ignore_errors=True)
-        lock.unlink(missing_ok=True)
+            if not any(not f.valid(f.path, check_sha256=verify_hashes or f.key not in EXPECTED_SIZES) for f in components):
+                return {**already_present(), "publication_recovered": "committed"}
+        needed = needed_files()
+        if not needed:
+            return {**already_present(), **({"publication_recovered": recovered} if recovered else {})}
+        if not overwrite and any(os.path.lexists(f.path) for f in needed):
+            raise DownloadError("Неверный файл GGUF уже существует. Проверьте файлы; для замены используйте --overwrite.")
+        stage.mkdir(exist_ok=True)
+        _save_publication(fetching, {"pid": os.getpid()})
+        try:
+            output = fetch(stage)
+        finally:
+            # subprocess.run has returned or reaped its direct child on a
+            # normal exception; an abrupt process death leaves this marker.
+            fetching.unlink()
+        backup_dir = stage / "previous"
+        backup_dir.mkdir(exist_ok=True)
+        entries = {}
+        for item in needed:
+            source, dst, saved = _publication_paths(stage, target, item)
+            new = _identity(source)
+            if new is None or not item.valid(source) or new != _identity(source):
+                raise DownloadError(f"Проверка размера или SHA-256 не пройдена: {item.remote}")
+            old = _identity(dst)
+            if old is not None and not overwrite:
+                raise DownloadError(f"Файл появился во время загрузки: {dst}")
+            if _identity(saved) is not None:
+                raise DownloadError(f"Резервная копия уже существует: {saved}")
+            entries[dst.name] = {"old": old, "new": new}
+
+        journal = stage / "publication.json"
+        state = {"schema": 1, "phase": "publishing", "entries": entries}
+        _save_publication(journal, state)
+        try:
+            for item in needed:
+                source, dst, saved = _publication_paths(stage, target, item)
+                entry = entries[dst.name]
+                if (_identity(source), _identity(dst), _identity(saved)) != (entry["new"], entry["old"], None):
+                    raise DownloadError(f"Файлы изменились во время публикации: {dst}")
+                if entry["old"] is not None:
+                    os.replace(dst, saved)
+                if _identity(dst) is not None:
+                    raise DownloadError(f"Файл появился во время публикации: {dst}")
+                os.replace(source, dst)
+            for item in components:
+                actual = _identity(item.path)
+                entry = entries.get(item.path.name)
+                if actual is None or actual[2] != item.size or (entry and actual != entry["new"]):
+                    raise DownloadError(f"Установленный {item.key} изменился после перемещения")
+            _save_publication(journal, {**state, "phase": "committed"})
+        except BaseException:
+            _recover_publication(stage, target, components)
+            raise
+        _recover_publication(stage, target, components)
+        shutil.rmtree(stage, ignore_errors=True)
+        return {"status": "downloaded", **paths, "bytes": sum(f.size for f in components), "hf_output": output,
+                **({"publication_recovered": recovered} if recovered else {})}
 
 
 def download_custom(repo_id: str, patterns: list[str], target: Path, *, execute: bool,

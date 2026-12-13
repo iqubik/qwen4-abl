@@ -27,13 +27,31 @@ class SSE:
         if x.get('id'):
             if self.id and x['id']!=self.id: raise ProtocolError('response ID changed')
             self.id=x['id']
-        if x.get('usage') is not None: self.usage=x['usage']
-        if x.get('timings') is not None: self.timings=x['timings']
-        for c in x.get('choices') or []:
-            if c.get('index',0)!=0: raise ProtocolError('multiple choices unsupported')
-            d=c.get('delta') or {}
-            content=d.get('content') or ''; reason=d.get('reasoning_content') or ''; calls=d.get('tool_calls') or []
+        choices=x.get('choices',[])
+        if not isinstance(choices,list) or len(choices)>1: raise ProtocolError('invalid SSE choice list')
+        if self.finish is not None:
+            if choices: raise ProtocolError('choice after terminal choice')
+            if x.get('usage') is None and x.get('timings') is None:
+                raise ProtocolError('non-metadata event after terminal choice')
+        for field in ('usage','timings'):
+            value=x.get(field)
+            if value is not None:
+                if not isinstance(value,dict): raise ProtocolError(f'invalid SSE {field}')
+                prior=getattr(self,field)
+                if prior is not None and canonical(prior)!=canonical(value):
+                    raise ProtocolError(f'conflicting SSE {field}')
+                setattr(self,field,value)
+        for c in choices:
+            if not isinstance(c,dict) or type(c.get('index',0)) is not int or c.get('index',0)!=0:
+                raise ProtocolError('multiple or invalid choices unsupported')
+            d=c.get('delta',{})
+            if not isinstance(d,dict): raise ProtocolError('invalid SSE delta')
+            content=d.get('content'); reason=d.get('reasoning_content'); calls=d.get('tool_calls')
+            content='' if content is None else content; reason='' if reason is None else reason
+            calls=[] if calls is None else calls
             if not isinstance(content,str) or not isinstance(reason,str): raise ProtocolError('invalid delta text')
+            if not isinstance(calls,list) or any(not isinstance(call,dict) for call in calls):
+                raise ProtocolError('invalid tool delta list')
             if content or reason or calls:
                 if self.first_token is None: self.first_token=elapsed
             if content and self.first_content is None: self.first_content=elapsed
@@ -52,7 +70,6 @@ class SSE:
                     if not isinstance(fragment,str): raise ProtocolError('non-string tool fragment')
                     dst['function'][k]+=fragment
             if c.get('finish_reason') is not None:
-                if self.finish is not None and c['finish_reason']!=self.finish: raise ProtocolError('finish reason changed')
                 self.finish=c['finish_reason']
     def result(self,elapsed):
         if not self.done or self.finish not in ('stop','length','tool_calls'): raise ProtocolError('stream missing terminal event/finish')

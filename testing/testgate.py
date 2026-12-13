@@ -2,7 +2,11 @@
 """Run the complete Qwen4 TestGate and keep all logs/temp inside the repository."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
+import stat
 import subprocess
 import sys
 from datetime import datetime
@@ -28,79 +32,229 @@ def _isolated_test_environment(source: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def _enable_ansi() -> None:
+def _source_snapshot(root: Path, env: dict[str, str]) -> dict:
+    """Fingerprint HEAD, staged entries and raw tracked/nonignored worktree bytes."""
+    if not (root / ".git").exists():
+        return {"status": "NOT_AVAILABLE", "reason": "not a Git checkout"}
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", f"safe.directory={root.resolve().as_posix()}", "-C", str(root), *args],
+            env=env, stderr=subprocess.PIPE, timeout=15)
+
+    def state():
+        head = git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+        index = git("ls-files", "--stage", "-z")
+        names = git("ls-files", "--cached", "--others", "--exclude-standard", "-z")
+        return head, index, names
+
+    try:
+        start = state()
+        head, index, names = start
+        gitlinks = {record.split(b"\t", 1)[1] for record in index.split(b"\0") if record.startswith(b"160000 ")}
+        digest = hashlib.sha256()
+        paths = sorted(set(names.split(b"\0")) - {b""})
+
+        def add(*parts):
+            for part in parts:
+                digest.update(len(part).to_bytes(8, "big"))
+                digest.update(part)
+
+        for name in paths:
+            candidate = root / os.fsdecode(name)
+            if name in gitlinks:
+                add(name, b"gitlink-index-only")
+                continue
+            if (not candidate.is_relative_to(root) or ".." in candidate.parts
+                    or any(parent.is_symlink() or parent.is_junction()
+                           for parent in candidate.parents if parent.is_relative_to(root) and parent != root)):
+                return {"status": "NOT_AVAILABLE", "reason": "unsafe worktree path"}
+            try:
+                before = candidate.lstat()
+            except FileNotFoundError:
+                add(name, b"missing")
+                continue
+            if stat.S_ISLNK(before.st_mode):
+                add(name, b"symlink", os.fsencode(os.readlink(candidate)))
+            elif stat.S_ISREG(before.st_mode):
+                with candidate.open("rb") as handle:
+                    file_digest = hashlib.file_digest(handle, "sha256").digest()
+                add(name, b"regular", str(before.st_mode).encode(), file_digest)
+            else:
+                return {"status": "NOT_AVAILABLE", "reason": "unsupported worktree entry"}
+            after = candidate.lstat()
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino) != (
+                    after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino):
+                return {"status": "CHANGED_DURING_CAPTURE"}
+        if start != state():
+            return {"status": "CHANGED_DURING_CAPTURE"}
+        return {"status": "CAPTURED", "head": head, "index_sha256": hashlib.sha256(index).hexdigest(),
+                "worktree_sha256": digest.hexdigest(), "files": len(paths), "gitlinks_index_only": len(gitlinks)}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"status": "NOT_AVAILABLE", "reason": type(exc).__name__}
+
+
+def _source_verdict(before, after):
+    statuses = {before["status"], after["status"]}
+    if "CHANGED_DURING_CAPTURE" in statuses:
+        return "CHANGED"
+    if statuses != {"CAPTURED"}:
+        return "UNVERIFIED"
+    return "UNCHANGED" if before == after else "CHANGED"
+
+
+_SGR = re.compile(r"\x1b\[[0-9;:]*m")
+_STATUS = re.compile(r"(?<= )status=(PASS|FAIL|ERROR|UNEXPECTED_SUCCESS|SKIP|XFAIL)(?= )")
+
+_PALETTE = {"Cyan": 36, "Green": 32, "Red": 31, "Yellow": 33}
+_STATUS_COLORS = {"PASS": "Green", "FAIL": "Red", "ERROR": "Red", "UNEXPECTED_SUCCESS": "Red",
+                  "SKIP": "Yellow", "XFAIL": "Yellow"}
+_TIMING_COLUMNS = re.compile(
+    r"^(?:unit|integration|entrypoint)\s+\d+\s+(?P<pass>\d+)\s+(?P<fail>\d+)"
+    r"\s+(?P<error>\d+)\s+(?P<skip>\d+)\s+\d+\.\d+s$")
+_TIMING_ALL = re.compile(r"^(?P<label>ALL TESTS)\s+(?P<count>\d+)\s+(?P<seconds>\d+\.\d+s)$")
+_SLOW_TEST = re.compile(
+    r"^\s*\d+\.\s+(?P<seconds>\d+\.\d+s)\s+\[(?:unit|integration|entrypoint)/"
+    r"(?P<status>PASS|FAIL|ERROR|UNEXPECTED_SUCCESS|SKIP|XFAIL)\] ")
+_SOURCE_VERDICT = re.compile(r"^(?P<label>\[TESTGATE SOURCE\]) (?P<status>UNCHANGED|CHANGED|UNVERIFIED)$")
+_MENU_TOTAL = re.compile(
+    r"^(?P<label>Entries:)\s+\d+;\s+(?P<ast>PowerShell AST checks:)\s+\d+;\s+failures:\s+(?P<fail>\d+)$")
+
+
+def _enable_ansi() -> bool:
+    if "NO_COLOR" in os.environ or not sys.stdout.isatty():
+        return False
     if os.name != "nt":
-        return
+        return os.environ.get("TERM") != "dumb"
     try:
         import ctypes
+        from ctypes import wintypes
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)
-        mode = ctypes.c_uint()
-        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
-    except Exception:
-        pass
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        handle = kernel32.GetStdHandle(wintypes.DWORD(-11))
+        mode = wintypes.DWORD()
+        return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+                    and (mode.value & 4 or kernel32.SetConsoleMode(handle, mode.value | 4)))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _highlights(line: str):
+    """Return non-overlapping label spans; this policy is mirrored by the menu."""
+    x = line.rstrip("\r\n")
+
+    def mark(match, group, color):
+        return (*match.span(group), color)
+
+    if x.startswith(("====", "CATEGORY ", "TOP 10 SLOWEST TESTS")):
+        return [(0, len(x), "Cyan")]
+    for tag, color in (("[PASS]", "Green"), ("[FAIL]", "Red"), ("[ERROR]", "Red"),
+                       ("[LAUNCH ERROR]", "Red"), ("[WARN]", "Yellow"), ("[HEARTBEAT]", "Yellow"),
+                       ("[TESTGATE]", "Cyan"), ("[TESTGATE LOG]", "Cyan"), ("[TESTGATE TIMINGS]", "Cyan"),
+                       ("[TEST TIMINGS JSON]", "Cyan"), ("[TEST START]", "Cyan")):
+        if x.startswith(tag):
+            return [(0, len(tag), color)]
+    if x.startswith("[TEST DONE]"):
+        status = _STATUS.search(x)
+        return [(0, len("[TEST DONE]"), _STATUS_COLORS[status[1]] if status else "Cyan")]
+    if m := _TIMING_COLUMNS.fullmatch(x):
+        return [mark(m, group, color) for group, color in
+                (("pass", "Green"), ("fail", "Red"), ("error", "Red"), ("skip", "Yellow"))
+                if int(m[group])]
+    if m := _TIMING_ALL.fullmatch(x):
+        return [mark(m, group, "Cyan") for group in ("label", "count", "seconds")]
+    if m := _SLOW_TEST.match(x):
+        return [mark(m, "seconds", "Cyan"), mark(m, "status", _STATUS_COLORS[m["status"]])]
+    if m := _SOURCE_VERDICT.fullmatch(x):
+        color = {"UNCHANGED": "Green", "CHANGED": "Red", "UNVERIFIED": "Yellow"}[m["status"]]
+        return [mark(m, "label", "Cyan"), mark(m, "status", color)]
+    if m := _MENU_TOTAL.fullmatch(x):
+        spans = [mark(m, "label", "Cyan"), mark(m, "ast", "Cyan")]
+        if int(m["fail"]):
+            spans.append(mark(m, "fail", "Red"))
+        return spans
+    if x.lstrip().startswith("ЗАБЛОКИРОВАНО:"):
+        start = len(x) - len(x.lstrip())
+        return [(start, start + len("ЗАБЛОКИРОВАНО:"), "Yellow")]
+    return []
+
+
+def _styled(line: str, enabled: bool) -> str:
+    if not enabled:
+        return line
+    parts = []
+    pos = 0
+    for start, end, color in _highlights(line):
+        parts.extend((line[pos:start], f"\x1b[{_PALETTE[color]}m{line[start:end]}\x1b[0m"))
+        pos = end
+    return "".join(parts) + line[pos:]
+
+
+def _say(line: str, ansi: bool, *, end: str = "\n") -> None:
+    print(_styled(line, ansi), end=end, flush=True)
 
 
 def _run_step(label: str, command: list[str], env: dict[str, str],
-              step_log: Path, combined_log: Path) -> int:
-    print(f"\n===== {label} =====", flush=True)
+              step_log: Path, combined_log: Path, *, ansi: bool = False) -> int:
+    print(flush=True)
+    _say(f"===== {label} =====", ansi)
+    child_env = dict(env, NO_COLOR="1", PYTHON_COLORS="0")
     with step_log.open("w", encoding="utf-8", newline="\n") as own, \
          combined_log.open("a", encoding="utf-8", newline="\n") as combined:
         own.write(f"COMMAND: {command!r}\nCWD: {ROOT}\n\n")
         combined.write(f"\n===== {label} =====\nCOMMAND: {command!r}\n")
         try:
             process = subprocess.Popen(
-                command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                command, cwd=ROOT, env=child_env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                text=True, encoding="utf-8",
                 errors="replace", bufsize=1,
             )
         except OSError as exc:
             message = f"[LAUNCH ERROR] {type(exc).__name__}: {exc}\n"
-            sys.stdout.write(message)
+            _say(message, ansi, end="")
             own.write(message)
             combined.write(message)
             own.write("\nEXIT_CODE=127\n")
             combined.write("\nEXIT_CODE=127\n")
             return 127
         assert process.stdout is not None
-        for line in process.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            own.write(line)
-            combined.write(line)
+        with process.stdout:
+            for raw in process.stdout:
+                line = _SGR.sub("", raw)
+                _say(line, ansi, end="")
+                own.write(line)
+                combined.write(line)
         code = process.wait()
         own.write(f"\nEXIT_CODE={code}\n")
         combined.write(f"\nEXIT_CODE={code}\n")
-    print(f"[{ 'PASS' if code == 0 else 'FAIL' }] {label}: exit {code}", flush=True)
+    _say(f"[{ 'PASS' if code == 0 else 'FAIL' }] {label}: exit {code}", ansi)
     return code
 
 
 def _finish(status: int, run_dir: Path, python_log: Path,
             powershell_log: Path, combined_log: Path,
-            timings_json: Path) -> int:
+            timings_json: Path, *, ansi: bool) -> int:
     with combined_log.open("a", encoding="utf-8") as handle:
         handle.write(f"\nFINAL_EXIT_CODE={status}\nFinished: {datetime.now().astimezone().isoformat()}\n")
         if timings_json.is_file():
             handle.write(f"TEST_TIMINGS_JSON: {timings_json.resolve()}\n")
-    _enable_ansi()
-    log_path = str(combined_log.resolve())
-    if sys.stdout.isatty():
-        print(f"\x1b[1;96m[TESTGATE LOG] {log_path}\x1b[0m", flush=True)
-    else:
-        print(f"[TESTGATE LOG] {log_path}", flush=True)
+    _say(f"[TESTGATE LOG] {combined_log.resolve()}", ansi)
     print(f"[TESTGATE LOG DIR] {run_dir.resolve()}", flush=True)
     print(f"[TESTGATE PYTHON LOG] {python_log.resolve()}", flush=True)
     print(f"[TESTGATE POWERSHELL LOG] {powershell_log.resolve()}", flush=True)
     if timings_json.is_file():
-        if sys.stdout.isatty():
-            print(f"\x1b[1;96m[TESTGATE TIMINGS] {timings_json.resolve()}\x1b[0m", flush=True)
-        else:
-            print(f"[TESTGATE TIMINGS] {timings_json.resolve()}", flush=True)
+        _say(f"[TESTGATE TIMINGS] {timings_json.resolve()}", ansi)
     return status
 
 
 def main() -> int:
+    ansi = _enable_ansi()
+    _say("===== QWEN4 LOCAL LAB - TEST GATE =====", ansi)
     stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     run_dir = ROOT / "tmp" / "testgate" / stamp
     temp_dir = run_dir / "temp"
@@ -123,7 +277,7 @@ def main() -> int:
         f"Project: {ROOT}\nRun directory: {run_dir}\nTemp directory: {temp_dir}\n",
         encoding="utf-8",
     )
-    print(f"[TESTGATE] Project temp: {temp_dir}", flush=True)
+    _say(f"[TESTGATE] Project temp: {temp_dir}", ansi)
 
     if os.name == "nt":
         preflight_errors = []
@@ -139,36 +293,49 @@ def main() -> int:
             preflight_errors.append("site startup must remain disabled in base embedded runtime")
         if preflight_errors:
             message = "[FAIL] Embedded Python preflight: " + "; ".join(preflight_errors) + "\n"
-            print(message, end="", flush=True)
+            _say(message, ansi, end="")
             with combined_log.open("a", encoding="utf-8") as handle:
                 handle.write(message)
             python_log.write_text("NOT RUN: Embedded Python preflight failed.\n" + message, encoding="utf-8")
             powershell_log.write_text("NOT RUN: Embedded Python preflight failed.\n", encoding="utf-8")
-            return _finish(3, run_dir, python_log, powershell_log, combined_log, timings_json)
+            return _finish(3, run_dir, python_log, powershell_log, combined_log, timings_json, ansi=ansi)
 
+    before = _source_snapshot(ROOT, env)
+    with combined_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"SOURCE_START: {json.dumps(before, sort_keys=True)}\n")
     python_command = [sys.executable, "-B", str(ROOT / "testing" / "run_tests.py")]
     py_rc = _run_step("Embedded Python offline/unit/integration tests", python_command,
-                      env, python_log, combined_log)
+                      env, python_log, combined_log, ansi=ansi)
     if py_rc != 0:
         ps_rc = None
         powershell_log.write_text("SKIPPED: Python test suite failed; PowerShell self-test not started.\n", encoding="utf-8")
     elif os.name == "nt":
         powershell = os.environ.get("QWEN_POWERSHELL", "powershell.exe")
-        ps_command = [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+        ps_command = [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                       "-File", str(ROOT / "management" / "qwen4-menu.ps1"), "-SelfTest"]
         ps_rc = _run_step("PowerShell menu self-test", ps_command,
-                          env, powershell_log, combined_log)
+                          env, powershell_log, combined_log, ansi=ansi)
     else:
         ps_rc = None
         powershell_log.write_text("SKIPPED: PowerShell menu self-test is Windows-only.\n", encoding="utf-8")
 
-    if py_rc == 0 and (ps_rc == 0 or ps_rc is None and os.name != "nt"):
-        status = 0
-        print("\n[PASS] TEST GATE: all applicable checks passed.", flush=True)
+    after = _source_snapshot(ROOT, env)
+    source_verdict = _source_verdict(before, after)
+    with combined_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"SOURCE_END: {json.dumps(after, sort_keys=True)}\nSOURCE_VERDICT: {source_verdict}\n")
+    _say(f"[TESTGATE SOURCE] {source_verdict}", ansi)
+
+    applicable_passed = py_rc == 0 and (ps_rc == 0 or ps_rc is None and os.name != "nt")
+    status = 0 if applicable_passed else py_rc or ps_rc or 1
+    if source_verdict == "CHANGED":
+        _say("[FAIL] TEST GATE: source changed during validation; rerun against a stable checkout.", ansi)
+        status = status or 4
+    elif status:
+        _say("[FAIL] TEST GATE: one or more checks failed.", ansi)
     else:
-        status = py_rc or ps_rc or 1
-        print("\n[FAIL] TEST GATE: one or more checks failed.", flush=True)
-    return _finish(status, run_dir, python_log, powershell_log, combined_log, timings_json)
+        suffix = " (source identity unverified)" if source_verdict == "UNVERIFIED" else ""
+        _say(f"[PASS] TEST GATE: all applicable checks passed{suffix}.", ansi)
+    return _finish(status, run_dir, python_log, powershell_log, combined_log, timings_json, ansi=ansi)
 
 
 if __name__ == "__main__":

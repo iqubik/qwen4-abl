@@ -97,11 +97,17 @@ def strip_jsonc(text):
     return ''.join(out), had_comments
 
 
-def read_config(path):
-    path = Path(path)
-    if not path.exists():
+def _config_bytes(path):
+    try:
+        return Path(path).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _parse_config(path, snapshot):
+    if snapshot is None:
         return {}, False
-    text = path.read_text(encoding='utf-8-sig')
+    text = snapshot.decode('utf-8-sig')
     clean, had_comments = strip_jsonc(text)
     try:
         def unique(pairs):
@@ -118,29 +124,50 @@ def read_config(path):
     return config, had_comments
 
 
-def atomic_text(path, text):
+def read_config(path):
+    return _parse_config(path, _config_bytes(path))
+
+
+def _require_unchanged(path, expected):
+    if _config_bytes(path) != expected:
+        raise SyncError(f'{path}: config changed during sync; nothing overwritten, retry synchronization')
+
+
+def atomic_text(path, text, *, before_replace=None):
     """Replace a file atomically, including on Windows."""
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as handle:
             handle.write(text); handle.flush(); os.fsync(handle.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
 
 
-def backup(path):
+def backup(path, *, snapshot):
     path = Path(path)
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-    target = path.with_name(f'{path.name}.bak-{stamp}')
-    counter = 1
-    while target.exists():
-        target = path.with_name(f'{path.name}.bak-{stamp}-{counter}')
-        counter += 1
-    shutil.copy2(path, target)
-    return target
+    for counter in range(1, 10001):
+        suffix = '' if counter == 1 else f'-{counter - 1}'
+        target = path.with_name(f'{path.name}.bak-{stamp}{suffix}')
+        try:
+            handle = target.open('xb')
+        except FileExistsError:
+            continue
+        try:
+            with handle:
+                handle.write(snapshot)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return target
+    raise SyncError(f'{path}: could not allocate a unique backup name')
 
 
 def read_key(path):
@@ -330,7 +357,8 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
          set_default=False, check=False, allow_comment_loss=False, backup_config=True,
          offline=False, timeout=20.0):
     path = Path(config_path).expanduser() if config_path else default_config_path()
-    config, had_comments = read_config(path)
+    initial_snapshot = _config_bytes(path)
+    initial, _ = _parse_config(path, initial_snapshot)
     _local_url(f'http://{host}:{int(port)}/v1', provider=True)
 
     key_path = Path(key_file).expanduser() if key_file is not None else None
@@ -351,12 +379,22 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
                               vision=info.get('vision', False),
                               multilingual_lora=info.get('multilingual_lora', False))
 
+    # Probe can take seconds. Merge into the newest config without overwriting
+    # a competing edit to the managed provider or explicitly requested default.
+    snapshot = _config_bytes(path)
+    if initial_snapshot is not None and snapshot is None:
+        raise SyncError(f'{path}: config was removed during probe; retry synchronization')
+    config, had_comments = _parse_config(path, snapshot)
+    initial_providers = initial.get('providers')
+    before = initial_providers.get(provider_id) if isinstance(initial_providers, dict) else None
     providers = config.get('providers')
     if providers is None:
         providers = {}
     if not isinstance(providers, dict):
         raise SyncError(f'{path}: "providers" must be an object')
     previous = providers.get(provider_id)
+    if (previous != before or (set_default and initial.get('model') != config.get('model'))):
+        raise SyncError(f'{path}: managed provider or default changed during probe; retry synchronization')
     if info['multilingual_lora'] is None and isinstance(previous, dict):
         # A legacy 404 is not evidence that the adapter was unloaded. Refresh
         # known fields but retain sampling, including explicit zero values.
@@ -386,16 +424,18 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
         if had_comments and not allow_comment_loss:
             raise SyncError(f'{path}: contains JSONC comments; rewriting would drop them '
                             '(pass --allow-comment-loss to accept that)')
-        if not path.exists():
+        if snapshot is None:
             config.setdefault('$schema', SCHEMA)
         providers[provider_id] = provider
         config['providers'] = providers
         if desired_default is not None:
             config['model'] = desired_default
         text = json.dumps(config, ensure_ascii=False, indent=2) + '\n'
-        if backup_config and path.exists():
-            saved = backup(path)
-        atomic_text(path, text)
+        if backup_config and snapshot is not None:
+            saved = backup(path, snapshot=snapshot)
+        # Even with atomic replacement, external writers do not participate in
+        # an atomic compare-and-swap. Check as late as the filesystem permits.
+        atomic_text(path, text, before_replace=lambda: _require_unchanged(path, snapshot))
 
     return SyncResult(path, provider_id, info['model_id'], info['context'], changed, saved, key_ref)
 

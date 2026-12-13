@@ -88,7 +88,8 @@ def _memory(folder, r):
     require(safe==m['memory_safe'],str(folder)+' telemetry memory gate')
     times=[datetime.fromisoformat(x['time']).timestamp() for x in active]
     gaps=[b-a for a,b in zip(times,times[1:])]
-    return {'samples':len(rows),'active_samples':len(active),'max_active_gap_seconds':max(gaps,default=0.),'wall_clock_monotonic':all(x>=0 for x in gaps)}
+    return {'samples':len(rows),'active_samples':len(active),'max_active_gap_seconds':max(gaps,default=0.),'wall_clock_monotonic':all(x>=0 for x in gaps),
+            'thermal_guard_replay':'NOT_VERIFIED'}
 
 
 def replay_case(stage,r):
@@ -144,4 +145,5 @@ def audit_final(folder,historical=None):
             'requests_replayed':sum(x['request_count'] for x in replays),'smoke_requests_replayed':len(replays),
             'events_replayed_including_done':sum(x['event_count']+x['smoke_event_count'] for x in replays),
             'cases':replays,'decision':decision,'limitations':['Checks saved artifacts and reconstructs SSE/quality; does not execute GPU or establish authenticity of original producer.',
-                'Historical source without recorded hash is corroborated by matching rows, not cryptographic proof of the original directory.','No retroactive gate relaxation or production configuration changes.']}
+                'Historical source without recorded hash is corroborated by matching rows, not cryptographic proof of the original directory.','Telemetry replay checks recorded RAM/VRAM evidence only; it does not verify thermal cutoff, sensor freshness or watchdog timing.',
+                'No retroactive gate relaxation or production configuration changes.']}

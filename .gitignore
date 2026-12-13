@@ -30,4 +30,3 @@ __pycache__/
 
 # Project-owned temporary files and TestGate run logs
 /tmp/*
-!/tmp/AGENTS.md

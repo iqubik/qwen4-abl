@@ -93,6 +93,7 @@ class FinalTests(unittest.TestCase):
             (folder/'telemetry.jsonl').write_text(json.dumps(current)+'\n')
             new={'memory':{'samples':1,'active_samples':1,'min_ram_gib':3.43,'min_vram_mib':156,'memory_safe':True}}
             self.assertEqual(_memory(folder,new)['active_samples'],1)
+            self.assertEqual(_memory(folder,new)['thermal_guard_replay'],'NOT_VERIFIED')
     def test_full_orchestration_and_bundle(self):
         p,rs=self.fixtures(); sr=final_screen_report(p,rs); cp=confirm_plan(p,sr); rr=[result(c,100 if i==0 else 75) for i,c in enumerate(cp['cases'])]
         with tempfile.TemporaryDirectory() as d:

@@ -131,7 +131,7 @@ class ProjectTransferTest(unittest.TestCase):
                 self.assertTrue(all(len(item["sha256"]) == 64 for item in manifest["files"]))
 
 
-    def test_project_tmp_is_ignored_from_exports_but_keeps_agents_guidance(self):
+    def test_project_tmp_is_ignored_from_exports(self):
         from transfer_common import is_excluded_directory, is_generated_path, tree_inventory_lines
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -142,17 +142,18 @@ class ProjectTransferTest(unittest.TestCase):
             (root / "tmp" / "runtime" / "private.tmp").write_text("temporary", encoding="utf-8")
             (root / "tmp" / "AGENTS.md").write_text("maintainer guidance", encoding="utf-8")
             self.assertTrue(is_generated_path("tmp/testgate/run-1/testgate.log"))
+            self.assertTrue(is_generated_path("tmp/AGENTS.md"))
+            self.assertTrue(is_excluded_directory("tmp"))
             self.assertTrue(is_excluded_directory("tmp/testgate"))
-            self.assertFalse(is_generated_path("tmp/AGENTS.md"))
             tree = "".join(tree_inventory_lines(root))
-            self.assertIn('"tmp/AGENTS.md"', tree)
+            self.assertNotIn("AGENTS.md", tree)
             self.assertNotIn("testgate.log", tree)
             self.assertNotIn("private.tmp", tree)
             output = root / "source_test.zip"
             create_source_zip(root, output)
             with zipfile.ZipFile(output) as archive:
                 names = set(archive.namelist())
-                self.assertIn("tmp/AGENTS.md", names)
+                self.assertNotIn("tmp/AGENTS.md", names)
                 self.assertNotIn("tmp/testgate/run-1/testgate.log", names)
 
     def test_python313_handoff_archive_is_not_in_source_or_tree_inventory(self):
@@ -256,7 +257,7 @@ class ProjectTransferTest(unittest.TestCase):
                 self.assertNotIn("latest-log.txt", tree)
                 self.assertNotIn("python313-runtime.zip", tree)
 
-    def test_diff_excludes_project_temp_payload_but_keeps_tmp_agents(self):
+    def test_diff_excludes_project_temp_payload(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             def git(*args: str) -> None:
@@ -282,11 +283,11 @@ class ProjectTransferTest(unittest.TestCase):
                 patch = archive.read("diff.patch")
                 status = archive.read("status.txt").decode("utf-8")
                 tree = archive.read("WORKTREE_TREE.md").decode("utf-8")
-            self.assertIn(b"tmp/AGENTS.md", patch)
+            self.assertNotIn(b"tmp/AGENTS.md", patch)
             self.assertNotIn(b"old log", patch)
             self.assertNotIn(b"changed log", patch)
             self.assertNotIn(b"new log", patch)
-            self.assertIn("tmp/AGENTS.md", status)
+            self.assertNotIn("tmp/AGENTS.md", status)
             self.assertNotIn("testgate/old.log", status)
             self.assertNotIn("old.log", tree)
 

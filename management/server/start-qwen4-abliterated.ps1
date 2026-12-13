@@ -66,7 +66,7 @@ $effectiveBatchSize = if ($BatchSize -gt 0) { $BatchSize } else { [int]$config.B
 $effectiveUBatchSize = if ($UBatchSize -gt 0) { $UBatchSize } else { [int]$config.UBatchSize }
 $effectiveThreads = if ($Threads -gt 0) { $Threads } else { [int]$config.Threads }
 $effectiveThreadsBatch = $ThreadsBatch
-$effectiveFitTarget = if ($FitTarget -gt 0) { $FitTarget } else { 1024 }
+$effectiveFitTarget = Get-QwenEffectiveFitTarget -FitTarget $FitTarget
 $effectiveMtpDraftNMax = if ($MtpDraftNMax -gt 0) { $MtpDraftNMax } else { [int]$config.MtpDraftNMax }
 if ($effectiveBatchSize -lt 1 -or $effectiveUBatchSize -lt 1 -or $effectiveThreads -lt 1) {
     throw "Effective batch, ubatch and thread values must all be positive."

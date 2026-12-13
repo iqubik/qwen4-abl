@@ -599,7 +599,7 @@ if ($Mode -eq 'CaptureCurrent') {
     Assert-QwenCaptureSource -ExpectedPid $managed.PID -ExpectedProcessStartTicks $processStartTicks -ExpectedLogPath $logPath -ExpectedLogCreationTicks $logCreationTicks -Cursor $cursor
     $promptTiming = $capturedPair.PromptTiming
     $decodeTiming = $capturedPair.DecodeTiming
-    $finalTelemetry = Add-QwenTelemetry -ContextSize ([int]$slotContext) -Stage 'capture-current-final'
+    Add-QwenTelemetry -ContextSize ([int]$slotContext) -Stage 'capture-current-final' | Out-Null
     $copiedLog = $null
     try { $copiedLog = Copy-QwenServerLogs -Label 'capture-current' } catch { Write-RunLog "Could not copy the open server log; original remains at $logPath. $($_.Exception.Message)" 'WARN' }
     $peaks = Get-QwenPeakTelemetry -ContextSize ([int]$slotContext) -Stage 'capture-current'

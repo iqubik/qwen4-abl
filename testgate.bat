@@ -3,11 +3,6 @@ setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0" || exit /b 1
 chcp 65001 >nul
 
-echo.
-echo ========================================
-echo  QWEN4 LOCAL LAB - TEST GATE
-echo ========================================
-echo.
 set "QWEN_PY=%~dp0core\python313\python.exe"
 set "QWEN_BOOT_TEMP=%~dp0tmp\testgate\bootstrap"
 if not exist "%QWEN_PY%" (
@@ -31,8 +26,6 @@ set "TMPDIR=%QWEN_BOOT_TEMP%"
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
     echo [FAIL] TEST GATE exited with code %RC%.
-) else (
-    echo [PASS] TEST GATE completed successfully.
 )
 echo.
 if not defined QWEN_MENU_NONINTERACTIVE pause

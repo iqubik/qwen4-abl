@@ -15,7 +15,6 @@ $env:TEMP = $script:ProjectTemp
 $env:TMP = $script:ProjectTemp
 $env:TMPDIR = $script:ProjectTemp
 $script:Version = '1.2.6'
-$script:Advanced = $false
 . (Join-Path $PSScriptRoot '..\core\child_process.ps1')
 . (Join-Path $PSScriptRoot '..\core\server_profile.ps1')
 . (Join-Path $PSScriptRoot '..\core\common.ps1')
@@ -73,6 +72,13 @@ function Get-PathCompletions {
     } catch { return @() }
 }
 
+function Complete-QwenMenuLine {
+    param([AllowEmptyString()][string]$Text, [string]$Default, [switch]$HideDefault)
+    if (-not [string]::IsNullOrWhiteSpace($Text)) { return $Text.Trim() }
+    if ($Default -and -not $HideDefault) { Write-Host $Default }
+    return $Default
+}
+
 function Read-MenuLine {
     param(
         [Parameter(Mandatory = $true)][string]$Prompt,
@@ -86,8 +92,8 @@ function Read-MenuLine {
     if (-not [string]::IsNullOrEmpty($Default) -and -not $HideDefault) { $suffix = ' [' + $Default + ']' }
     if ([Console]::IsInputRedirected) {
         $raw = Read-Host ($Prompt + $suffix)
-        if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
-        return $raw.Trim()
+        if ($null -eq $raw) { return '' }
+        return Complete-QwenMenuLine -Text $raw -Default $Default -HideDefault:$HideDefault
     }
 
     $buffer = ''
@@ -96,14 +102,13 @@ function Read-MenuLine {
         try { $key = [Console]::ReadKey($true) }
         catch {
             $raw = Read-Host ($Prompt + $suffix)
-            if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
-            return $raw.Trim()
+            if ($null -eq $raw) { return '' }
+            return Complete-QwenMenuLine -Text $raw -Default $Default -HideDefault:$HideDefault
         }
 
         if ($key.Key -eq [ConsoleKey]::Enter) {
-            Write-Host ''
-            if ([string]::IsNullOrWhiteSpace($buffer)) { return $Default }
-            return $buffer.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($buffer) -or -not $Default -or $HideDefault) { Write-Host '' }
+            return Complete-QwenMenuLine -Text $buffer -Default $Default -HideDefault:$HideDefault
         }
         if ($key.Key -eq [ConsoleKey]::Escape) {
             Write-Host ''
@@ -151,10 +156,10 @@ function Read-MenuLine {
 }
 
 function Read-YesNo {
-    param([string]$Prompt, [bool]$Default = $false)
+    param([string]$Prompt, [bool]$Default = $true)
 
     # Standard Y/n notation: the capitalized choice is the Enter default.
-    # Risky or side-effecting confirmations must keep Default=$false (y/N).
+    # Use explicit Default=$false for actions that change protected state, run live inference, or opt into experiments.
     $defaultText = if ($Default) { 'Y' } else { 'N' }
     $choiceText = if ($Default) { 'Y/n' } else { 'y/N' }
 
@@ -296,8 +301,9 @@ function Get-TopLevelParameterSchema {
         $defaultValue = $null
         $hasDefault = $false
         if ($parameter.DefaultValue) {
-            try { $defaultValue = Get-AstLiteralValue -Node $parameter.DefaultValue; $hasDefault = $true }
-            catch { $defaultValue = [string]$parameter.DefaultValue.Extent.Text; $hasDefault = $true }
+            $defaultValue = Get-AstLiteralValue -Node $parameter.DefaultValue
+            # A script expression is not an argument value. Leave it to the child to evaluate.
+            $hasDefault = $null -ne $defaultValue
         }
         $result += [pscustomobject]@{
             Name = $name; TypeName = $typeName; IsSwitch = $isSwitch; Mandatory = $mandatory
@@ -326,8 +332,15 @@ function Get-EntryCatalog {
     $entries = New-Object System.Collections.ArrayList
     $definitions = @(
         (New-EntryDefinition -Id 'start' -File 'management/server/start-qwen4-abliterated.ps1' -Title 'Запустить / перезапустить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Поднять локальный llama-server; контекст по умолчанию берётся из конфигурации.' -Risk 'ServerMutation' -Aliases @('start','запуск','сервер') -Order 1 -Prompts @{
-            ContextSize = @{ Label = 'Размер контекста'; Default = '131072'; Choices = @('131072') }
-            Port = @{ Label = 'Локальный порт'; Default = '18082'; Choices = @('18082') }
+            ContextSize = @{ Label = 'Размер контекста' }
+            Port = @{ Label = 'Локальный порт' }
+            BatchSize = @{ Label = 'Batch size'; Advanced = $true }
+            UBatchSize = @{ Label = 'Micro-batch size'; Advanced = $true }
+            Threads = @{ Label = 'Потоки CPU'; Advanced = $true }
+            CacheTypeK = @{ Label = 'Тип K-cache'; Choices = @('q8_0','q5_0','q4_0'); Advanced = $true }
+            CacheTypeV = @{ Label = 'Тип V-cache'; Choices = @('q8_0','q5_0','q4_0'); Advanced = $true }
+            FitTarget = @{ Label = 'Запас VRAM для fit, MiB'; Advanced = $true }
+            FlashAttention = @{ Label = 'Flash Attention'; Advanced = $true }
         } -AskSwitches @('EnableMtp','Restart'))
         (New-EntryDefinition -Id 'stop' -File 'management/server/stop-qwen4-abliterated.ps1' -Title 'Остановить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Останавливает только процесс, принадлежащий этому пакету.' -Risk 'ServerMutation' -Aliases @('stop','остановить') -Order 2)
         (New-EntryDefinition -Id 'status' -File 'management/server/status-qwen4-abliterated.ps1' -Title 'Статус сервера и памяти' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Health, PID, фактические параметры запуска, слот, RAM, VRAM и pagefile.' -Risk 'ReadOnly' -Aliases @('status','состояние') -Order 3)
@@ -505,10 +518,36 @@ function Convert-ToBooleanDefault {
     return ($Value -match '^(?i:y|yes|true|1)$')
 }
 
+function Get-QwenMenuStartDefaults {
+    param([System.Collections.IDictionary]$Config)
+    $defaults = @{ FitTarget = Get-QwenEffectiveFitTarget }
+    foreach ($name in @('ContextSize','Port','BatchSize','UBatchSize','Threads','CacheTypeK','CacheTypeV')) {
+        $value = $Config[$name]
+        if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) {
+            $defaults[$name] = $value
+        }
+    }
+    return $defaults
+}
+
+function Format-QwenMenuDefault {
+    param($Value)
+    if ($Value -is [array]) { return (($Value | ForEach-Object { Format-QwenMenuDefault $_ }) -join ',') }
+    if ($Value -is [IFormattable]) { return $Value.ToString($null,[Globalization.CultureInfo]::InvariantCulture) }
+    if ($Value -is [string]) { return $Value }
+    return ''
+}
+
 function Get-EntryParameters {
     param($Entry, [string]$Path)
     $schema = @(Get-EntryParameterSchema -Entry $Entry -Path $Path)
     $values = @{}
+    $startDefaults = @{}
+    $editAdvanced = $false
+    if ($Entry.Id -eq 'start') {
+        $startDefaults = Get-QwenMenuStartDefaults -Config (Get-QwenConfig)
+    }
+    $askedAdvanced = $false
     foreach ($definition in $schema) {
         $name = [string]$definition.Name
         $meta = Get-PromptMeta -Entry $Entry -Name $name
@@ -528,17 +567,31 @@ function Get-EntryParameters {
         $label = $name
         $pathCompletion = $false
         $required = [bool]$definition.Mandatory
+        if ($startDefaults.ContainsKey($name)) { $defaultText = Format-QwenMenuDefault $startDefaults[$name] }
+        elseif ($definition.HasDefault) { $defaultText = Format-QwenMenuDefault $definition.DefaultValue }
         if ($meta) {
-            if ($meta.ContainsKey('Default')) { $defaultText = [string]$meta.Default }
+            if ($meta.ContainsKey('Default')) { $defaultText = Format-QwenMenuDefault $meta.Default }
             if ($meta.ContainsKey('Choices')) { $choices = @($meta.Choices) }
             if ($meta.ContainsKey('Label')) { $label = [string]$meta.Label }
             if ($meta.ContainsKey('Path')) { $pathCompletion = [bool]$meta.Path }
             if ($meta.ContainsKey('Required')) { $required = [bool]$meta.Required }
-        } elseif ($definition.HasDefault -and $null -ne $definition.DefaultValue) {
-            if ($definition.DefaultValue -is [array]) { $defaultText = ($definition.DefaultValue -join ',') }
-            else { $defaultText = [string]$definition.DefaultValue }
         }
         if ($definition.ValidateSet.Count -gt 0) { $choices = @($definition.ValidateSet) }
+        if ($definition.ValidateSet.Count -eq 1 -and [string]::IsNullOrWhiteSpace($defaultText)) {
+            $defaultText = [string]$definition.ValidateSet[0]
+        }
+        if ($meta -and $meta.ContainsKey('Advanced') -and $meta['Advanced']) {
+            if (-not $askedAdvanced) {
+                $editAdvanced = Read-YesNo -Prompt 'Изменить параметры профиля: KV, batch, потоки или запас VRAM?' -Default $false
+                $askedAdvanced = $true
+            }
+            if (-not $editAdvanced) {
+                if (-not [string]::IsNullOrWhiteSpace($defaultText)) {
+                    $values[$name] = Get-ArgumentValue -Text $defaultText -TypeName $definition.TypeName -Name $name -Definition $definition
+                }
+                continue
+            }
+        }
         if ($name -match '(?i)path|file|dir|folder|source|imported|plan|profile|run_dir|out') { $pathCompletion = $true }
         if ($Entry.GenericWizard -and -not $meta -and $definition.TypeName -match 'Int32|Int64|Double') { $label += ' (число)' }
         if ($Entry.GenericWizard -and -not $meta -and -not $required -and [string]::IsNullOrWhiteSpace($defaultText)) {
@@ -589,6 +642,14 @@ function ConvertTo-NativeArgument {
     return $builder.ToString()
 }
 
+function Test-QwenEntryDefaultYes {
+    param($Entry, [hashtable]$Parameters)
+    if ($Entry.Risk -in @('ReadOnly','Preflight')) { return $true }
+    # The benchmark's capture modes collect existing evidence without running inference.
+    return ($Entry.Id -eq 'benchmark' -and $Parameters -and
+            $Parameters['Mode'] -in @('CaptureCurrent','CaptureLatest'))
+}
+
 function Invoke-PowerShellEntry {
     param($Entry)
     $path = Join-Path $script:Root $Entry.File
@@ -616,7 +677,7 @@ function Invoke-PowerShellEntry {
         'Inference' { 'Отправить inference-запрос на сервер?' }
         default { 'Запустить выбранный скрипт?' }
     }
-    if (-not (Read-YesNo -Prompt $riskPrompt -Default $false)) { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+    if (-not (Read-YesNo -Prompt $riskPrompt -Default (Test-QwenEntryDefaultYes $Entry $parameters))) { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
     if ($Entry.Risk -eq 'Unknown') {
         $phrase = Read-MenuLine -Prompt 'Скрипт не классифицирован. Введите RUN-UNKNOWN для запуска' -Candidates @('RUN-UNKNOWN')
         if ($phrase -ne 'RUN-UNKNOWN') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
@@ -991,7 +1052,6 @@ function Invoke-V3LabMenu {
     }
 
     $cliArgs = @($command)
-    $defaultOut = Join-Path $v3Dir 'plans\new-plan.json'
     switch ($command) {
         'final-run' {
             $source = Read-RequiredText -Prompt 'ZIP или папка ЗАВЕРШЁННОЙ матрицы v2' -PathCompletion -Required
@@ -1188,7 +1248,7 @@ function Invoke-QualityLabMenu {
     }
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
-    if (Read-YesNo -Prompt 'Выполнить offline-команду?' -Default $false) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    if (Read-YesNo -Prompt 'Выполнить offline-команду?' -Default $true) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
@@ -1201,7 +1261,7 @@ function Invoke-AnalyzeMatrix {
     if ($out) { $cliArgs += @('--out',$out) }
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
-    if (Read-YesNo -Prompt 'Выполнить offline-анализ?' -Default $false) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    if (Read-YesNo -Prompt 'Выполнить offline-анализ?' -Default $true) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
@@ -1362,7 +1422,7 @@ function Invoke-HFDownloadMenu {
     Write-Host '  HUGGING FACE — ИЗОЛИРОВАННЫЙ МЕНЕДЖЕР МОДЕЛЕЙ' -ForegroundColor Cyan
     Show-HFManagerStatus -State $status
     for ($i=0; $i -lt $commands.Count; $i++) { Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title) }
-    $raw = Read-MenuLine -Prompt 'Действие (номер/имя, Esc — назад)' -Candidates @($commands | ForEach-Object { $_.Id })
+    $raw = Read-MenuLine -Prompt 'Действие (номер/имя, Esc — назад)' -Candidates @($commands | ForEach-Object { $_.Id }) -Default 'status'
     if ([string]::IsNullOrWhiteSpace($raw)) { return }
     $selected = $commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
     if (-not $selected -and $raw -match '^\d+$' -and [int]$raw -ge 1 -and [int]$raw -le $commands.Count) { $selected = $commands[[int]$raw-1] }
@@ -1374,7 +1434,7 @@ function Invoke-HFDownloadMenu {
         return
     }
     if ($selected.Id -eq 'verify-files') {
-        if (-not (Read-YesNo -Prompt 'Полностью прочитать GGUF и сверить SHA-256? Файлы не изменятся.' -Default $false)) { return }
+        if (-not (Read-YesNo -Prompt 'Полностью прочитать GGUF и сверить SHA-256? Файлы не изменятся.' -Default $true)) { return }
         $checked = Invoke-PythonCapture -Path $scriptPath -Arguments @('status','--verify-hashes')
         if ($checked.ExitCode -notin @(0,3)) { throw ('Проверка SHA-256 не выполнена. Лог: ' + $checked.LogPath) }
         $verified = (($checked.Output | Out-String).Trim() | ConvertFrom-Json)
@@ -1486,20 +1546,104 @@ function Invoke-HFDownloadMenu {
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
+function Test-QwenTestGateConsoleColor {
+    param(
+        [bool]$OutputRedirected = [Console]::IsOutputRedirected,
+        [bool]$NoColor = (Test-Path Env:NO_COLOR)
+    )
+    # Native Windows console colors work even if a parent sets TERM=dumb.
+    return (-not $OutputRedirected -and -not $NoColor)
+}
+
+function Get-QwenTestGateHighlights {
+    param([AllowEmptyString()][string]$Line)
+    # Mirror the TestGate Python formatter. Only the interactive renderer uses these spans.
+    $statusColors = @{ PASS='Green'; FAIL='Red'; ERROR='Red'; UNEXPECTED_SUCCESS='Red'; SKIP='Yellow'; XFAIL='Yellow' }
+    if ($Line -cmatch '^====|^CATEGORY |^TOP 10 SLOWEST TESTS') {
+        return [pscustomobject]@{Start=0; End=$Line.Length; Color='Cyan'}
+    }
+    $tag = [regex]::Match($Line, '^\[(PASS|FAIL|ERROR|LAUNCH ERROR|WARN|HEARTBEAT|TESTGATE|TESTGATE LOG|TESTGATE TIMINGS|TEST TIMINGS JSON|TEST START|TEST DONE)\]')
+    if ($tag.Success) {
+        $color = switch ($tag.Groups[1].Value) {
+            'TEST DONE' {
+                if ($Line -cmatch ' status=(PASS|FAIL|ERROR|UNEXPECTED_SUCCESS|SKIP|XFAIL) ') { $statusColors[$Matches[1]] }
+                else { 'Cyan' }
+            }
+            'PASS' { 'Green' }
+            { $_ -in @('FAIL','ERROR','LAUNCH ERROR') } { 'Red' }
+            { $_ -in @('WARN','HEARTBEAT') } { 'Yellow' }
+            default { 'Cyan' }
+        }
+        return [pscustomobject]@{Start=0; End=$tag.Length; Color=$color}
+    }
+    $groups = [ordered]@{}
+    $pattern = [regex]::Match($Line, '^(?:unit|integration|entrypoint)\s+\d+\s+(?<pass>\d+)\s+(?<fail>\d+)\s+(?<error>\d+)\s+(?<skip>\d+)\s+\d+\.\d+s$')
+    if ($pattern.Success) {
+        foreach ($name in @('pass','fail','error','skip')) {
+            if ($pattern.Groups[$name].Value -match '[1-9]') { $groups[$name] = $statusColors[$name] }
+        }
+    } else {
+        $pattern = [regex]::Match($Line, '^(?<label>ALL TESTS)\s+(?<count>\d+)\s+(?<seconds>\d+\.\d+s)$')
+        if ($pattern.Success) { $groups = [ordered]@{label='Cyan'; count='Cyan'; seconds='Cyan'} }
+        else {
+            $pattern = [regex]::Match($Line, '^\s*\d+\.\s+(?<seconds>\d+\.\d+s)\s+\[(?:unit|integration|entrypoint)/(?<status>PASS|FAIL|ERROR|UNEXPECTED_SUCCESS|SKIP|XFAIL)\] ')
+            if ($pattern.Success) {
+                $groups = [ordered]@{seconds='Cyan'; status=$statusColors[$pattern.Groups['status'].Value]}
+            } else {
+                $pattern = [regex]::Match($Line, '^(?<label>\[TESTGATE SOURCE\]) (?<status>UNCHANGED|CHANGED|UNVERIFIED)$')
+                if ($pattern.Success) {
+                    $verdictColors = @{UNCHANGED='Green'; CHANGED='Red'; UNVERIFIED='Yellow'}
+                    $groups = [ordered]@{label='Cyan'; status=$verdictColors[$pattern.Groups['status'].Value]}
+                } else {
+                    $pattern = [regex]::Match($Line, '^(?<label>Entries:)\s+\d+;\s+(?<ast>PowerShell AST checks:)\s+\d+;\s+failures:\s+(?<fail>\d+)$')
+                    if ($pattern.Success) {
+                        $groups = [ordered]@{label='Cyan'; ast='Cyan'}
+                        if ($pattern.Groups['fail'].Value -match '[1-9]') { $groups['fail'] = 'Red' }
+                    } else {
+                        $pattern = [regex]::Match($Line, '^\s*(?<label>ЗАБЛОКИРОВАНО:)')
+                        if ($pattern.Success) { $groups['label'] = 'Yellow' }
+                    }
+                }
+            }
+        }
+    }
+    foreach ($name in $groups.Keys) {
+        $span = $pattern.Groups[$name]
+        [pscustomobject]@{Start=$span.Index; End=($span.Index + $span.Length); Color=$groups[$name]}
+    }
+}
+
+function Write-QwenTestGateConsoleLine {
+    param([AllowEmptyString()][string]$Line)
+    $pos = 0
+    foreach ($span in (Get-QwenTestGateHighlights $Line)) {
+        if ($span.Start -gt $pos) { Write-Host -NoNewline $Line.Substring($pos, $span.Start - $pos) }
+        Write-Host -NoNewline $Line.Substring($span.Start, $span.End - $span.Start) -ForegroundColor $span.Color
+        $pos = $span.End
+    }
+    if ($pos -eq 0) { [Console]::WriteLine($Line) }
+    else { Write-Host $Line.Substring($pos) }
+}
+
 function Invoke-TestGateEntry {
     param($Entry)
     $path = Join-Path $script:Root 'testgate.bat'
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'testgate.bat не найден в корне проекта.' }
     Write-Host ''
     Write-Host '  TESTGATE: Python tests, затем PowerShell Menu SelfTest. Модель не запускается.' -ForegroundColor Cyan
-    if (-not (Read-YesNo -Prompt 'Запустить полный TestGate?' -Default $false)) { return }
+    if (-not (Read-YesNo -Prompt 'Запустить полный TestGate?' -Default $true)) { return }
     $testLogDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
     New-Item -ItemType Directory -Force -Path $testLogDirectory | Out-Null
     $testLog = Join-Path $testLogDirectory ((Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.testgate.log')
     $previousNoninteractive = $env:QWEN_MENU_NONINTERACTIVE
     try {
         $env:QWEN_MENU_NONINTERACTIVE = '1'
-        $code = Invoke-LoggedNativeCommand -Executable $path -LogPath $testLog -CommandLabel $path
+        $display = $null
+        if (Test-QwenTestGateConsoleColor) {
+            # TestGate stdout is a pipe here; apply the palette in the interactive parent.
+            $display = { param([AllowEmptyString()][string]$Line) Write-QwenTestGateConsoleLine $Line }
+        }
+        $code = Invoke-LoggedNativeCommand -Executable $path -LogPath $testLog -CommandLabel $path -DisplayLine $display
     } finally {
         if ($null -eq $previousNoninteractive) { Remove-Item Env:QWEN_MENU_NONINTERACTIVE -ErrorAction SilentlyContinue }
         else { $env:QWEN_MENU_NONINTERACTIVE = $previousNoninteractive }
@@ -1653,6 +1797,38 @@ try {
 
     if ($SelfTest) {
         $failures = @()
+        $defaultCases = @(
+            @{ Id='diagnose'; Risk='ReadOnly'; Parameters=@{}; Expected=$true },
+            @{ Id='backend'; Risk='Preflight'; Parameters=@{}; Expected=$true },
+            @{ Id='benchmark'; Risk='LongRunning'; Parameters=@{Mode='CaptureLatest'}; Expected=$true },
+            @{ Id='benchmark'; Risk='LongRunning'; Parameters=@{Mode='CaptureCurrent'}; Expected=$true },
+            @{ Id='benchmark'; Risk='LongRunning'; Parameters=@{Mode='Matrix'}; Expected=$false },
+            @{ Id='rotate-key'; Risk='ServerMutation'; Parameters=@{}; Expected=$false },
+            @{ Id='api'; Risk='Inference'; Parameters=@{}; Expected=$false },
+            @{ Id='install-upstream'; Risk='BackendInstall'; Parameters=@{}; Expected=$false },
+            @{ Id='extra'; Risk='Unknown'; Parameters=@{}; Expected=$false }
+        )
+        foreach ($case in $defaultCases) {
+            if ((Test-QwenEntryDefaultYes ([pscustomobject]$case) $case.Parameters) -ne $case.Expected) {
+                $failures += "Default confirmation for $($case.Id) $($case.Parameters.Mode)"
+            }
+        }
+        if ($failures.Count -eq 0) { Write-Host '[PASS] Menu confirmation defaults distinguish routine actions and protected state.' }
+        $savedTerm = $env:TERM
+        try {
+            $env:TERM = 'dumb'
+            if (-not (Test-QwenTestGateConsoleColor -OutputRedirected $false -NoColor $false) -or
+                (Test-QwenTestGateConsoleColor -OutputRedirected $true -NoColor $false) -or
+                (Test-QwenTestGateConsoleColor -OutputRedirected $false -NoColor $true)) {
+                $failures += 'TestGate Windows console palette policy'
+                Write-Host '[FAIL] TestGate Windows console palette policy' -ForegroundColor Red
+            } else {
+                Write-Host '[PASS] TestGate color uses the Windows console and respects NO_COLOR'
+            }
+        } finally {
+            if ($null -eq $savedTerm) { Remove-Item Env:TERM -ErrorAction SilentlyContinue }
+            else { $env:TERM = $savedTerm }
+        }
         try {
             # hf_model.py omits python_version before install and error on success.
             foreach ($projectJson in @(

@@ -34,7 +34,7 @@ Qwen4 Local Lab: Windows-only lab running Qwen4-35B-A3B GGUF via `llama-server`,
 - Kill only processes the project owns (saved handle / Job Object); never kill by process name or a PID from an old log.
 - `data/` is gitignored runtime state (secrets, state, logs, `data/dev1/` runs, plans, host.json). Never commit it; `data/secrets/` never leaves the machine.
 - Historical baselines and finished run results are immutable — new results go to new run directories; `optimization/baselines/*` is not rewritten. Experiments must not silently change `config/qwen4.psd1`; profile switches are explicit operator decisions with backup + diff.
-- `tmp/*` is gitignored; `tmp/AGENTS.md` is intentionally kept tracked.
+- `tmp/*` is gitignored; everything under `tmp/` is generated output.
 - Backend switching (LM Studio ↔ upstream llama.cpp b13145) is done via the menu; after a backend change, re-run the capability probe and rebuild the plan.
 
 ## OpenCode integration

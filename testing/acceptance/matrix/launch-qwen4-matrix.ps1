@@ -38,7 +38,7 @@ $paths = Get-QwenPaths -Config $config
 $logDir = $paths.BenchmarkDirectory
 New-Item -ItemType Directory -Force -Path $paths.StateDirectory | Out-Null
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), $PID
 $stdout = Join-Path $logDir "matrix-launch-$stamp.stdout.log"
 $stderr = Join-Path $logDir "matrix-launch-$stamp.stderr.log"
 $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $runner)
@@ -48,13 +48,9 @@ if ($SkipFlashOff) { $childArgs += '-SkipFlashOff' }
 if ($ForceRepeat) { $childArgs += '-ForceRepeat' }
 $argLine = ($childArgs | ForEach-Object { '"' + ([string]$_).Replace('"','\"') + '"' }) -join ' '
 $proc = Start-Process -FilePath $psExe -ArgumentList $argLine -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-$pidPath = $paths.MatrixPidFile
-Set-Content -LiteralPath $pidPath -Value $proc.Id -Encoding ascii
-
 # Catch syntax/runtime failures that happen before the first matrix checkpoint.
 $null = $proc.WaitForExit(2500)
 if ($proc.HasExited) {
-    Remove-Item -LiteralPath $pidPath -Force -ErrorAction SilentlyContinue
     Write-Host "Matrix runner exited during startup (exit code $($proc.ExitCode))." -ForegroundColor Red
     Write-Host "Stdout: $stdout"
     Write-Host "Stderr: $stderr"

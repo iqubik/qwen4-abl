@@ -39,6 +39,12 @@ function Get-QwenConfig {
     return $config
 }
 
+function Get-QwenEffectiveFitTarget {
+    param([int]$FitTarget = 0)
+    if ($FitTarget -gt 0) { return $FitTarget }
+    return 1024
+}
+
 function Set-QwenActiveBackend {
     param([Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId)
     $path = Join-Path $script:Qwen4ProjectRoot 'config\qwen4.psd1'
