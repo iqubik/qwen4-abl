@@ -15,10 +15,10 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from transfer_common import (
-    EMBEDDED_RUNTIME_REVIEW_FILES,
     SOURCE_ARTIFACT_SUFFIXES,
     is_embedded_python_payload,
     is_environment_path,
+    is_excluded_directory,
     is_generated_path,
     is_runtime_data_path,
     is_secret_path,
@@ -54,7 +54,7 @@ def excluded_path(value: str) -> bool:
     if (is_secret_path(rel) or is_runtime_data_path(rel) or is_generated_path(rel)
             or is_embedded_python_payload(rel) or is_environment_path(rel)):
         return True
-    if any(part in {".git", "__pycache__", ".venv", "venv", "node_modules"} for part in parts):
+    if any(is_excluded_directory(parent) for parent in rel.parents if parent.parts):
         return True
     if rel.suffix.casefold() in SOURCE_ARTIFACT_SUFFIXES | {".pyc", ".tmp"}:
         return True
@@ -81,95 +81,44 @@ def parse_status_z(raw: bytes) -> list[dict[str, str]]:
             if index < len(tokens) and tokens[index]:
                 row["original_path"] = decode_path(tokens[index])
                 index += 1
-        if not excluded_path(path) and not (row.get("original_path") and excluded_path(row["original_path"])):
+        original = row.get("original_path")
+        if original and excluded_path(original):
+            if not excluded_path(path):
+                rows.append({"status": status.replace("R", "A").replace("C", "A"), "path": path})
+        elif excluded_path(path):
+            if original and "R" in status:
+                rows.append({"status": status.replace("R", "D"), "path": original})
+        else:
             rows.append(row)
     return rows
 
 
-def git_diff_pathspecs() -> list[str]:
-    # Runtime output and secrets must never enter a review patch, even if force-added.
-    return [
-        ".",
-        ":(exclude,icase,glob)tmp/**",
-        ":(exclude,icase,glob)core/python313/**",
-        ":(exclude,icase,glob)**/.venv/**",
-        ":(exclude,icase,glob)**/venv/**",
-        ":(exclude,icase,glob)**/site-packages/**",
-        ":(exclude)data/state/**",
-        ":(exclude)data/logs/**",
-        ":(exclude)data/benchmarks/**",
-        ":(exclude)data/dev1/**",
-        ":(exclude)data/secrets/**",
-        ":(exclude)**/secrets/**",
-        ":(exclude)**/secret/**",
-        ":(exclude)**/keys/**",
-        ":(exclude)**/credentials/**",
-        ":(exclude)**/*.log",
-        ":(exclude)**/*.pid",
-        ":(exclude)**/api-key.txt",
-        ":(exclude)**/mock-api-key.txt",
-        ":(exclude)**/.env",
-        ":(exclude)**/*.pem",
-        ":(exclude)**/*.p12",
-        ":(exclude)**/*.pfx",
-        ":(exclude)**/*.kdbx",
-        ":(exclude)**/*.token",
-        ":(exclude)**/*.secret",
-        ":(exclude)**/*.credentials",
-        ":(exclude)**/*.password",
-        ":(exclude)**/.envrc",
-        ":(exclude)**/id_rsa",
-        ":(exclude)**/id_ed25519",
-        ":(exclude)**/id_ecdsa",
-        ":(exclude)**/id_dsa",
-        ":(exclude)**/token.txt",
-        ":(exclude)**/access-token.txt",
-        ":(exclude)**/refresh-token.txt",
-        ":(exclude)**/password.txt",
-        ":(exclude)**/credentials.json",
-        ":(exclude)**/credentials.toml",
-        ":(exclude)**/secrets.json",
-        ":(exclude)**/auth.json",
-        ":(exclude)**/secrets.*",
-        ":(exclude)**/secret.*",
-        ":(exclude)**/credentials.*",
-        ":(exclude)**/token.*",
-        ":(exclude)**/password.*",
-        ":(exclude)**/.ssh/**",
-        ":(exclude)**/.gnupg/**",
-        ":(exclude)**/.aws/**",
-        ":(exclude)**/.azure/**",
-        ":(exclude)**/.kube/**",
-        ":(exclude)**/__pycache__/**",
-        ":(exclude)**/*.pyc",
-        ":(exclude)**/*.gguf",
-        ":(exclude)**/*.zip",
-        ":(exclude)**/*.7z",
-        ":(exclude)**/*.rar",
-        ":(exclude)**/*.tar",
-        ":(exclude)**/*.tgz",
-        ":(exclude)**/*.gz",
-        ":(exclude)**/*.xz",
-        ":(exclude)**/*.zst",
-        ":(exclude)**/*.bz2",
-    ]
-
-
-def review_git_diff(root: Path, args: list[str], *, check: bool = True) -> bytes:
-    """Use separate scopes because Git exclusion pathspecs always win.
-
-    Never pass vendored runtime payload to a patch-producing Git invocation.
-    Review metadata is captured separately, including staged changes/deletions.
-    """
-    metadata = [f":(top,icase,glob)core/python313/{name}"
-                for name in EMBEDDED_RUNTIME_REVIEW_FILES]
-    metadata += [f":(exclude,icase,glob)core/python313/{name}/**"
-                 for name in EMBEDDED_RUNTIME_REVIEW_FILES]
+def review_git_diff(root: Path, args: list[str], paths: list[str], *, check: bool = True) -> bytes:
+    """Only ask Git to materialize paths approved by the shared export policy."""
     result = []
-    for scope in (git_diff_pathspecs(), metadata):
-        part = run_git(root, [*args, "--", *scope], check=check)
+    batch: list[str] = []
+    size = 0
+    for path in paths:
+        entry = ":(top,literal)" + path
+        # Leave headroom for Win32's command-line limit and Windows quoting.
+        cost = len(entry.encode("utf-16-le")) + 8
+        if batch and size + cost > 20000:
+            part = run_git(root, [*args, "--", *batch], check=check)
+            result.append(part.stdout + (part.stderr if not check else b""))
+            batch, size = [], 0
+        batch.append(entry)
+        size += cost
+    if batch:
+        part = run_git(root, [*args, "--", *batch], check=check)
         result.append(part.stdout + (part.stderr if not check else b""))
     return b"".join(result)
+
+
+def tracked_review_paths(root: Path, head: str) -> list[str]:
+    # Separate rename endpoints before filtering so a rename cannot reintroduce
+    # either excluded side through an otherwise safe path.
+    changed = run_git(root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", head, "--"]).stdout
+    return [p for raw in changed.split(b"\0") if raw and not excluded_path(p := decode_path(raw))]
 
 
 def make_status_text(rows: list[dict[str, str]]) -> str:
@@ -200,7 +149,9 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
 
     status_raw = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
     rows = parse_status_z(status_raw)
-    tracked = review_git_diff(root, ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "HEAD"])
+    paths = tracked_review_paths(root, head)
+    patch_args = ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "--no-textconv", head]
+    tracked = review_git_diff(root, patch_args, paths)
     patch_parts = [tracked]
     tracked_patch_digest = hashlib.sha256(tracked).hexdigest()
     untracked_paths: list[str] = []
@@ -239,15 +190,15 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
             patch_parts.append(result.stdout)
 
     patch = b"".join(patch_parts)
-    stat_text = review_git_diff(root, ["diff", "--stat", "--find-renames", "HEAD"]).decode("utf-8", errors="replace")
+    stat_text = review_git_diff(root, ["diff", "--stat", "--find-renames", head], paths).decode("utf-8", errors="replace")
     if untracked_paths:
         stat_text += "\nUntracked files:\n" + "\n".join(
             f"  {p} ({(root / Path(*PurePosixPath(p).parts)).stat().st_size} bytes)" for p in untracked_paths
         ) + "\n"
     check_text = review_git_diff(root, [
         "-c", "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol",
-        "diff", "--check", "HEAD",
-    ], check=False).decode("utf-8", errors="replace")
+        "diff", "--check", head,
+    ], paths, check=False).decode("utf-8", errors="replace")
     if not check_text:
         check_text = "git diff --check: no change.\n"
     for relative in untracked_paths:
@@ -263,8 +214,10 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
 
     # Refuse to publish a mixed snapshot if Git-visible content changed while capture ran.
     status_after = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
-    tracked_after = review_git_diff(root, ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "HEAD"])
-    if status_after != status_raw or hashlib.sha256(tracked_after).hexdigest() != tracked_patch_digest:
+    paths_after = tracked_review_paths(root, head)
+    tracked_after = review_git_diff(root, patch_args, paths_after)
+    if (status_after != status_raw or paths_after != paths or
+            hashlib.sha256(tracked_after).hexdigest() != tracked_patch_digest):
         raise DiffCaptureError("Git-visible worktree changed during capture; previous diff.zip was left untouched. Run capture again.")
     for relative, expected_digest in untracked_digests.items():
         current = root.joinpath(*PurePosixPath(relative).parts)
@@ -315,6 +268,9 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
             for name, data in files.items():
                 archive.writestr(name, data)
         verify_zip(temporary, expected, forbidden_values=known_secret_values(root))
+        if (run_git(root, ["rev-parse", "HEAD"]).stdout.strip() != head.encode("ascii") or
+                run_git(root, ["branch", "--show-current"], check=False).stdout != branch_result.stdout):
+            raise DiffCaptureError("HEAD or branch changed during capture; previous diff.zip was left untouched.")
         os.replace(temporary, output)
     except Exception:
         temporary.unlink(missing_ok=True)

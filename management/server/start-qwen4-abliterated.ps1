@@ -6,6 +6,8 @@ param(
     [switch]$Restart,
     # The menu binds a confirmed action to the original process instance.
     [string]$MenuStartTicket = '',
+    [switch]$RequireIdleForRestart,
+    [switch]$EmitLaunchIdentity,
     [switch]$SkipBackendCheck,
     # Per-run overrides for controlled experiments. Zero/empty uses the configured/default behavior; FitTarget defaults to 1024 MiB and ThreadsBatch=0 leaves the backend default.
     [string]$CacheTypeK = "",
@@ -44,6 +46,10 @@ function Confirm-QwenStartupSmoke {
     return $timing
 }
 
+$parentLeaseToken = [string]$env:QWEN_LIFECYCLE_PARENT_LEASE
+Remove-Item Env:QWEN_LIFECYCLE_PARENT_LEASE -ErrorAction SilentlyContinue
+$lifecycleLease = Open-QwenLifecycleLease -ParentToken $parentLeaseToken
+try {
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
 $loraArguments = @(Get-QwenLoraArguments -Config $config)
@@ -117,6 +123,10 @@ if ($target.Process -and -not $target.Process.HasExited -and -not $Restart) {
     Write-Host "Use -Restart to reload it, or stop it from .\qwen4-menu.bat."
     $target.Process.Dispose()
     exit 0
+}
+if ($RequireIdleForRestart -and $Restart -and $target.Process -and -not $target.Process.HasExited) {
+    try { Assert-QwenSlotsIdle -BaseUri "http://$hostAddress`:$Port" -ApiKey $apiKey }
+    catch { $target.Process.Dispose(); throw }
 }
 if ($Restart -or $hasPidFile) {
     Stop-QwenLifecycleTarget -Target $target -Paths $paths
@@ -244,7 +254,7 @@ while ((Get-Date) -lt $deadline) {
     if ($process.HasExited) {
         Write-QwenConsoleLine "llama-server exited with code $($process.ExitCode)."
         Get-Content -LiteralPath $errLog -Tail 100 -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $paths.PidFile -Force -ErrorAction SilentlyContinue
+        Remove-QwenTrackedPid -Path $paths.PidFile -ExpectedId $process.Id
         exit 1
     }
     try {
@@ -305,3 +315,7 @@ try {
 Write-Host ""
 Write-QwenConsoleLine "Server is READY (PID $($process.Id))."
 Write-Host "Inference response verified. Run .\qwen4-menu.bat and choose Server status."
+if ($EmitLaunchIdentity) {
+    Write-Output ('QWEN_LAUNCH_IDENTITY={0}:{1}:{2}' -f $process.Id, $process.StartTime.ToUniversalTime().Ticks, $Port)
+}
+} finally { if ($lifecycleLease) { $lifecycleLease.Handle.Dispose() } }

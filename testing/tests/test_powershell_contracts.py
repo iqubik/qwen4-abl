@@ -57,6 +57,183 @@ class PowerShellContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         return result.stdout
 
+    @unittest.skipUnless(os.name == "nt" and POWERSHELL, "requires Windows share-mode locks")
+    def test_lifecycle_child_excludes_new_operations_after_parent_is_killed(self):
+        driver = r"""
+param($Root,$Fixture,$Mode)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'core\lifecycle.ps1')
+$token = if ($Mode -eq 'child') { [string]$env:QWEN_TEST_HANDOFF_TOKEN } else { '' }
+try { $lease = Open-QwenLifecycleLease -ProjectRoot $Fixture -ParentToken $token }
+catch {
+    Write-Output $_.Exception.Message
+    exit 42
+}
+try {
+    if ($Mode -eq 'probe') { exit 0 }
+    $ready = Join-Path $Fixture ($Mode + '.ready')
+    $value = if ($Mode -eq 'parent') { $lease.Token } else { 'ready' }
+    [IO.File]::WriteAllText($ready + '.tmp', $value)
+    [IO.File]::Move($ready + '.tmp', $ready)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt 25 -and -not (Test-Path (Join-Path $Fixture ($Mode + '.done')))) {
+        Start-Sleep -Milliseconds 40
+    }
+} finally { $lease.Handle.Dispose() }
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            script = fixture / "lifecycle-handoff.ps1"
+            script.write_text(driver, encoding="utf-8-sig")
+            command = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                       str(ROOT), str(fixture)]
+            running = []
+            def start(mode, env=None):
+                child = subprocess.Popen(command + [mode], env=env, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+                                         text=True, encoding="utf-8", errors="replace")
+                running.append(child)
+                return child
+            def ready(process, mode):
+                path = fixture / (mode + ".ready")
+                until = time.monotonic() + 8
+                while not path.is_file() and time.monotonic() < until:
+                    if process.poll() is not None:
+                        self.fail(process.communicate()[0])
+                    time.sleep(0.03)
+                return path.read_text(encoding="ascii")
+            try:
+                parent = start("parent")
+                env = dict(os.environ, QWEN_TEST_HANDOFF_TOKEN=ready(parent, "parent"))
+                child = start("child", env)
+                self.assertEqual(ready(child, "child"), "ready")
+                parent.kill()
+                parent.communicate(timeout=5)
+                self.assertIsNone(child.poll(), "fixture launcher died with its parent")
+                probe = start("probe")
+                output, _ = probe.communicate(timeout=5)
+                self.assertEqual(probe.returncode, 42, output)
+                self.assertIn("operation is in progress", output)
+                (fixture / "child.done").touch()
+                output, _ = child.communicate(timeout=5)
+                self.assertEqual(child.returncode, 0, output)
+                stale = start("child", env)
+                output, _ = stale.communicate(timeout=5)
+                self.assertEqual(stale.returncode, 42, output)
+                self.assertIn("lost its active operation lease", output)
+                probe = start("probe")
+                output, _ = probe.communicate(timeout=5)
+                self.assertEqual(probe.returncode, 0, output)
+            finally:
+                for process in reversed(running):
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate(timeout=5)
+
+    def test_lifecycle_and_menu_preserve_explicit_outcomes(self):
+        driver = r"""
+param($Root,$Fixture)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'core\lifecycle.ps1')
+$lease = Open-QwenLifecycleLease -ProjectRoot $Fixture
+$token = $lease.Token
+try {
+    $blocked = $false
+    try { $other = Open-QwenLifecycleLease -ProjectRoot $Fixture; $other.Handle.Dispose() }
+    catch { $blocked = $_.Exception.Message -like '*operation is in progress*' }
+    if (-not $blocked) { throw 'Concurrent server operation was not excluded.' }
+    $delegated = Open-QwenLifecycleLease -ProjectRoot $Fixture -ParentToken $token
+    try { if (-not $delegated.Handle) { throw 'Child did not retain the handoff guard.' } }
+    finally { if ($delegated) { $delegated.Handle.Dispose() } }
+} finally { $lease.Handle.Dispose() }
+$stale = $false
+try { $null = Open-QwenLifecycleLease -ProjectRoot $Fixture -ParentToken $token }
+catch { $stale = $_.Exception.Message -like '*lost its active operation lease*' }
+if (-not $stale) { throw 'Stale child ticket was accepted.' }
+$pidFile = Join-Path $Fixture 'fixture.pid'
+Set-Content $pidFile 17
+Remove-QwenTrackedPid -Path $pidFile -ExpectedId 19
+if (-not (Test-Path $pidFile)) { throw 'Unowned PID receipt was removed.' }
+Remove-QwenTrackedPid -Path $pidFile -ExpectedId 17
+if (Test-Path $pidFile) { throw 'Owned PID receipt was retained.' }
+
+$rotate = Join-Path $Root 'management\server\rotate-api-key.ps1'
+$t=$null; $e=$null
+$r = [Management.Automation.Language.Parser]::ParseFile($rotate,[ref]$t,[ref]$e)
+if ($e) { throw ($e -join '; ') }
+$replace = $r.Find({param($n) $n -is [Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Value -eq 'Replace' -and $n.Expression.Extent.Text -eq '[IO.File]'}, $true)
+$temp=Join-Path $Fixture 'incoming'
+$paths=@{KeyFile=(Join-Path $Fixture 'current')}
+[IO.File]::WriteAllText($temp,'new')
+[IO.File]::WriteAllText($paths.KeyFile,'old')
+& ([scriptblock]::Create($replace.Extent.Text))
+if ([IO.File]::ReadAllText($paths.KeyFile) -ne 'new') { throw 'Existing key was not replaced.' }
+$rotationText = Get-Content -LiteralPath $rotate -Raw
+if ($rotationText.IndexOf('[IO.File]::WriteAllText') -ge $rotationText.IndexOf('Stop-QwenLifecycleTarget')) { throw 'Replacement is no longer prepared before stop.' }
+
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'management\qwen4-menu.ps1'),[ref]$t,[ref]$e)
+if ($e) { throw ($e -join '; ') }
+foreach ($name in @('Invoke-PythonScript','Read-RequiredText','Get-OpenCodeSyncEndpointArguments','Invoke-HFDownloadMenu')) {
+    $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    . ([scriptblock]::Create($def.Extent.Text))
+}
+$script:Root = $Fixture
+function Get-PythonCommand { @{Exe='fixture';Prefix=@()} }
+function Test-QwenConsoleColor { $false }
+function Format-NativeCommand { 'fixture' }
+function Read-MenuLine { $null }
+function Invoke-LoggedNativeCommand { 17 }
+$global:LASTEXITCODE=0
+$code = Invoke-PythonScript -Path 'fixture'
+if ($code -ne 17 -or $LASTEXITCODE -ne 0) { throw 'The child exit code was not propagated explicitly.' }
+$cancelled = $false
+try { $null = Read-RequiredText -Prompt 'fixture' -Required }
+catch [System.OperationCanceledException] { $cancelled=$true }
+if (-not $cancelled) { throw 'Missing input did not cancel a mandatory prompt.' }
+function Get-QwenConfig { @{UseApiKey=$false} }
+function Get-QwenPaths { @{ KeyFile='not-used' } }
+function Get-QwenLiveLocalEndpoint { @{Host='localhost';Port=18111} }
+if (((Get-OpenCodeSyncEndpointArguments) -join ' ') -ne '--host localhost --port 18111 --no-api-key') {
+    throw 'OpenCode did not inherit endpoint and disabled authentication.'
+}
+$hf = Join-Path $Fixture 'hf_model.py'
+[IO.File]::WriteAllText($hf,'fixture')
+function Invoke-PythonCapture {
+    @{ExitCode=0;Output='{"embedded_runtime":{"valid":true},"project_venv":{"state":"ready"}}';LogPath='fixture'}
+}
+function Get-HFManagerCommands { [pscustomobject]@{Id='download-custom'} }
+function Clear-QwenMenuScreen {}
+function Show-HFManagerMenu {}
+function Test-QwenTestGateConsoleColor { $false }
+function New-QwenStatusPart {}
+function Write-QwenStatusRow { param($Parts,[bool]$UseColor) Write-Host ($Parts -join ' ') }
+function Read-MenuLine {
+    param($Prompt,$Candidates,$Default)
+    if ($Prompt -eq 'Подтверждение') { throw 'Failed preview must not ask for DOWNLOAD.' }
+    if ($Prompt -eq 'Номер или команда') { 'download-custom' }
+}
+function Read-RequiredText {
+    param($Prompt,$Default,[switch]$PathCompletion,[switch]$Required)
+    if ($PathCompletion) { $Fixture } else { $Default }
+}
+function Invoke-LoggedNativeCommand {
+    param($Executable,$Arguments,$LogPath,$CommandLabel,$DisplayLine)
+    if ($Arguments -contains '--execute') { throw 'Failed preview must not execute a download.' }
+    if ($Arguments -notcontains '--dry-run') { throw 'Expected HF dry run.' }
+    17
+}
+$hfLog = (Invoke-HFDownloadMenu -Entry @{File='hf_model.py'} 6>&1 | Out-String)
+if ($hfLog -notmatch 'Загрузка не началась' -or $hfLog -match 'Пробная проверка прошла') {
+    throw 'HF menu did not stop on the failed preview.'
+}
+'Lifecycle and menu contract PASS.'
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            script = fixture / "lifecycle-menu.ps1"
+            script.write_text(driver, encoding="utf-8-sig")
+            self.assertIn("Lifecycle and menu contract PASS.", self.run_powershell(script, str(ROOT), str(fixture)))
+
     def test_menu_accepts_literal_and_current_profile_defaults_without_evaluating_expressions(self):
         driver = r"""
 param($Root,$Fixture)

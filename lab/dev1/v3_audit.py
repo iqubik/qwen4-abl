@@ -93,8 +93,15 @@ def _memory(folder, r):
 
 
 def replay_case(stage,r):
-    folder=attempts(stage,r['case'])[-1]; w=r['workload_result']; q=w['quality']
-    require(w is not None and r['status'] in ('PASS','QUALITY_FAIL'),str(folder)+' not a completed inference case')
+    case_id=r['case']['id']; status=r['status']; w=r['workload_result']
+    if status in ('SKIPPED_UNSUPPORTED','SKIPPED_UNSAFE_MEMORY'):
+        require(w is None,case_id+' skipped case unexpectedly has inference results')
+        return {'id':case_id,'status':status,'replayed':False,'reason_code':r.get('reason_code'),
+                'request_count':0,'event_count':0,'smoke_event_count':0,'wall_seconds':0.0,
+                'quality':None,'telemetry':None}
+    folder=attempts(stage,r['case'])[-1]
+    require(w is not None and status in ('PASS','QUALITY_FAIL'),str(folder)+' not a completed inference case')
+    q=w['quality']
     requests=[]; responses=[]; events=0
     for m in w['steps']:
         req,res,_,n=replay_step(folder/m['name'],m); requests.append(req); responses.append(res); events+=n
@@ -107,7 +114,7 @@ def replay_case(stage,r):
         quality=_retrieval(folder,corpus['manifest'],requests,responses,q)
     else: raise ValueError('unsupported final replay workload')
     # Quality details are re-derived; never change the recorded verdict.
-    return {'id':r['case']['id'],'status':r['status'],'request_count':len(requests),'event_count':events,'smoke_event_count':smoke_events,'wall_seconds':w['wall_seconds'],
+    return {'id':r['case']['id'],'status':r['status'],'replayed':True,'request_count':len(requests),'event_count':events,'smoke_event_count':smoke_events,'wall_seconds':w['wall_seconds'],
             'quality':quality,'telemetry':_memory(folder,r)}
 
 
@@ -131,7 +138,7 @@ def audit_final(folder,historical=None):
         if history['recorded_content_sha256'] is not None: require(history['recorded_content_sha256']==history['source_content_sha256'],'historical content hash')
     byid={r['id']:r for r in replays}
     for c in decision.get('confirmation_cases',[]):
-        q=byid[c['case_id']]['quality']
+        q=byid[c['case_id']]['quality'] or {}
         for k in ('repair_passed','final_answer_format','final_answer_semantic_exact'): c[k]=q.get(k)
     for row in decision['screen']['rows']:
         if not row['eligible'] and row.get('warm_details'):
@@ -142,7 +149,7 @@ def audit_final(folder,historical=None):
         if isinstance(r['quality'],dict): r['quality'].pop('calls',None)
     return {'schema':'qwen4-final-offline-replay-1','original_final_report_sha256':file_sha(folder/'final-report.json'),
             'original_decision':original['status'],'original_modified':False,'stage_provenance_equal':same,'historical':history,
-            'requests_replayed':sum(x['request_count'] for x in replays),'smoke_requests_replayed':len(replays),
+            'requests_replayed':sum(x['request_count'] for x in replays),'smoke_requests_replayed':sum(x['replayed'] for x in replays),
             'events_replayed_including_done':sum(x['event_count']+x['smoke_event_count'] for x in replays),
             'cases':replays,'decision':decision,'limitations':['Checks saved artifacts and reconstructs SSE/quality; does not execute GPU or establish authenticity of original producer.',
                 'Historical source without recorded hash is corroborated by matching rows, not cryptographic proof of the original directory.','Telemetry replay checks recorded RAM/VRAM evidence only; it does not verify thermal cutoff, sensor freshness or watchdog timing.',

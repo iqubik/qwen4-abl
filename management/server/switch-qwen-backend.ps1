@@ -61,7 +61,8 @@ function Start-QwenSwitchTarget {
         [int]$StartupTimeoutSeconds,
         [string]$StartScriptPath = '',
         [ValidateRange(0,3600)][int]$WrapperTimeoutOverrideSeconds = 0,
-        [string]$LogDirectoryOverride = ''
+        [string]$LogDirectoryOverride = '',
+        [string]$ParentLeaseToken = ''
     )
     $startScript = if ($StartScriptPath) { $StartScriptPath } else { Join-Path $PSScriptRoot 'start-qwen4-abliterated.ps1' }
     $args = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$startScript,'-StopOnStartupFailure')
@@ -89,6 +90,7 @@ function Start-QwenSwitchTarget {
     $startInfo.WorkingDirectory = $script:Qwen4ProjectRoot
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
+    if ($ParentLeaseToken) { $startInfo.EnvironmentVariables["QWEN_LIFECYCLE_PARENT_LEASE"] = $ParentLeaseToken }
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.StandardOutputEncoding = $utf8
@@ -96,7 +98,6 @@ function Start-QwenSwitchTarget {
     $child = New-Object System.Diagnostics.Process
     $child.StartInfo = $startInfo
     $processStarted = $false
-    $timedOut = $false
     try {
         $wrapperTimeoutSeconds = if ($WrapperTimeoutOverrideSeconds -gt 0) {
             $WrapperTimeoutOverrideSeconds
@@ -109,7 +110,6 @@ function Start-QwenSwitchTarget {
         $stdoutTask = $child.StandardOutput.ReadToEndAsync()
         $stderrTask = $child.StandardError.ReadToEndAsync()
         if (-not $child.WaitForExit($timeoutMs)) {
-            $timedOut = $true
             $terminated = $false
             try { $child.Kill(); $terminated = $child.WaitForExit(2000) } catch {}
             try { $null = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask,$stderrTask), 2000) } catch {}
@@ -134,17 +134,26 @@ function Start-QwenSwitchTarget {
             throw "Startup wrapper exited $exitCode. stdout: $($stdout.Trim()) stderr: $($stderr.Trim())"
         }
         return $stdout.Trim()
-    } finally {
+    } catch {
         if ($processStarted) {
+            $exited = $false
             try {
-                if (-not $child.HasExited) {
+                $exited = $child.HasExited
+                if (-not $exited) {
                     $child.Kill()
-                    if (-not $timedOut) { $null = $child.WaitForExit(10000) }
+                    $exited = $child.WaitForExit(2000)
                 }
-            } catch {}
+            } catch {
+                try { $exited = $child.HasExited } catch {}
+            }
+            if (-not $exited) {
+                $failure = [InvalidOperationException]::new('Launcher exit could not be verified.', $_.Exception)
+                $failure.Data['QwenChildExitUnconfirmed'] = $true
+                throw $failure
+            }
         }
-        $child.Dispose()
-    }
+        throw
+    } finally { $child.Dispose() }
 }
 
 function Confirm-QwenSwitchServerReady {
@@ -172,6 +181,8 @@ function Invoke-QwenBackendSwitch {
         [switch]$ConfirmRunningRestart
     )
 
+    $backendSwitchLease = Open-QwenLifecycleLease
+    try {
     $previous = Get-QwenConfig
     if ($TargetBackendId -eq $previous.BackendId) {
         Write-Host "$($previous.BackendName) уже выбран. Перезапуск не требуется."
@@ -188,6 +199,7 @@ function Invoke-QwenBackendSwitch {
     $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port ([int]$previous.Port) -RecoverListener
     $wasRunning = $null -ne $oldTarget.Process -and -not $oldTarget.Process.HasExited
     $startParameters = @{}
+    $oldTicket = if ($wasRunning) { Get-QwenStartTargetIdentity -Target $oldTarget -RequestedPort $oldTarget.Port }
     $oldContext = [int]$previous.ContextSize
     $oldPort = [int]$previous.Port
     if ($wasRunning) {
@@ -213,6 +225,8 @@ function Invoke-QwenBackendSwitch {
     try {
         if ($wasRunning) {
             $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort
+            try { Assert-QwenMenuStartTicket -Target $oldTarget -RequestedPort $oldPort -Ticket $oldTicket -Restart $true }
+            catch { if ($oldTarget.Process) { $oldTarget.Process.Dispose() }; throw }
             Stop-QwenLifecycleTarget -Target $oldTarget -Paths $previousPaths
             if (Test-QwenPortListening -Port $oldPort) { throw "Old server port $oldPort was not released." }
         }
@@ -223,7 +237,7 @@ function Invoke-QwenBackendSwitch {
 
         if ($wasRunning) {
             $targetLaunchAttempted = $true
-            $started = Start-QwenSwitchTarget -StartParameters $startParameters -StartupTimeoutSeconds ([int]$selected.StartupTimeoutSeconds)
+            $started = Start-QwenSwitchTarget -StartParameters $startParameters -StartupTimeoutSeconds ([int]$selected.StartupTimeoutSeconds) -ParentLeaseToken $backendSwitchLease.Token
             if (-not (Confirm-QwenSwitchServerReady -Config $selected -Paths $targetPaths -Port $oldPort -Context $oldContext)) {
                 throw 'Target backend did not pass the post-start readiness and ownership check.'
             }
@@ -231,6 +245,9 @@ function Invoke-QwenBackendSwitch {
         }
         Write-QwenConsoleLine "Выбран backend: $($targetConfig.BackendName); $(if($wasRunning){'сервер READY'}else{'сервер оставлен остановленным'})."
     } catch {
+        if ($_.Exception.Data['QwenChildExitUnconfirmed']) {
+            throw 'Backend switch interrupted: launcher exit is unconfirmed. No automatic rollback was attempted; inspect the server and logs before retrying.'
+        }
         $failure = $_.Exception.Message
         $rollback = [System.Collections.Generic.List[string]]::new()
         $targetCleanupOk = $true
@@ -280,7 +297,7 @@ function Invoke-QwenBackendSwitch {
                     if (Test-QwenPortListening -Port $oldPort) {
                         throw "port $oldPort is occupied by a process that is not the previous managed server; no process was terminated"
                     }
-                    $started = Start-QwenSwitchTarget -StartParameters $startParameters -StartupTimeoutSeconds ([int]$previous.StartupTimeoutSeconds)
+                    $started = Start-QwenSwitchTarget -StartParameters $startParameters -StartupTimeoutSeconds ([int]$previous.StartupTimeoutSeconds) -ParentLeaseToken $backendSwitchLease.Token
                     $previousServerReady = Confirm-QwenSwitchServerReady -Config $previous -Paths $previousPaths -Port $oldPort -Context $oldContext
                     if (-not $previousServerReady) { throw 'previous backend start returned without passing readiness/ownership verification' }
                     $previousServerDetail = 'previous server was restarted and is READY'
@@ -303,6 +320,7 @@ function Invoke-QwenBackendSwitch {
         }
         throw "Backend switch failed: $failure. Rollback result: $($rollback -join '; ')"
     }
+    } finally { $backendSwitchLease.Handle.Dispose() }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

@@ -138,7 +138,7 @@ function Read-MenuLine {
     if (-not [string]::IsNullOrEmpty($Default) -and -not $HideDefault) { $suffix = ' [' + $Default + ']' }
     if ([Console]::IsInputRedirected) {
         $raw = Read-Host ($Prompt + $suffix)
-        if ($null -eq $raw) { return '' }
+        if ($null -eq $raw) { return $null }
         return Complete-QwenMenuLine -Text $raw -Default $Default -HideDefault:$HideDefault
     }
 
@@ -148,7 +148,7 @@ function Read-MenuLine {
         try { $key = [Console]::ReadKey($true) }
         catch {
             $raw = Read-Host ($Prompt + $suffix)
-            if ($null -eq $raw) { return '' }
+            if ($null -eq $raw) { return $null }
             return Complete-QwenMenuLine -Text $raw -Default $Default -HideDefault:$HideDefault
         }
 
@@ -158,7 +158,7 @@ function Read-MenuLine {
         }
         if ($key.Key -eq [ConsoleKey]::Escape) {
             Write-Host ''
-            return ''
+            return $null
         }
         if ($key.Key -eq [ConsoleKey]::Backspace) {
             if ($buffer.Length -gt 0) { $buffer = $buffer.Substring(0, $buffer.Length - 1) }
@@ -212,7 +212,7 @@ function Read-YesNo {
     while ($true) {
         $answer = Read-MenuLine -Prompt ($Prompt + ' (' + $choiceText + ')') -Candidates @('Y', 'yes', 'N', 'no') -Default $defaultText -HideDefault
         # Enter returns the configured default from Read-MenuLine. Escape returns
-        # an empty string and always cancels, even when Yes is the default.
+        # no value and always cancels, even when Yes is the default.
         if ([string]::IsNullOrWhiteSpace($answer)) { return $false }
         switch ($answer.Trim().ToLowerInvariant()) {
             'y'   { return $true }
@@ -234,6 +234,7 @@ function Read-RequiredText {
     )
     while ($true) {
         $value = Read-MenuLine -Prompt $Prompt -Default $Default -Candidates $Candidates -PathCompletion:$PathCompletion
+        if ($null -eq $value) { throw [System.OperationCanceledException]::new('Ввод отменён.') }
         if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
         if (-not $Required) { return '' }
         Write-Host 'Значение обязательно.' -ForegroundColor Yellow
@@ -496,6 +497,7 @@ function New-QwenProcessSnapshot {
     $optimizer = @($all | Where-Object { [string]$_.CommandLine -match '(?i)optimize-qwen4\.ps1' })
     $benchmark = @($all | Where-Object { [string]$_.CommandLine -match '(?i)benchmark-qwen4\.ps1' })
     $starter = @($all | Where-Object { [string]$_.CommandLine -match '(?i)start-qwen4-abliterated\.ps1' })
+    $stopAndRotate = @($all | Where-Object { [string]$_.CommandLine -match '(?i)(?:stop-qwen4-abliterated|rotate-api-key)\.ps1' })
     $apiTest = @($all | Where-Object { [string]$_.CommandLine -match '(?i)test-qwen4-api\.ps1' })
     $mockServer = @($all | Where-Object { [string]$_.CommandLine -match '(?i)mock_server\.py' })
     $v3Live = @($all | Where-Object { [string]$_.CommandLine -match '(?i)lab\.py"?\s+(?:run|final-run)\b.*--execute' })
@@ -514,7 +516,7 @@ function New-QwenProcessSnapshot {
         MockServer = $mockServer; V3Live = $v3Live; BackendSwitch = $backendSwitch; BackendInstall = $backendInstall
         Llama = $llama; LlamaInfo = $llamaInfo
         MatrixActive = ($matrix.Count -gt 0); V3Active = ($v3Live.Count -gt 0)
-        Exclusive = @($matrix + $optimizer + $benchmark + $starter + $apiTest + $mockServer + $v3Live + $opencodeChat + $backendSwitch + $backendInstall)
+        Exclusive = @($matrix + $optimizer + $benchmark + $starter + $stopAndRotate + $apiTest + $mockServer + $v3Live + $opencodeChat + $backendSwitch + $backendInstall)
         AnyServer = ($llama.Count -gt 0); ProcessScanAvailable = $ProcessScanAvailable
     }
 }
@@ -985,6 +987,8 @@ function Invoke-PythonScript {
         -CommandLabel (Format-NativeCommand -Executable $python.Exe -Arguments $all) -DisplayLine $display
     Write-Host ('  stdout/stderr: ' + $outputLog) -ForegroundColor DarkGray
     if ($null -ne $code -and $code -ne 0 -and $AllowedExitCodes -notcontains [int]$code) { Write-Host ('Python завершился с кодом ' + $code) -ForegroundColor Red }
+    if ($null -eq $code) { throw 'Не удалось получить код завершения Python.' }
+    return [int]$code
 }
 
 function Invoke-PythonCapture {
@@ -1064,8 +1068,8 @@ function Invoke-V4PreparationWizard {
             Write-Host ('  Старый host.json сохранён: ' + $backup) -ForegroundColor Yellow
         }
         Write-Host '  Создаю host.json из текущего config/qwen4.psd1...' -ForegroundColor Cyan
-        Invoke-PythonScript -Path $ScriptPath -Arguments @('make-host','--out',$hostPath)
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $hostPath -PathType Leaf)) {
+        $pythonExit = Invoke-PythonScript -Path $ScriptPath -Arguments @('make-host','--out',$hostPath)
+        if ($pythonExit -ne 0 -or -not (Test-Path -LiteralPath $hostPath -PathType Leaf)) {
             throw 'Не удалось создать host.json. Старый файл, если был, сохранён в backup.'
         }
         $hostData = Get-Content -LiteralPath $hostPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1120,8 +1124,8 @@ function Invoke-V4PreparationWizard {
     Write-Host '  Будут вызваны только llama-server.exe --version и --help.' -ForegroundColor DarkGray
     Write-Host '  Проверяются commit 59b7165, обязательные флаги, поддержка MTP и MoE cache. GGUF веса не загружаются; инференса нет.' -ForegroundColor DarkGray
     $capabilitiesPath = Join-Path $probeDirectory ('v4-capabilities-' + $stamp + '.json')
-    Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-probe','--host',$hostPath,'--out',$capabilitiesPath)
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $capabilitiesPath -PathType Leaf)) {
+    $pythonExit = Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-probe','--host',$hostPath,'--out',$capabilitiesPath)
+    if ($pythonExit -ne 0 -or -not (Test-Path -LiteralPath $capabilitiesPath -PathType Leaf)) {
         throw 'Capability probe завершился ошибкой. План не создан; изучите сообщение backend выше.'
     }
     $caps = Get-Content -LiteralPath $capabilitiesPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1147,8 +1151,8 @@ function Invoke-V4PreparationWizard {
     $budgetNumber = 0
     if (-not [int]::TryParse($budget,[ref]$budgetNumber) -or $budgetNumber -lt 1 -or $budgetNumber -gt $maxCases) { throw ('Бюджет должен быть от 1 до ' + $maxCases + '.') }
     $planPath = Join-Path $plansDirectory ('v4-screen-' + $stamp + '.json')
-    Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-plan','--capabilities',$capabilitiesPath,'--budget',[string]$budgetNumber,'--out',$planPath)
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $planPath -PathType Leaf)) { throw 'Не удалось создать V4 screening plan.' }
+    $pythonExit = Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-plan','--capabilities',$capabilitiesPath,'--budget',[string]$budgetNumber,'--out',$planPath)
+    if ($pythonExit -ne 0 -or -not (Test-Path -LiteralPath $planPath -PathType Leaf)) { throw 'Не удалось создать V4 screening plan.' }
     $planData = Get-Content -LiteralPath $planPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $caseCount = @($planData.cases).Count
     Write-Host ''
@@ -1189,8 +1193,7 @@ function Invoke-V4PreparationWizard {
     $runArgs = @('run',$planPath,'--host',$hostPath,'--run-name',$runName,'--timeout',$timeout,'--execute')
     Write-Host ''
     Write-Host ('  Запускаю: ' + (Format-PythonCommand -Path $ScriptPath -Arguments $runArgs)) -ForegroundColor DarkGray
-    Invoke-PythonScript -Path $ScriptPath -Arguments $runArgs
-    $runCode = $LASTEXITCODE
+    $runCode = Invoke-PythonScript -Path $ScriptPath -Arguments $runArgs
     $runDirectory = Join-Path (Join-Path $V3Directory 'runs') $runName
     if ($runCode -ne 0) {
         Write-Host ('  Runner остановился с кодом ' + $runCode + '. Checkpoint и evidence сохранены: ' + $runDirectory) -ForegroundColor Red
@@ -1201,8 +1204,8 @@ function Invoke-V4PreparationWizard {
             $reports = Join-Path $V3Directory 'reports'
             New-Item -ItemType Directory -Force -Path $reports | Out-Null
             $reportPath = Join-Path $reports ('v4-screen-' + $stamp + '.json')
-            Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-report',$runDirectory,'--out',$reportPath)
-            if ($LASTEXITCODE -eq 0) { Write-Host ('  Отчёт: ' + $reportPath) -ForegroundColor Green }
+            $pythonExit = Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-report',$runDirectory,'--out',$reportPath)
+            if ($pythonExit -eq 0) { Write-Host ('  Отчёт: ' + $reportPath) -ForegroundColor Green }
         }
         Write-Host '  Следующий этап — измерить комбинации победителей разных измерений и лишь затем построить ABBA validation.' -ForegroundColor Cyan
     }
@@ -1428,7 +1431,7 @@ function Invoke-V3LabMenu {
         } else { Write-Host ('  Финальная приёмка запущена в фоне. PID: ' + $process.Id) -ForegroundColor Green }
         Write-Host ('  Статус: final-status. Лог: ' + $stdout)
         Write-Host ('  Ошибки: ' + $stderr)
-    } else { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    } else { [void](Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs) }
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
@@ -1454,7 +1457,7 @@ function Invoke-QualityLabMenu {
     }
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
-    if (Read-YesNo -Prompt 'Выполнить offline-команду?' -Default $true) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    if (Read-YesNo -Prompt 'Выполнить offline-команду?' -Default $true) { [void](Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs) }
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
@@ -1467,7 +1470,7 @@ function Invoke-AnalyzeMatrix {
     if ($out) { $cliArgs += @('--out',$out) }
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
-    if (Read-YesNo -Prompt 'Выполнить offline-анализ?' -Default $true) { Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs }
+    if (Read-YesNo -Prompt 'Выполнить offline-анализ?' -Default $true) { [void](Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs) }
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
@@ -1497,8 +1500,21 @@ function Invoke-MockServerMenu {
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
     if (-not (Read-YesNo -Prompt 'Запустить mock-сервер в этом окне? Ctrl+C — остановить.' -Default $false)) { return }
-    Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs
+    [void](Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs)
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
+}
+
+function Get-OpenCodeSyncEndpointArguments {
+    $config = Get-QwenConfig
+    $paths = Get-QwenPaths -Config $config
+    $endpoint = Get-QwenLiveLocalEndpoint -Config $config -Paths $paths
+    if ($endpoint.Host -notin @('127.0.0.1','localhost')) { throw 'OpenCode синхронизируется только с локальным IPv4-адресом сервера.' }
+    $arguments = @('--host', $endpoint.Host, '--port', [string]$endpoint.Port)
+    if ($config.UseApiKey) {
+        if (-not (Test-Path -LiteralPath $paths.KeyFile -PathType Leaf)) { throw 'Файл ключа из конфигурации сервера не найден.' }
+        $arguments += @('--key-file', $paths.KeyFile)
+    } else { $arguments += '--no-api-key' }
+    return $arguments
 }
 
 function Invoke-OpenCodeSyncMenu {
@@ -1529,16 +1545,18 @@ function Invoke-OpenCodeSyncMenu {
         $command = $commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
     }
     if (-not $command) { Write-Host 'Неизвестное действие.' -ForegroundColor Yellow; return }
+    $commandArguments = @($command.Args)
+    if ($command.Id -in @('sync','check')) { $commandArguments += @(Get-OpenCodeSyncEndpointArguments) }
     Write-Host ''
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
-    Write-Host ('  ' + (Format-PythonCommand -Path $command.File -Arguments $command.Args)) -ForegroundColor DarkGray
+    Write-Host ('  ' + (Format-PythonCommand -Path $command.File -Arguments $commandArguments)) -ForegroundColor DarkGray
     $defaultYes = ($command.Id -notin @('sync','verify-chat'))
     if (-not (Read-YesNo -Prompt $command.Confirm -Default $defaultYes)) { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
     if ($command.Id -eq 'verify-chat') {
         $blocked = Test-EntryBlocked -Entry ([pscustomobject]@{Risk='Inference'}) -Snapshot (Get-ProcessSnapshot)
         if ($blocked) { Write-Host ('  ЗАБЛОКИРОВАНО: ' + $blocked) -ForegroundColor Yellow; return }
     }
-    Invoke-PythonScript -Path $command.File -Arguments $command.Args -AllowedExitCodes $command.Allowed
+    [void](Invoke-PythonScript -Path $command.File -Arguments $commandArguments -AllowedExitCodes $command.Allowed)
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
@@ -1565,8 +1583,7 @@ function Invoke-ProjectTransferEntry {
         Write-Host 'Отменено.' -ForegroundColor Yellow
         return
     }
-    Invoke-PythonScript -Path $scriptPath -Arguments $arguments
-    $code = $LASTEXITCODE
+    $code = Invoke-PythonScript -Path $scriptPath -Arguments $arguments
     if ($null -ne $code -and [int]$code -ne 0) {
         Write-Host ('Экспорт завершился с кодом ' + $code) -ForegroundColor Red
     }
@@ -1756,9 +1773,9 @@ function Invoke-HFDownloadMenu {
         Write-Host '  При первой установке bootstrap pip будет загружен с bootstrap.pypa.io через PowerShell.' -ForegroundColor DarkGray
         $verb = if ($status.project_venv.state -eq 'ready') {'обновить'} else {'установить'}
         if (-not (Read-YesNo -Prompt ('Подтвердить: ' + $verb + ' проектный HF venv?') -Default $false)) { return }
-        Invoke-PythonScript -Path $scriptPath -Arguments @('install')
-        if ($LASTEXITCODE -eq 0) { Write-Host '[PASS] Изолированный HF venv готов.' -ForegroundColor Green }
-        else { Write-Host ('[FAIL] Установка завершилась с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
+        $pythonExit = Invoke-PythonScript -Path $scriptPath -Arguments @('install')
+        if ($pythonExit -eq 0) { Write-Host '[PASS] Изолированный HF venv готов.' -ForegroundColor Green }
+        else { Write-Host ('[FAIL] Установка завершилась с кодом ' + $pythonExit) -ForegroundColor Red }
         [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
         return
     }
@@ -1769,9 +1786,9 @@ function Invoke-HFDownloadMenu {
         Write-Host '  Скачанные модели, HF cache, embedded runtime и системный Python не затрагиваются.' -ForegroundColor DarkGray
         $phrase = Read-MenuLine -Prompt 'Для переустановки введите REINSTALL HF VENV' -Candidates @('REINSTALL HF VENV')
         if ($phrase -cne 'REINSTALL HF VENV') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
-        Invoke-PythonScript -Path $scriptPath -Arguments @('reinstall','--yes')
-        if ($LASTEXITCODE -eq 0) { Write-Host '[PASS] HF venv переустановлен.' -ForegroundColor Green }
-        else { Write-Host ('[FAIL] Переустановка завершилась с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
+        $pythonExit = Invoke-PythonScript -Path $scriptPath -Arguments @('reinstall','--yes')
+        if ($pythonExit -eq 0) { Write-Host '[PASS] HF venv переустановлен.' -ForegroundColor Green }
+        else { Write-Host ('[FAIL] Переустановка завершилась с кодом ' + $pythonExit) -ForegroundColor Red }
         [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
         return
     }
@@ -1782,9 +1799,9 @@ function Invoke-HFDownloadMenu {
         Write-Host '  Не будут удалены: core\python313, системный Python, HF cache, скачанные модели и остальные файлы проекта.' -ForegroundColor DarkGray
         $phrase = Read-MenuLine -Prompt 'Для удаления введите REMOVE HF VENV' -Candidates @('REMOVE HF VENV')
         if ($phrase -cne 'REMOVE HF VENV') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
-        Invoke-PythonScript -Path $scriptPath -Arguments @('uninstall','--yes')
-        if ($LASTEXITCODE -eq 0) { Write-Host '[PASS] Проектный HF venv удалён.' -ForegroundColor Green }
-        else { Write-Host ('[FAIL] Удаление завершилось с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
+        $pythonExit = Invoke-PythonScript -Path $scriptPath -Arguments @('uninstall','--yes')
+        if ($pythonExit -eq 0) { Write-Host '[PASS] Проектный HF venv удалён.' -ForegroundColor Green }
+        else { Write-Host ('[FAIL] Удаление завершилось с кодом ' + $pythonExit) -ForegroundColor Red }
         [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
         return
     }
@@ -1796,8 +1813,8 @@ function Invoke-HFDownloadMenu {
     if ($status.project_venv.state -ne 'ready') {
         Write-Host '  HF CLI ещё не готов. Сначала будет создано или восстановлено изолированное окружение .venv\hf.' -ForegroundColor Yellow
         if (-not (Read-YesNo -Prompt 'Установить / обновить HF venv сейчас?' -Default $true)) { return }
-        Invoke-PythonScript -Path $scriptPath -Arguments @('install')
-        if ($LASTEXITCODE -ne 0) { throw 'Не удалось подготовить проектный HF venv.' }
+        $pythonExit = Invoke-PythonScript -Path $scriptPath -Arguments @('install')
+        if ($pythonExit -ne 0) { throw 'Не удалось подготовить проектный HF venv.' }
         $statusResult = Invoke-PythonCapture -Path $scriptPath -Arguments @('status')
         $statusOutput = @($statusResult.Output)
         if ($statusResult.ExitCode -ne 0) { throw ('Не удалось повторно проверить HF venv. Лог: ' + $statusResult.LogPath) }
@@ -1808,19 +1825,27 @@ function Invoke-HFDownloadMenu {
     $hfArgs = @()
     $hfColor = Test-QwenTestGateConsoleColor
     if ($selected.Id -eq 'download-current') {
-        $hfArgs = @('download-current','--dry-run','--max-workers','2')
+        $hfArgs = @('download-current','--dry-run','--max-workers','2','--verify-hashes')
         Write-Host ''
+        Write-Host '  Сверяю SHA-256 установленных GGUF. Большие файлы могут проверяться несколько минут.' -ForegroundColor Cyan
+        $verifiedResult = Invoke-PythonCapture -Path $scriptPath -Arguments @('status','--verify-hashes') -Quiet
+        if ($verifiedResult.ExitCode -notin @(0,3)) { throw ('Проверка SHA-256 не завершилась. Лог: ' + $verifiedResult.LogPath) }
+        $status = ((@($verifiedResult.Output) | Out-String).Trim() | ConvertFrom-Json)
         if ($status.model.state -eq 'config_error') { throw $status.model.error }
+        $hfArgs += @('--planned-target', [string]$status.model.target)
         Write-Host ('  Целевой каталог: ' + $status.model.target) -ForegroundColor DarkGray
-        foreach ($file in $status.model.files) {
-            Write-Host ('  {0} — {1}' -f $file.name,$file.repo) -ForegroundColor DarkGray
+        $plannedFiles = @($status.model.files | Where-Object { -not $_.valid })
+        if ($plannedFiles.Count -eq 0) {
+            if (-not (Read-YesNo -Prompt 'SHA-256 совпал у всего комплекта. Всё равно скачать и заменить все файлы?' -Default $false)) { return }
+            $hfArgs += '--replace-all'
+            $plannedFiles = @($status.model.files)
+        } elseif (@($plannedFiles | Where-Object { $_.exists }).Count) {
+            if (-not (Read-YesNo -Prompt 'Заменить только файлы, не прошедшие проверку SHA-256?' -Default $false)) { return }
+            $hfArgs += '--overwrite'
         }
-        if ($status.model.state -eq 'installed') {
-            if (-not (Read-YesNo -Prompt 'Файлы комплекта найдены. Скачать заново и заменить все файлы?' -Default $false)) { return }
-            $hfArgs += '--overwrite'
-        } elseif (@($status.model.files | Where-Object { $_.exists -and -not $_.valid }).Count) {
-            if (-not (Read-YesNo -Prompt 'Заменить повреждённые файлы после проверки загрузки?' -Default $false)) { return }
-            $hfArgs += '--overwrite'
+        foreach ($file in $plannedFiles) {
+            $hfArgs += @('--planned-key', [string]$file.key)
+            Write-Host ('  {0} — {1}' -f $file.name,$file.repo) -ForegroundColor DarkGray
         }
     } else {
         $repoDefault = 'Qwen/Qwen4-35B-A3B'
@@ -1845,8 +1870,8 @@ function Invoke-HFDownloadMenu {
 
     Write-Host ''
     Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart 'ШАГ 1/2' 'Cyan'), '  Пробная проверка: без скачивания файлов.') -UseColor $hfColor
-    Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
-    if ($LASTEXITCODE -ne 0) {
+    $pythonExit = Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
+    if ($pythonExit -ne 0) {
         Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart '[ОШИБКА]' 'Red'), ' Пробная проверка не прошла. Загрузка не началась.') -UseColor $hfColor
         [void](Read-MenuLine -Prompt 'Нажмите Enter')
         return
@@ -1862,9 +1887,9 @@ function Invoke-HFDownloadMenu {
         return
     }
     $hfArgs = @($hfArgs | Where-Object { $_ -ne '--dry-run' }) + '--execute'
-    Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
-    if ($LASTEXITCODE -ne 0) { Write-Host ('Загрузчик завершился с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
-    else { Write-Host 'Загрузка завершена.' -ForegroundColor Green }
+    $pythonExit = Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
+    if ($pythonExit -ne 0) { Write-Host ('Загрузчик завершился с кодом ' + $pythonExit) -ForegroundColor Red }
+    else { Write-Host 'Команда загрузки завершилась без ошибок.' -ForegroundColor Green }
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
 
@@ -2477,8 +2502,13 @@ try {
     $script:InstallationReport = Get-QwenInstallationReport
     $category = ''
     $categories = @(Get-QwenMenuCategories $entries)
+    $menuNotice = $null
     while ($true) {
         $null = Show-Menu -Entries $entries -Category $category
+        if ($menuNotice) {
+            foreach ($line in $menuNotice.Text) { Write-Host $line -ForegroundColor $menuNotice.Color }
+            $menuNotice = $null
+        }
         $visible = if ($category) { $entries | Where-Object { $_.Group -eq $category } } else { $entries }
         $choices = @('S','A','H','Q','R') + @($visible | ForEach-Object { $_.Id }) + @($visible | ForEach-Object { $_.Aliases })
         if (-not $category) { $choices += $categories }
@@ -2519,10 +2549,9 @@ try {
                 Start-Sleep -Milliseconds 900
             }
         } catch [System.OperationCanceledException] {
-            Write-Host 'Действие отменено. Возврат в меню.' -ForegroundColor Yellow
+            $menuNotice = @{Text='Действие отменено. Возврат в меню.'; Color='Yellow'}
         } catch {
-            Write-Host ('Действие не выполнено: ' + $_.Exception.Message) -ForegroundColor Red
-            Write-Host 'Исправьте ввод и выберите пункт ещё раз.' -ForegroundColor Yellow
+            $menuNotice = @{Text=@(('Действие не выполнено: ' + $_.Exception.Message), 'Исправьте ввод и выберите пункт ещё раз.'); Color='Red'}
         }
     }
 } catch [System.OperationCanceledException] {

@@ -68,7 +68,7 @@ $script:RequestTimedOut = $false
 $script:LaunchStateUnknown = $false
 $script:RequestStarted = $false
 $script:RequestCompleted = $false
-$script:CandidateStarted = $false
+$script:CandidateTicket = $null
 $script:ResumeCandidate = $false
 $script:RollbackStatus = 'NOT_ATTEMPTED'
 $script:CandidateLogCopy = $null
@@ -338,7 +338,8 @@ function Start-QwenProfile {
     param(
         [string]$Label,
         [string]$ProfileCacheK,
-        [string]$ProfileCacheV
+        [string]$ProfileCacheV,
+        [string]$ExpectedTicket = $initialTicket
     )
 
     $hostExe = Get-QwenPowerShellExe
@@ -346,8 +347,10 @@ function Start-QwenProfile {
     $stderr = Join-Path $runDir "start-$Label.stderr.log"
     $childArgs = @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $startScript,
-        '-Restart', '-ContextSize', [string]$ContextSize
+        '-ContextSize', [string]$ContextSize, '-Port', [string]$config.Port,
+        '-MenuStartTicket', $ExpectedTicket, '-RequireIdleForRestart', '-EmitLaunchIdentity'
     )
+    if ($ExpectedTicket -ne 'stopped') { $childArgs += '-Restart' }
     if (-not [string]::IsNullOrWhiteSpace($ProfileCacheK)) { $childArgs += @('-CacheTypeK', $ProfileCacheK) }
     if (-not [string]::IsNullOrWhiteSpace($ProfileCacheV)) { $childArgs += @('-CacheTypeV', $ProfileCacheV) }
     $argLine = ($childArgs | ForEach-Object { Quote-QwenArgument ([string]$_) }) -join ' '
@@ -391,7 +394,8 @@ function Start-QwenProfile {
     }
     if (-not $ready) { throw "Profile '$Label' did not become healthy within $startupTimeout seconds." }
 
-    $pidValue = Get-QwenPidFromFile
+    $ticket = Get-QwenLaunchReceipt -LogPath $stdout -Paths $paths -Port ([int]$config.Port)
+    $pidValue = [int]($ticket.Split(':')[0])
     $procInfo = Get-QwenProcessById -ProcessId $pidValue
     if (-not (Test-QwenManagedProcess -ProcessInfo $procInfo -ServerPath $paths.Server -Shard1Path $paths.Shard1)) {
         throw "Profile '$Label' is healthy but PID $pidValue could not be verified as the managed Qwen4 server."
@@ -409,7 +413,7 @@ function Start-QwenProfile {
         throw "Requested context $ContextSize but server reports slot context '$slot'."
     }
     Write-RunLog "Profile '$Label' ready and verified: PID=$pidValue; slot=$slot; K=$ProfileCacheK; V=$ProfileCacheV." 'PASS'
-    return [pscustomobject]@{ PID = $pidValue; SlotContext = $slot; CommandLine = $commandLine; ServerLog = Get-QwenLatestLogPath }
+    return [pscustomobject]@{ PID = $pidValue; Ticket = $ticket; SlotContext = $slot; CommandLine = $commandLine; ServerLog = Get-QwenLatestLogPath }
 }
 
 function Invoke-QwenOptimizationRequest {
@@ -549,7 +553,12 @@ Write-RunLog "Optimization experiment: KV K=$CacheTypeK, V=$CacheTypeV, context=
 Write-RunLog "Baseline: Q8_0/Q8_0, prompt=$($baseline.prompt_tokens) tokens, prefill=$($baseline.prefill_tokens_per_sec) tok/s, decode=$($baseline.decode_tokens_per_sec) tok/s."
 
 # Safety gate: never interrupt an active request, and require explicit takeover of an idle managed server.
+$initialTicket = Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port)
 $existingManaged = Get-QwenManagedServer
+if (($initialTicket -eq "stopped") -ne (-not $existingManaged) -or
+    ($existingManaged -and [int]($initialTicket.Split(":")[0]) -ne $existingManaged.PID)) {
+    throw "Managed server changed during preflight. Run the operation again."
+}
 $portBusy = Test-QwenPortListeningLocal -Port ([int]$config.Port)
 if ($existingManaged) {
     $busy = Test-QwenSlotBusy
@@ -560,8 +569,8 @@ if ($existingManaged) {
             $existingCommandLine -notmatch '(?i)--ctx-size\s+\"?131072') {
             throw 'Resume refused: the running managed server command line does not prove Q4_0/Q4_0 at context 131072.'
         }
-        if ($busy -eq $true) {
-            throw 'Resume refused: the existing Q4_0 server already reports an active inference request.'
+        if ($busy -isnot [bool] -or $busy) {
+            throw 'Resume refused: could not prove the existing Q4_0 server is idle.'
         }
         $resumeSlot = Get-QwenSlotContext -CommandLine $existingCommandLine
         if ($resumeSlot -ne $ContextSize) {
@@ -577,7 +586,7 @@ if ($existingManaged) {
             throw "Managed Qwen4 server is running (PID $($existingManaged.PID)). After confirming no request is active, rerun with -TakeOverRunningServer."
         }
         if ($null -eq $busy) {
-            Write-RunLog 'The slots API did not expose is_processing; proceeding only because -TakeOverRunningServer was explicitly supplied.' 'WARN'
+            throw 'Cannot prove all slots idle; takeover refused.'
         }
     }
 } elseif ($portBusy) {
@@ -641,10 +650,12 @@ Save-QwenJson -Path (Join-Path $runDir 'run-metadata.json') -Value $metadata
 Save-QwenJson -Path (Join-Path $runDir 'baseline-reference.json') -Value $baseline
 
 $runStatus = 'FAIL'
-$script:CandidateStarted = $false
 try {
     if ($script:ResumeCandidate) {
-        $resumePid = Get-QwenPidFromFile
+        if ((Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port)) -cne $initialTicket) {
+            throw "Resume refused: the managed process changed."
+        }
+        $resumePid = [int]($initialTicket.Split(":")[0])
         $resumeInfo = Get-QwenProcessById -ProcessId $resumePid
         if (-not (Test-QwenManagedProcess -ProcessInfo $resumeInfo -ServerPath $paths.Server -Shard1Path $paths.Shard1)) {
             throw "Resume refused: PID $resumePid is no longer verified as the managed Qwen4 server."
@@ -658,14 +669,14 @@ try {
         if ($resumeContext -ne $ContextSize) {
             throw "Resume refused: verified process command line does not expose the expected context $ContextSize."
         }
-        $candidate = [pscustomobject]@{ PID = $resumePid; SlotContext = $resumeContext; CommandLine = $resumeCommandLine; ServerLog = Get-QwenLatestLogPath }
-        $script:CandidateStarted = $true
+        $candidate = [pscustomobject]@{ PID = $resumePid; Ticket = $initialTicket; SlotContext = $resumeContext; CommandLine = $resumeCommandLine; ServerLog = Get-QwenLatestLogPath }
+        $script:CandidateTicket = $candidate.Ticket
         $script:ServerPid = $candidate.PID
         $script:SlotContext = $candidate.SlotContext
         Write-RunLog "Reusing existing Q4_0 candidate PID=$($candidate.PID); no model reload." 'PASS'
     } else {
         $candidate = Start-QwenProfile -Label 'candidate' -ProfileCacheK $CacheTypeK -ProfileCacheV $CacheTypeV
-        $script:CandidateStarted = $true
+        $script:CandidateTicket = $candidate.Ticket
         $script:ServerPid = $candidate.PID
         $script:SlotContext = $candidate.SlotContext
         try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-startup' }
@@ -708,6 +719,18 @@ function Invoke-QwenProfileRollback {
         Write-RunLog 'Launcher exit not confirmed. Automatic rollback skipped to avoid a second restart.' 'WARN'
         return
     }
+    if (-not $script:CandidateTicket) {
+        $script:RollbackStatus = 'SKIPPED_CANDIDATE_NOT_VERIFIED'
+        Write-RunLog 'Automatic rollback skipped: no verified candidate instance.' 'WARN'
+        return
+    }
+    try { $currentTicket = Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port) }
+    catch { $currentTicket = $null }
+    if ($currentTicket -cne $script:CandidateTicket) {
+        $script:RollbackStatus = 'SKIPPED_CANDIDATE_CHANGED'
+        Write-RunLog 'Automatic rollback skipped: the candidate instance is no longer current.' 'WARN'
+        return
+    }
     if ($KeepExperimentalServer -and $runStatus -eq 'PASS') {
         $script:RollbackStatus = 'KEPT_EXPERIMENTAL_SERVER'
         Write-RunLog 'KeepExperimentalServer was selected; Q4_0 remains active.' 'WARN'
@@ -727,7 +750,7 @@ function Invoke-QwenProfileRollback {
         return
     }
     try {
-        $rollback = Start-QwenProfile -Label 'rollback-q8_0' -ProfileCacheK 'q8_0' -ProfileCacheV 'q8_0'
+        $rollback = Start-QwenProfile -Label 'rollback-q8_0' -ProfileCacheK 'q8_0' -ProfileCacheV 'q8_0' -ExpectedTicket $script:CandidateTicket
         $script:RollbackStatus = 'RESTORED_Q8_0'
         $script:RollbackLogCopy = Copy-QwenServerLogs -Label 'rollback-q8_0'
         Write-RunLog "Restored baseline Q8_0 server at context $ContextSize (PID $($rollback.PID))." 'PASS'
@@ -738,6 +761,8 @@ function Invoke-QwenProfileRollback {
 }
 
 Invoke-QwenProfileRollback
+$rollbackOK = $script:RollbackStatus -in @('RESTORED_Q8_0','KEPT_EXPERIMENTAL_SERVER')
+$operationStatus = if ($runStatus -eq 'PASS' -and -not $rollbackOK) { 'INCOMPLETE_ROLLBACK' } else { $runStatus }
 
 $peaks = Get-QwenTelemetryPeaks
 $finalSample = $script:TelemetryRows | Where-Object { $_.Stage -eq 'after-inference' } | Select-Object -Last 1
@@ -819,7 +844,8 @@ Save-QwenJson -Path (Join-Path $runDir 'comparison.json') -Value $comparison
 $report = @"
 # Qwen4 KV-cache optimization experiment
 
-- Result: **$runStatus**
+- Operation: **$operationStatus**
+- Candidate measurement: **$runStatus**
 - Candidate: **$CacheTypeK / $CacheTypeV**, context $ContextSize
 - Historical reference: **Q8_0 / Q8_0**, not a matched control for this run
 - Prompt token count: baseline $($baseline.prompt_tokens); candidate $script:PromptTokenCount
@@ -861,7 +887,8 @@ $finishedMetadata = [pscustomobject]@{
     RunId = $runId
     StartedAt = $script:StartedAt
     FinishedAt = (Get-Date).ToString('o')
-    Status = $runStatus
+    Status = $operationStatus
+    MeasurementStatus = $runStatus
     CandidateKV = "$CacheTypeK/$CacheTypeV"
     ContextSize = $ContextSize
     PromptSHA256 = $script:PromptHash
@@ -873,7 +900,7 @@ $finishedMetadata = [pscustomobject]@{
 Save-QwenJson -Path (Join-Path $runDir 'completion.json') -Value $finishedMetadata
 
 Write-Host ""
-Write-QwenConsoleLine "Optimization experiment: $runStatus"
+Write-QwenConsoleLine "Optimization experiment: $operationStatus (measurement: $runStatus)"
 Write-QwenConsoleLine "  Candidate KV:  $CacheTypeK / $CacheTypeV"
 Write-QwenConsoleLine "  Context:       $ContextSize"
 Write-QwenConsoleLine "  Prompt tokens: $script:PromptTokenCount (baseline $($baseline.prompt_tokens))"
@@ -884,3 +911,4 @@ Write-QwenConsoleLine "  Rollback:      $script:RollbackStatus"
 Write-Host "  Results:       $runDir"
 if ($script:ErrorText) { Write-QwenConsoleLine "  Error:         $script:ErrorText" }
 if ($runStatus -ne 'PASS') { exit 1 }
+if (-not $rollbackOK) { exit 2 }

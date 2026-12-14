@@ -5,6 +5,8 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
 
+$lifecycleLease = Open-QwenLifecycleLease
+try {
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
 $port = [int]$config.Port
@@ -27,3 +29,4 @@ if ($otherConfigured) {
 
 $target = Get-QwenLifecycleTarget -Paths $paths -Port $port -RecoverListener -AdditionalPaths @($otherPaths)
 Stop-QwenLifecycleTarget -Target $target -Paths $paths
+} finally { if ($lifecycleLease) { $lifecycleLease.Handle.Dispose() } }

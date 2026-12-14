@@ -783,6 +783,13 @@ function New-ResultRow {
     }
 }
 
+function Get-MatrixQualityGateStatus {
+    param($Row)
+    if ($Row.QualityStatus -ne 'PASS') { return [string]$Row.QualityStatus }
+    if ($Row.Status -ne 'PASS' -or $Row.MemorySafe -ne $true) { return 'UNVERIFIED_QUALITY_MEMORY' }
+    return 'PASS'
+}
+
 function Invoke-OneMatrixCase {
     param($Case, [string]$Prompt, [int]$MaxTokens = 192, $Baseline = $null, [object[]]$ExpectedNeedles = @())
     $caseDir = Join-Path (Join-Path $runDir 'cases') $Case.Id
@@ -1174,7 +1181,7 @@ try {
             FitTarget = 1024; FlashAttention = 'on'; MTP = $false; MtpN = 3
         }
         $q8QualityRow = Invoke-OneMatrixCase -Case $q8Case -Prompt $needle.Prompt -MaxTokens 192 -ExpectedNeedles $needle.Expected
-        $q8QualityStatus = [string]$q8QualityRow.QualityStatus
+        $q8QualityStatus = Get-MatrixQualityGateStatus -Row $q8QualityRow
 
         if (-not $script:FatalStop -and $bestNonBaseline) {
             $candidateCase = [pscustomobject]@{
@@ -1186,7 +1193,7 @@ try {
                 MTP = $false; MtpN = 3
             }
             $candidateQualityRow = Invoke-OneMatrixCase -Case $candidateCase -Prompt $needle.Prompt -MaxTokens 192 -ExpectedNeedles $needle.Expected
-            $candidateQualityStatus = [string]$candidateQualityRow.QualityStatus
+            $candidateQualityStatus = Get-MatrixQualityGateStatus -Row $candidateQualityRow
             if ($candidateQualityStatus -eq 'PASS' -and $candidateQualityRow.PromptTokens -ne $q8QualityRow.PromptTokens) {
                 $candidateQualityStatus = 'UNVERIFIED_CONTROL_PROMPT_TOKENS'
                 $candidateQualityRow.QualityStatus = $candidateQualityStatus

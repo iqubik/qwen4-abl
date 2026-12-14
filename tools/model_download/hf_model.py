@@ -648,22 +648,24 @@ def setup_venv(*, runner=subprocess.run, windows: bool | None = None) -> Path:
 def reinstall_venv(*, runner=subprocess.run) -> dict:
     """Replace only the managed embedded HF venv; restore it if reinstall fails."""
     venv = hf_venv()
-    backup = None
-    if venv.exists():
-        _assert_managed_venv(venv)
-        backup = venv.with_name(f"{venv.name}.qwen4-backup-{time.time_ns()}")
-        os.replace(venv, backup)
+    if not os.path.lexists(venv):
+        hf = setup_venv(runner=runner)
+        return {"status": "reinstalled", "path": str(venv), "hf": str(hf)}
+    from core.startup_check import backup_dir, plain, _recover_hf_locked, _finish_hf_transaction
+    _assert_managed_venv(venv)
+    pending = pending_venv_repair(ROOT)
+    if not plain(pending) or os.path.lexists(pending):
+        raise DownloadError("Сначала завершите восстановление HF через R в главном меню.")
+    archive = backup_dir(ROOT)
+    pending.mkdir()
     try:
+        venv.rename(pending / "original")
         hf = setup_venv(runner=runner)
     except BaseException:
-        if venv.exists():
-            shutil.rmtree(venv, ignore_errors=True)
-        if backup and backup.exists():
-            os.replace(backup, venv)
+        _recover_hf_locked(ROOT, pending, archive)
         raise
-    if backup and backup.exists():
-        shutil.rmtree(backup)
-    return {"status": "reinstalled", "path": str(venv), "hf": str(hf)}
+    saved = _finish_hf_transaction(pending, archive, "before-reinstall") / "original"
+    return {"status": "reinstalled", "path": str(venv), "hf": str(hf), "backup": str(saved)}
 
 
 def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
@@ -774,7 +776,12 @@ def _recover_publication(stage, target, components):
         state = json.loads(journal.read_text(encoding="utf-8"))
         entries = state["entries"]
         phase = state["phase"]
+        # Recover old transactions even if a pinned optional component was
+        # subsequently disabled. Only known filenames and repository paths
+        # are allowed; never derive paths from the journal.
         by_name = {item.path.name: item for item in components}
+        for key, (repo, name, size, digest) in EXTRAS.items():
+            by_name.setdefault(name, ModelFile(key, repo, name, target / name, size, digest))
         if (state["schema"] != 1 or phase not in ("publishing", "committed")
                 or not isinstance(entries, dict) or not entries or not entries.keys() <= by_name.keys()):
             raise ValueError("invalid publication schema/manifest")
@@ -814,14 +821,22 @@ def _recover_publication(stage, target, components):
 
 def download_current(*, execute: bool, overwrite: bool = False, max_workers: int = 2,
                      venv: Path | None = None, verify_hashes: bool = False,
+                     replace_all: bool = False, planned_keys: list[str] | None = None,
+                     planned_target: Path | None = None,
                      runner=subprocess.run) -> dict:
     target, components = current_files()
+    if planned_target is not None and planned_target.resolve() != target.resolve():
+        raise DownloadError("Целевой каталог изменился: повторите предварительную проверку.")
+    overwrite = overwrite or replace_all
     paths = {"target": str(target), "shards": [str(f.path) for f in components[:2]],
              "extras": [str(f.path) for f in components[2:]]}
     def needed_files():
         needed = [f for f in components
                   if not f.valid(f.path, check_sha256=verify_hashes or f.key not in EXPECTED_SIZES)]
-        return needed or (components if overwrite else [])
+        selected = components if replace_all else needed
+        if planned_keys is not None and not {f.key for f in selected} <= set(planned_keys):
+            raise DownloadError("Состав загрузки изменился после проверки. Откройте пункт заново и проверьте новый план.")
+        return selected
 
     def already_present():
         return {"status": "already_present",
@@ -840,7 +855,11 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         return "\n".join(outputs)
 
     if not execute:
-        needed = needed_files()
+        # The menu already hashed the complete set when building its plan.
+        # Dry-run only previews those patterns; execute revalidates the files
+        # and refuses to exceed the confirmed set.
+        needed = ([f for f in components if f.key in planned_keys]
+                  if planned_keys is not None else needed_files())
         if not needed:
             return already_present()
         return {"status": "dry_run", **paths, "patterns": [f.remote for f in needed], "stdout": fetch(None)}
@@ -856,7 +875,7 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         if recovered == "committed":
             # The previous invocation committed but was interrupted during cleanup.
             shutil.rmtree(stage, ignore_errors=True)
-            if not any(not f.valid(f.path, check_sha256=verify_hashes or f.key not in EXPECTED_SIZES) for f in components):
+            if not needed_files():
                 return {**already_present(), "publication_recovered": "committed"}
         needed = needed_files()
         if not needed:
@@ -965,7 +984,10 @@ def main(argv: list[str] | None = None) -> int:
     mode = current.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--execute", action="store_true")
-    current.add_argument("--overwrite", action="store_true")
+    current.add_argument("--overwrite", action="store_true", help="разрешить замену повреждённых файлов")
+    current.add_argument("--replace-all", action="store_true", help="скачать и заменить весь комплект")
+    current.add_argument("--planned-key", action="append", help=argparse.SUPPRESS)
+    current.add_argument("--planned-target", type=Path, help=argparse.SUPPRESS)
     current.add_argument("--verify-hashes", action="store_true", help="проверить SHA-256 уже установленных шардов перед выбором файлов для загрузки")
     current.add_argument("--max-workers", type=int, default=2)
     custom = sub.add_parser("download-custom", help="скачать выбранные файлы произвольного HF repo")
@@ -1001,9 +1023,13 @@ def main(argv: list[str] | None = None) -> int:
                     raise DownloadError("Для переустановки project HF venv требуется --yes")
                 result = reinstall_venv()
                 print_console(f"[PASS] {result['status']}: {result['hf']}")
+                if result.get("backup"):
+                    print(f"Предыдущее окружение: {result['backup']}")
             elif args.command == "download-current":
                 result = download_current(execute=args.execute, overwrite=args.overwrite,
-                                          max_workers=args.max_workers, verify_hashes=args.verify_hashes)
+                                          max_workers=args.max_workers, verify_hashes=args.verify_hashes,
+                                          replace_all=args.replace_all, planned_keys=args.planned_key,
+                                          planned_target=args.planned_target)
                 print_console(f"[{result['status'].upper()}] Target: {result['target']}")
                 for item in result["shards"] + result["extras"]:
                     print(item)

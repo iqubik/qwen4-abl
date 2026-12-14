@@ -6,6 +6,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
+. (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
 
 function Test-QwenTextSmokeMessage {
     param([Parameter(Mandatory)]$Message)
@@ -39,7 +40,8 @@ if ($ContractSelfTest) {
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
 $apiKey = Get-QwenApiKey -Config $config -Paths $paths
-$base = "http://$($config.Host):$([int]$config.Port)"
+$endpoint = Get-QwenLiveLocalEndpoint -Config $config -Paths $paths
+$base = "http://$($endpoint.Host):$($endpoint.Port)"
 $alias = [string]$config.ModelAlias
 
 Write-QwenConsoleLine "Checking health..."

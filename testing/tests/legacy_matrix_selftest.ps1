@@ -5,7 +5,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root 'testing\acceptance\matrix\run-qwen4-matrix.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors) { throw ($errors -join '; ') }
-foreach ($name in @('Measure-MatrixReply','Confirm-MatrixLaunchProfile','Get-QwenSlotBusy','Test-MatrixNeedles','Test-MatrixFallbackAllowed','Open-MatrixReservation')) {
+foreach ($name in @('Measure-MatrixReply','Confirm-MatrixLaunchProfile','Get-QwenSlotBusy','Test-MatrixNeedles','Test-MatrixFallbackAllowed','Open-MatrixReservation','Get-MatrixQualityGateStatus')) {
     $def = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $def) { throw "Missing $name" }
     . ([scriptblock]::Create($def.Extent.Text))
@@ -17,6 +17,9 @@ function Assert-Throws([scriptblock]$Action,[string]$Expected) {
     }
     throw "Expected rejection: $Expected"
 }
+
+if ((Get-MatrixQualityGateStatus ([pscustomobject]@{Status='PASS';QualityStatus='PASS';MemorySafe=$false})) -ne 'UNVERIFIED_QUALITY_MEMORY') { throw 'Unsafe quality case passed' }
+if ((Get-MatrixQualityGateStatus ([pscustomobject]@{Status='PASS';QualityStatus='PASS';MemorySafe=$true})) -ne 'PASS') { throw 'Safe quality case failed' }
 
 $reply = [pscustomobject]@{
     model='local'; choices=@([pscustomobject]@{finish_reason='length';message=[pscustomobject]@{content='ok'}})

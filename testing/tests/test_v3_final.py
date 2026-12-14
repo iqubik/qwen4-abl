@@ -5,7 +5,7 @@ from v3_core import Profile, CONTEXT, validate_plan, read_json
 from v3_final import final_plan, final_screen_report, confirm_plan, final_decision, warm_ok, TARGET, run_final, bundle_final
 from v3_host import Host, Unsupported, command
 from v3_workloads import mtp_log_counts
-from v3_audit import _memory
+from v3_audit import _memory, replay_case
 
 
 def history():
@@ -31,6 +31,15 @@ def result(c,seconds=100):
 
 
 class FinalTests(unittest.TestCase):
+    def test_replay_treats_startup_skip_as_not_replayed(self):
+        for status in ("SKIPPED_UNSUPPORTED", "SKIPPED_UNSAFE_MEMORY"):
+            row = replay_case(Path("not-needed"), {"case":{"id":"fixture"}, "status":status,
+                                                  "workload_result":None, "reason_code":"fixture"})
+            self.assertEqual(row["status"], status)
+            self.assertFalse(row["replayed"])
+            self.assertEqual(row["request_count"], 0)
+            self.assertIsNone(row["quality"])
+
     def fixtures(self):
         p=final_plan(history()); results=[result(c,70 if c['id'].startswith('champion-') else 100) for c in p['cases']]
         return p,results

@@ -230,7 +230,7 @@ try {
         . ([scriptblock]::Create($fn.Extent.Text))
     }
     $runDir = $testRoot
-    $config = @{StartupTimeoutSeconds=2; BatchSize=512; UBatchSize=256; Threads=6}
+    $config = @{StartupTimeoutSeconds=2; Port=18082; BatchSize=512; UBatchSize=256; Threads=6}
     $paths = @{}
     $captureProfile = Get-QwenLaunchProfile 'server.exe --port 19001 --batch-size 2048 --ubatch-size 1024 --threads 8 --cache-type-k q4_0 --spec-type draft-mtp --lora "private path"'
     foreach ($mode in @('CaptureCurrent','CaptureLatest')) {
@@ -250,12 +250,13 @@ try {
     function Get-QwenPidFromFile { 1 }
     $startScript = Join-Path $testRoot 'fixture launcher.ps1'
     Set-Content -LiteralPath $startScript -Value @'
-param([switch]$Restart,[int]$ContextSize)
-if (-not $Restart -or $ContextSize -ne 4096) { exit 7 }
+param([switch]$Restart,[int]$ContextSize,[int]$Port,[string]$MenuStartTicket,[switch]$RequireIdleForRestart,[switch]$EmitLaunchIdentity)
+if ($Restart -or $MenuStartTicket -ne 'stopped' -or -not $RequireIdleForRestart -or -not $EmitLaunchIdentity -or $ContextSize -ne 4096 -or $Port -ne 18082) { exit 7 }
 $child = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile -Command Start-Sleep 8' -WindowStyle Hidden -PassThru
 Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.Id
 '@
-    $result = Start-QwenForContext -ContextSize 4096
+    function Get-QwenLaunchReceipt { '1:2:18082' }
+    $result = Start-QwenForContext -ContextSize 4096 -ExpectedTicket 'stopped'
     $descendant = Get-Process -Id ([int](Get-Content (Join-Path $testRoot 'fixture.pid'))) -ErrorAction Stop
     try {
         Assert-Equal $result.SlotContext 4096 'launcher returned before descendant exit'
@@ -266,6 +267,7 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         $loop = $ast.Find({param($n) $n -is [Management.Automation.Language.ForEachStatementAst] -and
             $n.Variable.VariablePath.UserPath -eq 'contextSize'}, $false)
         $validContexts = @(4096)
+        $expectedTicket = "stopped"; $alias = "fixture"; $MaxTokens = 192
         $promptDir = $testRoot
         $log = Join-Path $testRoot 'concurrent.log'
         $PromptUtilization = 0.5
@@ -284,11 +286,13 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
             }
             @{Response=$reply; WallSeconds=1}
         }
-        foreach ($kind in 'missing','partial','complete') {
+        foreach ($kind in 'missing','partial','wrong-model','missing-choice','complete') {
             [IO.File]::WriteAllText($log,'')
             $abortRemaining = $false
             $script:matrixRow = $null
-            $reply = [pscustomobject]@{usage=[pscustomobject]@{prompt_tokens=70;completion_tokens=7}}
+            $reply = '{"model":"fixture","usage":{"prompt_tokens":70,"completion_tokens":7},"choices":[{"finish_reason":"stop","message":{"content":"fixture"}}]}' | ConvertFrom-Json
+            if ($kind -eq 'wrong-model') { $reply.model = 'other' }
+            if ($kind -eq 'missing-choice') { $reply.choices = @() }
             if ($kind -ne 'missing') {
                 $values = @{prompt_ms=50;prompt_per_second=1400;predicted_ms=500;predicted_per_second=14}
                 if ($kind -eq 'partial') { $values.Remove('predicted_ms') }
@@ -316,6 +320,8 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         }
         $script:launchCalls = 0
         $script:LaunchStateUnknown = $false
+        $initialTicket = "stopped"
+        $script:CandidateTicket = $null
         $script:RequestTimedOut = $false
         $script:RequestStarted = $false
         $runStatus = 'FAIL'
@@ -336,6 +342,16 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         Assert-Equal $script:RollbackStatus 'SKIPPED_LAUNCH_STATE_UNKNOWN' 'launcher timeout reported'
         $script:LaunchStateUnknown = $false
         $script:launcherExited = $true
+        function Get-QwenManagedStartTicket { $script:currentTicket }
+        function Get-QwenLaunchReceipt { '1:2:18082' }
+        $script:currentTicket = '1:2:18082'
+        Invoke-QwenProfileRollback
+        Assert-Equal $script:RollbackStatus 'SKIPPED_CANDIDATE_NOT_VERIFIED' 'did not launch candidate'
+        $script:CandidateTicket = '1:3:18082'
+        Invoke-QwenProfileRollback
+        Assert-Equal $script:RollbackStatus 'SKIPPED_CANDIDATE_CHANGED' 'same PID with different start time'
+        Assert-Equal $script:launchCalls 1 'no rollback for unverified process'
+        $script:CandidateTicket = $script:currentTicket
         function Get-QwenProcessById { @{CommandLine='server --cache-type-k q8_0 --cache-type-v q8_0'} }
         function Test-QwenManagedProcess { $true }
         function Copy-QwenServerLogs {}
@@ -393,7 +409,7 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         Set-Content -LiteralPath $foreign -Value @(
             (Get-TestLine 0 42 'prompt eval time' 109421),
             (Get-TestLine 0 42 'eval time' 192)) -Encoding ascii
-        function Start-QwenProfile { [pscustomobject]@{PID=-1; SlotContext=131072} }
+        function Start-QwenProfile { [pscustomobject]@{PID=-1; SlotContext=131072; Ticket="1:2:18082"} }
         function Copy-QwenServerLogs { $foreign }
         function Write-RunLog {}
         function Add-QwenTelemetry {}

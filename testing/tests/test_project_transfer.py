@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import capture_worktree_diff as worktree_diff
 from capture_worktree_diff import capture_diff
 from package_source_zip import create_source_zip
 from package_evidence import create_evidence_zip
@@ -256,6 +257,49 @@ class ProjectTransferTest(unittest.TestCase):
                 self.assertNotIn("private.log", tree)
                 self.assertNotIn("latest-log.txt", tree)
                 self.assertNotIn("python313-runtime.zip", tree)
+
+    def test_diff_uses_one_path_policy_for_tracked_patch_and_status(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE)
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Transfer Test")
+            for name in (".env.local", "local.key", "generated.cfg.bak", "tracked.txt"):
+                (root / name).write_text("initial", encoding="utf-8")
+            git("add", "-f", ".")
+            git("commit", "-qm", "baseline")
+            for name in (".env.local", "local.key", "generated.cfg.bak", "tracked.txt"):
+                (root / name).write_text("changed", encoding="utf-8")
+            output = root / "diff.zip"
+            capture_diff(root, output)
+            with zipfile.ZipFile(output) as archive:
+                for member in ("diff.patch", "status.txt", "stat.txt", "WORKTREE_TREE.md"):
+                    data = archive.read(member)
+                    self.assertIn(b"tracked.txt", data, member)
+                    for name in (b".env.local", b"local.key", b"generated.cfg.bak"):
+                        self.assertNotIn(name, data, member)
+
+    def test_diff_rejects_moved_head_without_replacing_previous_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE)
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Transfer Test")
+            git("commit", "--allow-empty", "-qm", "baseline")
+            output = root / "diff.zip"
+            output.write_bytes(b"previous")
+            real = worktree_diff.verify_zip
+            def change_head(*args, **kwargs):
+                real(*args, **kwargs)
+                git("commit", "--allow-empty", "-qm", "second")
+            with patch.object(worktree_diff, "verify_zip", side_effect=change_head):
+                with self.assertRaisesRegex(worktree_diff.DiffCaptureError, "HEAD or branch changed"):
+                    capture_diff(root, output)
+            self.assertEqual(output.read_bytes(), b"previous")
 
     def test_diff_excludes_project_temp_payload(self):
         with tempfile.TemporaryDirectory() as temp:

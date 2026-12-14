@@ -188,12 +188,24 @@ class TimedTextTestResult(unittest.TextTestResult):
             self._mark(test, "FAIL" if issubclass(err[0], test.failureException) else "ERROR")
         super().addSubTest(test, subtest, err)
 
+    def _record_fixture(self, test, status: str) -> None:
+        name, category = self._test_name(test), category_for_test(test)
+        self.records.append({"test": name, "category": category, "status": status,
+                             "duration_seconds": 0.0, "kind": "fixture"})
+        self._emit(f"[TEST DONE] category={category} status={status} elapsed=0.000s test={name}")
+
     def addError(self, test, err) -> None:
-        self._mark(test, "ERROR")
+        if id(test) in self._active:
+            self._mark(test, "ERROR")
+        else:
+            self._record_fixture(test, "ERROR")
         super().addError(test, err)
 
     def addSkip(self, test, reason) -> None:
-        self._mark(test, "SKIP")
+        if id(test) in self._active:
+            self._mark(test, "SKIP")
+        else:
+            self._record_fixture(test, "SKIP")
         super().addSkip(test, reason)
 
     def addExpectedFailure(self, test, err) -> None:
@@ -290,7 +302,8 @@ def summarize_records(records: list[dict[str, object]]) -> dict[str, dict[str, o
         if category not in summary:
             raise ValueError(f"unknown test category in timing record: {category}")
         item = summary[category]
-        item["tests"] = int(item["tests"]) + 1
+        if record.get("kind") != "fixture":
+            item["tests"] = int(item["tests"]) + 1
         status = str(record["status"])
         if status in status_key:
             key = status_key[status]
@@ -303,6 +316,8 @@ def summarize_records(records: list[dict[str, object]]) -> dict[str, dict[str, o
 
 def format_timing_summary(records: list[dict[str, object]], suite_seconds: float) -> str:
     categories = summarize_records(records)
+    executed = [record for record in records if record.get("kind") != "fixture"]
+    fixtures = [record for record in records if record.get("kind") == "fixture"]
     lines = [
         "", "========== TEST TIMING SUMMARY ==========",
         "Category totals sum test durations. ALL TESTS shows wall time including overlap.",
@@ -316,13 +331,15 @@ def format_timing_summary(records: list[dict[str, object]], suite_seconds: float
             f"{float(item['total_seconds']):>8.3f}s"
         )
     lines.append(
-        f"{'ALL TESTS':<13} {len(records):>5} {'':>5} {'':>5} {'':>6} {'':>5} {suite_seconds:>8.3f}s"
+        f"{'ALL TESTS':<13} {len(executed):>5} {'':>5} {'':>5} {'':>6} {'':>5} {suite_seconds:>8.3f}s"
     )
+    if fixtures:
+        lines.append(f"Fixture outcomes (included in ERROR/SKIP, not TESTS): {len(fixtures)}")
     lines.extend(["", "TOP 10 SLOWEST TESTS"])
-    if not records:
+    if not executed:
         lines.append("(no tests executed)")
     else:
-        slowest = sorted(records, key=lambda item: float(item["duration_seconds"]), reverse=True)[:10]
+        slowest = sorted(executed, key=lambda item: float(item["duration_seconds"]), reverse=True)[:10]
         for index, record in enumerate(slowest, 1):
             lines.append(
                 f"{index:>2}. {float(record['duration_seconds']):>8.3f}s "
@@ -345,16 +362,19 @@ def write_timing_report(path: Path, records: list[dict[str, object]],
                          finished_at: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     categories = summarize_records(records)
-    slowest = sorted(records, key=lambda item: float(item["duration_seconds"]), reverse=True)[:10]
+    executed = [record for record in records if record.get("kind") != "fixture"]
+    fixtures = [record for record in records if record.get("kind") == "fixture"]
+    slowest = sorted(executed, key=lambda item: float(item["duration_seconds"]), reverse=True)[:10]
     payload = {
         "schema": "qwen4-test-timings-v1",
         "started_at": started_at,
         "finished_at": finished_at,
         "suite_seconds": round(suite_seconds, 6),
-        "tests_run": len(records),
+        "tests_run": len(executed),
+        "fixture_outcomes": fixtures,
         "categories": categories,
         "slowest_tests": slowest,
-        "tests": records,
+        "tests": executed,
     }
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

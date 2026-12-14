@@ -14,9 +14,10 @@ foreach ($backend in @('lmstudio','upstream')) {
     }
 }
 
+function Open-QwenLifecycleLease { [pscustomobject]@{Handle=[IO.MemoryStream]::new();Token=""} }
 function New-SwitchFakeProcess {
     param([int]$Id,[string]$Backend)
-    $process = [pscustomobject]@{ Id=$Id; HasExited=$false; BackendId=$Backend }
+    $process = [pscustomobject]@{ Id=$Id; HasExited=$false; BackendId=$Backend; StartTime=[datetime]::new(2026,1,1) }
     $process | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
     return $process
 }
@@ -103,8 +104,13 @@ function Stop-QwenLifecycleTarget {
     $script:SwitchState.LiveBackend=''
 }
 function Start-QwenSwitchTarget {
-    param([System.Collections.IDictionary]$StartParameters,[int]$StartupTimeoutSeconds,[string]$StartScriptPath='')
+    param([System.Collections.IDictionary]$StartParameters,[int]$StartupTimeoutSeconds,[string]$StartScriptPath='',[string]$ParentLeaseToken='')
     $script:SwitchState.StartCalls += [pscustomobject]@{ Backend=$script:SwitchState.Active; Parameters=@{} + $StartParameters }
+    if ($script:SwitchState.Active -eq 'upstream' -and (Has-SwitchFailure 'target-exit-unknown')) {
+        $err = [InvalidOperationException]::new('injected unconfirmed launcher exit')
+        $err.Data['QwenChildExitUnconfirmed'] = $true
+        throw $err
+    }
     if ($script:SwitchState.Active -eq 'upstream' -and (Has-SwitchFailure 'target-start')) { throw 'injected target start failure' }
     if ($script:SwitchState.Active -eq 'lmstudio' -and (Has-SwitchFailure 'server-restore')) { throw 'injected previous server start failure' }
     if ($script:SwitchState.Active -eq 'upstream' -and (Has-SwitchFailure 'target-ready')) {
@@ -168,6 +174,9 @@ try {
     $null=Invoke-SwitchExpectFailure 'injected wrapper did not report READY' @('target-ready')
     Assert-SwitchTest (-not (Get-Process -Id $script:SwitchState.TargetChildPid -ErrorAction SilentlyContinue)) 'Target child survived rollback cleanup.'
     Assert-SwitchTest ($script:SwitchState.Active -eq 'lmstudio' -and $script:SwitchState.Running) 'READY failure did not restore previous backend.'
+
+    $null=Invoke-SwitchExpectFailure 'No automatic rollback was attempted' @('target-exit-unknown')
+    Assert-SwitchTest ($script:SwitchState.Active -eq 'upstream' -and $script:SwitchState.StartCalls.Count -eq 1 -and $script:SwitchState.StopCalls -eq 1 -and $script:SwitchState.RestoreCalls -eq 0) 'Unconfirmed launcher exit allowed concurrent cleanup, configuration restore or restart.'
 
     # Config restore failure never starts the old backend under a wrong selector.
     $null=Invoke-SwitchExpectFailure 'injected config restore failure' @('config-after-write','config-restore')

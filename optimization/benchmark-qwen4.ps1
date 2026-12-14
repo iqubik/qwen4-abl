@@ -280,7 +280,7 @@ function Quote-QwenArgument {
 }
 
 function Start-QwenForContext {
-    param([int]$ContextSize)
+    param([int]$ContextSize, [string]$ExpectedTicket)
     $hostExe = Get-QwenPowerShellExe
     $stdout = Join-Path $runDir "start-$ContextSize.stdout.log"
     $stderr = Join-Path $runDir "start-$ContextSize.stderr.log"
@@ -288,9 +288,10 @@ function Start-QwenForContext {
         '-NoProfile',
         '-ExecutionPolicy', 'Bypass',
         '-File', (Quote-QwenArgument $startScript),
-        '-Restart',
-        '-ContextSize', [string]$ContextSize
+        '-ContextSize', [string]$ContextSize, '-Port', [string]$config.Port,
+        '-MenuStartTicket', $ExpectedTicket, '-RequireIdleForRestart', '-EmitLaunchIdentity'
     )
+    if ($ExpectedTicket -ne 'stopped') { $argParts += '-Restart' }
     $argLine = ($argParts | ForEach-Object {
         if ($_ -match '^".*"$') { $_ } elseif ($_ -match '\s') { Quote-QwenArgument ([string]$_) } else { [string]$_ }
     }) -join ' '
@@ -327,14 +328,17 @@ function Start-QwenForContext {
     }
     if (-not $ready) { throw "Server did not become healthy within $StartupTimeoutSeconds seconds for context $ContextSize." }
 
+    $ticket = Get-QwenLaunchReceipt -LogPath $stdout -Paths $paths -Port ([int]$config.Port)
     $slotContext = Get-QwenSlotContext
+    if ($slotContext -ne $ContextSize) { throw 'The launched server does not expose the requested slot context.' }
     Write-RunLog "Server ready. Requested context=$ContextSize; slot context=$slotContext."
     return [pscustomobject]@{
         SlotContext = $slotContext
         StartupStdout = $stdout
         StartupStderr = $stderr
         ServerLog = Get-QwenLatestLogPath
-        PID = Get-QwenPidFromFile
+        PID = [int]($ticket.Split(":")[0])
+        Ticket = $ticket
     }
 }
 
@@ -643,7 +647,12 @@ if ($Mode -eq 'CaptureCurrent') {
 }
 
 # Matrix mode: refuse to interrupt a running server unless the caller explicitly opts in.
+$expectedTicket = Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port)
 $existingManaged = Get-QwenManagedServer
+if (($expectedTicket -eq "stopped") -ne (-not $existingManaged) -or
+    ($existingManaged -and [int]($expectedTicket.Split(":")[0]) -ne $existingManaged.PID)) {
+    throw "Managed server changed during preflight. Run the operation again."
+}
 $portBusy = Test-QwenPortListeningLocal -Port ([int]$config.Port)
 if ($existingManaged -and -not $TakeOverRunningServer) {
     throw "Managed Qwen4 server is already running (PID $($existingManaged.PID)). The current request will not be interrupted. Use -Mode CaptureCurrent in a second PowerShell window, or after the request finishes rerun with -TakeOverRunningServer."
@@ -692,7 +701,8 @@ foreach ($contextSize in $validContexts) {
 
     try {
         Write-RunLog "===== CONTEXT $contextSize ====="
-        $serverInfo = Start-QwenForContext -ContextSize $contextSize
+        $serverInfo = Start-QwenForContext -ContextSize $contextSize -ExpectedTicket $expectedTicket
+        $expectedTicket = $serverInfo.Ticket
         $slotContext = $serverInfo.SlotContext
         $pidValue = $serverInfo.PID
         Add-QwenTelemetry -ContextSize $contextSize -Stage 'server-ready' | Out-Null
@@ -729,7 +739,13 @@ foreach ($contextSize in $validContexts) {
         if ($responseObject -and $responseObject.PSObject.Properties['timings']) {
             $timings = $responseObject.timings
         }
-        $verified = $null -ne $timings
+        $choices = @($responseObject.choices)
+        $message = if ($choices.Count -eq 1) { $choices[0].message }
+        $verified = ($null -ne $timings -and $responseObject.model -ceq $alias -and
+            $promptTokens -gt 0 -and $completionTokens -gt 0 -and $completionTokens -le $MaxTokens -and
+            $slotContext -eq $contextSize -and ($promptTokens + $completionTokens) -le $slotContext -and
+            $choices.Count -eq 1 -and $choices[0].finish_reason -in @('stop','length') -and
+            -not [string]::IsNullOrWhiteSpace([string]$message.content) -and -not $message.tool_calls)
         foreach ($field in 'prompt_ms','prompt_per_second','predicted_ms','predicted_per_second') {
             if (-not $verified -or -not $timings.PSObject.Properties[$field]) { $verified = $false; break }
             $value = $timings.$field
@@ -755,7 +771,7 @@ foreach ($contextSize in $validContexts) {
             Write-RunLog "PASS context=$contextSize; prompt=$promptTokens tokens; prefill=$prefillTps tok/s; decode=$decodeTps tok/s; wall=${wallSeconds}s." 'PASS'
         } else {
             $status = 'UNVERIFIED'
-            $errorText = 'Incomplete or invalid API timings. Server log timings cannot be attributed to this request.'
+            $errorText = 'Incomplete or invalid API response, token counts, context or timings. Server log timings cannot be attributed to this request.'
             $abortRemaining = $true
             Write-RunLog "UNVERIFIED context=$contextSize. $errorText Remaining contexts skipped." 'WARN'
         }

@@ -169,7 +169,11 @@ function Install-QwenUpstreamBackend {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $config = Get-QwenConfig -BackendId upstream
-    $paths = Get-QwenPaths -Config $config
-    Install-QwenUpstreamBackend -Config $config -Paths $paths
+    . (Join-Path $PSScriptRoot '..\..\core\lifecycle.ps1')
+    $lease = Open-QwenLifecycleLease
+    try {
+        $config = Get-QwenConfig -BackendId upstream
+        $paths = Get-QwenPaths -Config $config
+        Install-QwenUpstreamBackend -Config $config -Paths $paths
+    } finally { $lease.Handle.Dispose() }
 }

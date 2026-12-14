@@ -445,6 +445,56 @@ class HFModelDownloadTests(unittest.TestCase):
         self.assertEqual((target / shard2).read_bytes(), b"good")
         self.assertFalse((target / ".hf-qwen4-download.lock").exists())
 
+    def test_hf_repair_never_expands_beyond_the_preview(self):
+        target, shard1, shard2 = hf_model.model_paths()
+        target.mkdir(parents=True)
+        for name in (shard1, shard2):
+            (target / name).write_bytes(b"good")
+        sizes = {"shard1": 4, "shard2": 4}
+        hashes = {key: hashlib.sha256(b"good").hexdigest() for key in sizes}
+        with patch.object(hf_model, "EXPECTED_SIZES", sizes), patch.object(hf_model, "EXPECTED_SHA256", hashes), \
+             patch.object(hf_model, "_run_hf") as download:
+            result = hf_model.download_current(execute=True, overwrite=True, verify_hashes=True,
+                                               planned_keys=["shard1"])
+            self.assertEqual(result["status"], "already_present")
+            (target / shard2).write_bytes(b"bad!")
+            with self.assertRaisesRegex(hf_model.DownloadError, "Состав загрузки изменился"):
+                hf_model.download_current(execute=True, overwrite=True, verify_hashes=True,
+                                          planned_keys=["shard1"])
+            download.assert_not_called()
+
+    def test_reinstall_recovers_after_interruption(self):
+        from core.startup_check import recover_hf
+        from core.hf_venv_guard import pending_venv_repair
+        self.make_managed_venv()
+        (self.venv / "old.txt").write_text("old", encoding="utf-8")
+        pending = pending_venv_repair(self.root)
+        pending.mkdir()
+        self.venv.rename(pending / "original")
+        self.make_managed_venv()
+        archived = recover_hf(self.root)
+        self.assertTrue((self.venv / "old.txt").is_file())
+        self.assertTrue((archived / "interrupted").is_dir())
+        self.assertFalse(pending.exists())
+
+    def test_hf_publication_recovers_a_pinned_optional_file_after_disabling_it(self):
+        target = self.target
+        name = "fixture-adapter.gguf"
+        stage = target / ".hf-qwen4-download"
+        previous = stage / "previous"
+        previous.mkdir(parents=True)
+        dst, saved = target / name, previous / name
+        dst.write_bytes(b"new")
+        saved.write_bytes(b"old")
+        state = {"schema":1, "phase":"publishing", "entries":{
+            name: {"old":hf_model._identity(saved), "new":hf_model._identity(dst)}}}
+        hf_model._save_publication(stage / "publication.json", state)
+        with patch.object(hf_model, "EXTRAS", {"UpstreamLora":("owner/repo", name, 3, "unused")}):
+            self.assertEqual(hf_model._recover_publication(stage, target, []), "publishing")
+        self.assertEqual(dst.read_bytes(), b"old")
+        self.assertEqual((stage/name).read_bytes(), b"new")
+        self.assertFalse((stage/"publication.json").exists())
+
     def test_failed_download_keeps_staging_directory_for_resume(self):
         self.make_managed_venv()
         def failed(args, **kwargs):
@@ -485,7 +535,7 @@ def stop(source,destination):
         or cut=='commit' and b.name=='publication.json' and '"committed"' in b.read_text()):
         os._exit(47)
 os.replace=stop
-h.download_current(execute=True,overwrite=True)
+h.download_current(execute=True,overwrite=True,verify_hashes=True)
 """
         for cut in ('backup','install','commit'):
             with self.subTest(cut=cut):
@@ -514,7 +564,7 @@ h.download_current(execute=True,overwrite=True)
                 hashes=dict.fromkeys(sizes,hashlib.sha256(b'new!').hexdigest())
                 with patch.object(hf_model,'CONFIG',config_path), patch.object(hf_model,'EXPECTED_SIZES',sizes), \
                      patch.object(hf_model,'EXPECTED_SHA256',hashes), patch.object(hf_model,'_run_hf',side_effect=fake):
-                    outcome=hf_model.download_current(execute=True,overwrite=True)
+                    outcome=hf_model.download_current(execute=True,overwrite=True,verify_hashes=True)
                 self.assertEqual(observed,[] if cut=='commit' else [[b'old!',b'old!']])
                 self.assertEqual(outcome['publication_recovered'],'committed' if cut=='commit' else 'publishing')
                 self.assertEqual([(target/name).read_bytes() for name in names],[b'new!',b'new!'])

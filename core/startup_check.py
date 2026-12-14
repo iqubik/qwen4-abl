@@ -237,9 +237,13 @@ def _recover_hf_locked(root: Path, pending: Path, folder: Path):
             path.rename(interrupted)
         original.rename(path)
     elif venv_plan(root) is None:
-        # Either the crash preceded the first rename (old env is still live),
-        # or followed restoration. In both cases the live old env must be valid.
-        raise ValueError("в незавершённой операции не найдено старое окружение HF")
+        # An interrupted in-place reinstall (before moving the old venv or just
+        # after restoring it) may have a valid environment at the current path.
+        from hf_model import _assert_managed_venv, DownloadError
+        try:
+            _assert_managed_venv(path)
+        except DownloadError as exc:
+            raise ValueError("в незавершённой операции не найдено старое окружение HF") from exc
     return _finish_hf_transaction(pending, folder, "recovered")
 
 

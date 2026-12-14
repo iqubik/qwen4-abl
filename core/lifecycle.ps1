@@ -3,6 +3,101 @@
 $script:QwenLifecycleStopTimeoutSeconds = 60
 $script:QwenLifecyclePortReleaseTimeoutSeconds = 30
 
+function Open-QwenLifecycleLease {
+    param([string]$ProjectRoot = $script:Qwen4ProjectRoot, [string]$ParentToken = '')
+    $directory = Join-Path $ProjectRoot 'data\state'
+    New-Item -ItemType Directory -Force -Path $directory -ErrorAction Stop | Out-Null
+    $path = Join-Path $directory 'server-operation.lock'
+    $handoffPath = Join-Path $directory 'server-operation-child.lock'
+    # Every entrant takes the handoff guard before inspecting the primary lock.
+    # A standalone operation releases it only after publishing its primary token;
+    # the delegated launcher keeps it until exit, even if the primary owner dies.
+    $handoff = $null
+    $keepHandoff = $false
+    try {
+        try { $handoff = [IO.File]::Open($handoffPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] { throw 'Another Qwen4 server operation is in progress; no process was touched.' }
+        if ($ParentToken) {
+            # No new primary owner can enter while we hold the handoff guard.
+            # A matching token in an unlocked file is a stale handoff, not permission.
+            $probe = $null
+            try { $probe = [IO.File]::Open($path, 'Open', 'ReadWrite', 'Read') }
+            catch [IO.IOException] {
+                $reader = [IO.StreamReader]::new([IO.File]::Open($path, 'Open', 'Read', 'ReadWrite'))
+                try { $actual = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                if ($actual -ceq $ParentToken) {
+                    $keepHandoff = $true
+                    return [pscustomobject]@{ Handle = $handoff; Token = '' }
+                }
+            } finally { if ($probe) { $probe.Dispose() } }
+            throw 'Backend switch launcher lost its active operation lease.'
+        }
+        try { $stream = [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'Read') }
+        catch [IO.IOException] { throw 'Another Qwen4 server operation is in progress; no process was touched.' }
+        try {
+            $token = [Guid]::NewGuid().ToString('N')
+            $bytes = [Text.Encoding]::ASCII.GetBytes($token)
+            $stream.SetLength(0)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush()
+            return [pscustomobject]@{ Handle = $stream; Token = $token }
+        } catch { $stream.Dispose(); throw }
+    } finally { if ($handoff -and -not $keepHandoff) { $handoff.Dispose() } }
+}
+
+function Get-QwenManagedStartTicket {
+    param($Paths, [int]$Port)
+    $target = Get-QwenLifecycleTarget -Paths $Paths -Port $Port
+    try { return Get-QwenStartTargetIdentity -Target $target -RequestedPort $Port }
+    finally { if ($target.Process) { $target.Process.Dispose() } }
+}
+
+function Get-QwenLiveLocalEndpoint {
+    param($Config, $Paths)
+    $target = Get-QwenLifecycleTarget -Paths $Paths -Port ([int]$Config.Port)
+    try {
+        if (-not $target.Process -or $target.Process.HasExited -or
+                (Get-QwenListenerOwner -Port $target.Port) -ne $target.ProcessId) {
+            throw 'Cannot verify an active listener owned by the configured Qwen4 server.'
+        }
+        $address = [string]$Config.Host
+        if ($address -eq '0.0.0.0') { $address = '127.0.0.1' }
+        if ($address -in @('::','[::]','::1')) { $address = '[::1]' }
+        return [pscustomobject]@{ Host = $address; Port = $target.Port }
+    } finally { if ($target.Process) { $target.Process.Dispose() } }
+}
+
+function Get-QwenLaunchReceipt {
+    param([string]$LogPath, $Paths, [int]$Port)
+    $log = Get-Content -LiteralPath $LogPath -Raw -ErrorAction Stop
+    $matches = [regex]::Matches($log, '(?m)^QWEN_LAUNCH_IDENTITY=(\d+:\d+:\d+)\r?$')
+    if ($matches.Count -ne 1) { throw 'Launcher did not produce exactly one process identity receipt.' }
+    $ticket = $matches[0].Groups[1].Value
+    if ((Get-QwenManagedStartTicket -Paths $Paths -Port $Port) -cne $ticket) {
+        throw 'The server process changed after launch; refusing to use or restart it.'
+    }
+    return $ticket
+}
+
+function Assert-QwenSlotsIdle {
+    param([string]$BaseUri, [string]$ApiKey)
+    $response = Invoke-QwenApi -Uri "$BaseUri/slots" -ApiKey $ApiKey -TimeoutSec 10
+    $slots = @($response)
+    if ($slots.Count -lt 1 -or @($slots | Where-Object { $null -eq $_ -or $_.is_processing -isnot [bool] -or $_.is_processing }).Count -gt 0) {
+        throw 'Cannot prove all server slots idle; no restart was attempted.'
+    }
+}
+
+function Remove-QwenTrackedPid {
+    param([string]$Path, [int]$ExpectedId)
+    if ($ExpectedId -gt 0 -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        $actualId = 0
+        if ([int]::TryParse((Get-Content -LiteralPath $Path -Raw).Trim(), [ref]$actualId) -and $actualId -eq $ExpectedId) {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        }
+    }
+}
+
 function Test-QwenPortListening {
     param([int]$Port)
     # Avoid stale/slow WMI snapshots when waiting for the listener to disappear.
@@ -145,8 +240,6 @@ function Stop-QwenLifecycleTarget {
     # A terminated process and a released TCP port are two separate conditions.
     Wait-QwenPortReleased -Port $Target.Port -TimeoutSeconds 30
     # Only remove tracking after both conditions have been verified.
-    if (Test-Path -LiteralPath $Paths.PidFile) {
-        Remove-Item -LiteralPath $Paths.PidFile -Force -ErrorAction Stop
-    }
+    Remove-QwenTrackedPid -Path $Paths.PidFile -ExpectedId $Target.ProcessId
     Write-Host "Previous server stopped; TCP port $($Target.Port) is free." -ForegroundColor Green
 }

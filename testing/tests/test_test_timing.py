@@ -26,6 +26,29 @@ ROOT = Path(__file__).resolve().parents[2]
 class TimingInstrumentationTests(unittest.TestCase):
     TEST_CATEGORY = "unit"
 
+    def test_class_fixture_errors_are_reported_but_not_counted_as_executed_tests(self):
+        class FixtureFails(unittest.TestCase):
+            PARALLEL_TESTS = True
+            @classmethod
+            def setUpClass(cls):
+                raise RuntimeError("fixture failed")
+            def test_not_executed(self):
+                self.fail("unreachable")
+        suite = GateSuite(unittest.defaultTestLoader.loadTestsFromTestCase(FixtureFails))
+        result = TimedTextTestRunner(stream=io.StringIO()).run(suite)
+        self.assertEqual(result.testsRun, 0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertEqual(len(result.records), 1)
+        self.assertEqual((result.records[0]["kind"], result.records[0]["status"]), ("fixture", "ERROR"))
+        self.assertIn("Fixture outcomes", format_timing_summary(result.records, 0.1))
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "timings.json"
+            write_timing_report(out, result.records, 0.1, "start", "end")
+            report = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(report["tests_run"], 0)
+            self.assertEqual(report["categories"]["unit"]["error"], 1)
+            self.assertEqual(len(report["fixture_outcomes"]), 1)
+
     def test_parallel_gate_keeps_failures_errors_skips_and_timings(self):
         rendezvous = threading.Barrier(2, timeout=5)
 
