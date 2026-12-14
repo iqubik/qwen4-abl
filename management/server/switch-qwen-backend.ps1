@@ -274,8 +274,16 @@ function Invoke-QwenBackendSwitch {
     if ($wasRunning) {
         Write-QwenConsoleLine "Текущий сервер будет перезапущен; активный KV-кэш сбросится. История OpenCode сохранится. MTP: $(if($mtpEnabled){'ON'}else{'OFF'})."
         if (-not $ConfirmRunningRestart) {
-            $answer = Read-Host 'Продолжить переключение? (y/N)'
-            if ($answer -notmatch '^(?i:y|yes|д|да)$') { Write-Host 'Переключение отменено.'; return }
+            while ($true) {
+                try { $answer = Read-Host 'Продолжить переключение? (y/N)' }
+                catch { Write-Host 'Переключение отменено.'; return }
+                if ([string]::IsNullOrWhiteSpace($answer) -or $answer.Trim() -match '^(?i:n|no|н|нет)$') {
+                    Write-Host 'Переключение отменено.'
+                    return
+                }
+                if ($answer.Trim() -match '^(?i:y|yes|д|да)$') { break }
+                Write-Host 'Введите Y или N.' -ForegroundColor Yellow
+            }
         }
     }
 

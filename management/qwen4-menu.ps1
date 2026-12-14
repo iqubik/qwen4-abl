@@ -137,7 +137,8 @@ function Read-MenuLine {
     $suffix = ''
     if (-not [string]::IsNullOrEmpty($Default) -and -not $HideDefault) { $suffix = ' [' + $Default + ']' }
     if ([Console]::IsInputRedirected) {
-        $raw = Read-Host ($Prompt + $suffix)
+        Write-Host ($Prompt + $suffix)
+        $raw = [Console]::ReadLine()
         if ($null -eq $raw) { return $null }
         return Complete-QwenMenuLine -Text $raw -Default $Default -HideDefault:$HideDefault
     }
@@ -229,15 +230,101 @@ function Read-RequiredText {
         [string]$Default = '',
         [string[]]$Candidates = @(),
         [switch]$PathCompletion,
-        [switch]$Required
+        [switch]$Required,
+        [scriptblock]$Validate
     )
     while ($true) {
         $value = Read-MenuLine -Prompt $Prompt -Default $Default -Candidates $Candidates -PathCompletion:$PathCompletion
         if ($null -eq $value) { throw [System.OperationCanceledException]::new('Ввод отменён.') }
-        if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
-        if (-not $Required) { return '' }
-        Write-Host 'Значение обязательно.' -ForegroundColor Yellow
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            if (-not $Required) { return '' }
+            Write-Host 'Значение обязательно.' -ForegroundColor Yellow
+            continue
+        }
+        if ($Validate) {
+            $problem = & $Validate $value
+            if ($problem) { Write-Host $problem -ForegroundColor Yellow; continue }
+        }
+        return $value
     }
+}
+
+function Read-QwenMenuInt {
+    param([string]$Prompt,[int]$Default,[int]$Min,[int]$Max,[string[]]$Candidates=@(),[int[]]$Excluded=@())
+    $value = Read-RequiredText -Prompt $Prompt -Default ([string]$Default) -Candidates $Candidates -Required -Validate {
+        param($text)
+        $number = 0
+        if (-not [int]::TryParse($text,[ref]$number) -or $number -lt $Min -or $number -gt $Max) {
+            return "Введите целое число от $Min до $Max."
+        }
+        if ($number -in $Excluded) { return "Значение $number зарезервировано. Выберите другое." }
+    }
+    return [int]$value
+}
+
+function Read-QwenMenuChoice {
+    param([string]$Prompt,[string]$Default,[string[]]$Choices)
+    $value = Read-RequiredText -Prompt $Prompt -Default $Default -Candidates $Choices -Required -Validate {
+        param($text)
+        if ($text -notin $Choices) { return ('Выберите: ' + ($Choices -join ', ') + '.') }
+    }
+    return ($Choices | Where-Object { $_ -eq $value } | Select-Object -First 1)
+}
+
+function Read-QwenMenuCommand {
+    param([string]$Prompt,$Commands,[string]$Default,[switch]$AllowPrefix)
+    $ids = @($Commands | ForEach-Object { $_.Id })
+    while ($true) {
+        $raw = Read-MenuLine -Prompt $Prompt -Candidates $ids -Default $Default
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        $exact = $Commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
+        if ($exact) { return $exact }
+        $number = 0
+        if ([int]::TryParse($raw,[ref]$number) -and $number -ge 1 -and $number -le $Commands.Count) {
+            return $Commands[$number-1]
+        }
+        if ($AllowPrefix) {
+            $matches = @($Commands | Where-Object { $_.Id.StartsWith($raw,[StringComparison]::OrdinalIgnoreCase) })
+            if ($matches.Count -eq 1) { return $matches[0] }
+        }
+        Write-Host 'Неизвестная или неоднозначная команда. Выберите номер или полное имя.' -ForegroundColor Yellow
+    }
+}
+
+function Read-QwenRunName {
+    param([string]$Prompt,[string]$Default)
+    Read-RequiredText -Prompt $Prompt -Default $Default -Required -Validate {
+        param($name)
+        if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$' -or $name.EndsWith('.') -or
+            ($name -split '\.',2)[0] -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') {
+            return 'Введите имя из 1–101 латинских букв, цифр, точек, дефисов или _. Начните с буквы/цифры; не используйте конечную точку или зарезервированное имя Windows.'
+        }
+    }
+}
+
+function Read-QwenMenuPath {
+    param([string]$Prompt,[string]$Default,[ValidateSet('Leaf','Container','Any')][string]$Kind='Any',
+        [switch]$Existing,[switch]$Required)
+    $value = Read-RequiredText -Prompt $Prompt -Default $Default -PathCompletion -Required:$Required -Validate {
+        param($text)
+        $expanded = [Environment]::ExpandEnvironmentVariables($text)
+        try {
+            $provider = $null
+            $drive = $null
+            $native = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($expanded,[ref]$provider,[ref]$drive)
+            if ($provider.Name -ne 'FileSystem' -or $native -match '[<>"|?*\x00-\x1f]' -or $native -notmatch '^(?:[A-Za-z]:|\\\\)[^:]*$') {
+                return 'Введите корректный путь к файлу или папке Windows.'
+            }
+            if ($Existing -and -not (Test-Path -LiteralPath $native -PathType $Kind)) {
+                return 'Не найден существующий путь нужного типа. Проверьте файл или папку.'
+            }
+            if (-not $Existing -and (Test-Path -LiteralPath $native) -and -not (Test-Path -LiteralPath $native -PathType $Kind)) {
+                return 'По этому пути уже находится объект другого типа.'
+            }
+        } catch { return 'Введите корректный путь к файлу или папке Windows.' }
+    }
+    if ($value) { return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([Environment]::ExpandEnvironmentVariables($value)) }
+    return ''
 }
 
 function Get-ArgumentValue {
@@ -269,7 +356,9 @@ function Get-ArgumentValue {
         $number = 0.0
         $style = [Globalization.NumberStyles]::Float
         $culture = [Globalization.CultureInfo]::InvariantCulture
-        if (-not [double]::TryParse($Text, $style, $culture, [ref]$number)) { throw "Параметр $Name должен быть числом (например, 0.82)." }
+        if (-not [double]::TryParse($Text, $style, $culture, [ref]$number) -or [double]::IsNaN($number) -or [double]::IsInfinity($number)) {
+            throw "Параметр $Name должен быть конечным числом (например, 0.82)."
+        }
         if ($Definition.Range -and ($number -lt [double]$Definition.Range[0] -or $number -gt [double]$Definition.Range[1])) {
             throw "Параметр $Name должен быть в диапазоне $($Definition.Range[0])–$($Definition.Range[1])."
         }
@@ -283,8 +372,12 @@ function Get-ArgumentValue {
             }
         }
     }
-    if ($Definition.ValidateSet.Count -gt 0 -and $Text -notin $Definition.ValidateSet) {
-        throw "Недопустимое значение для $Name. Варианты: $($Definition.ValidateSet -join ', ')."
+    if ($Definition.ValidateSet.Count -gt 0) {
+        $canonical = $Definition.ValidateSet | Where-Object { $_ -eq $Text } | Select-Object -First 1
+        if ($null -eq $canonical) {
+            throw "Недопустимое значение для $Name. Варианты: $($Definition.ValidateSet -join ', ')."
+        }
+        return $canonical
     }
     return $Text
 }
@@ -376,6 +469,8 @@ function New-EntryDefinition {
 
 function Get-EntryCatalog {
     $entries = New-Object System.Collections.ArrayList
+    $kvChoices = @('q8_0','q5_0','q4_0')
+    $kvAliases = @{ '8' = 'q8_0'; '5' = 'q5_0'; '4' = 'q4_0' }
     $definitions = @(
         (New-EntryDefinition -Id 'start' -File 'management/server/start-qwen4-abliterated.ps1' -Title 'Запустить / перезапустить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Поднять локальный llama-server; контекст по умолчанию берётся из конфигурации.' -Risk 'ServerMutation' -Aliases @('start','запуск','сервер') -Order 1 -Prompts @{
             ContextSize = @{ Label = 'Размер контекста' }
@@ -383,11 +478,11 @@ function Get-EntryCatalog {
             BatchSize = @{ Label = 'Batch size'; Advanced = $true }
             UBatchSize = @{ Label = 'Micro-batch size'; Advanced = $true }
             Threads = @{ Label = 'Потоки CPU'; Advanced = $true }
-            CacheTypeK = @{ Label = 'Тип K-cache'; Choices = @('q8_0','q5_0','q4_0'); Advanced = $true }
-            CacheTypeV = @{ Label = 'Тип V-cache'; Choices = @('q8_0','q5_0','q4_0'); Advanced = $true }
+            CacheTypeK = @{ Label = 'Тип K-cache (8/5/4)'; Choices = $kvChoices; ChoiceAliases = $kvAliases; Advanced = $true }
+            CacheTypeV = @{ Label = 'Тип V-cache (8/5/4)'; Choices = $kvChoices; ChoiceAliases = $kvAliases; Advanced = $true }
             FitTarget = @{ Label = 'Запас VRAM для fit, MiB'; Advanced = $true }
             FlashAttention = @{ Label = 'Flash Attention'; Advanced = $true }
-            EnableMtp = @{ Default = 'Y' }
+            EnableMtp = @{ Label = 'Включить MTP?'; Default = 'Y' }
         } -AskSwitches @('EnableMtp'))
         (New-EntryDefinition -Id 'stop' -File 'management/server/stop-qwen4-abliterated.ps1' -Title 'Остановить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Останавливает только процесс, принадлежащий этому пакету.' -Risk 'ServerMutation' -Aliases @('stop','остановить') -Order 2)
         (New-EntryDefinition -Id 'status' -File 'management/server/status-qwen4-abliterated.ps1' -Title 'Статус сервера и памяти' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Health, PID, фактические параметры запуска, слот, RAM, VRAM и pagefile.' -Risk 'ReadOnly' -Aliases @('status','состояние') -Order 3)
@@ -585,7 +680,7 @@ function Convert-ToBooleanDefault {
 function Get-QwenMenuStartDefaults {
     param([System.Collections.IDictionary]$Config)
     $defaults = @{ FitTarget = Get-QwenEffectiveFitTarget }
-    foreach ($name in @('ContextSize','Port','BatchSize','UBatchSize','Threads','CacheTypeK','CacheTypeV')) {
+    foreach ($name in @('ContextSize','Port','BatchSize','UBatchSize','Threads','CacheTypeK','CacheTypeV','MtpDraftNMax')) {
         $value = $Config[$name]
         if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) {
             $defaults[$name] = $value
@@ -622,7 +717,26 @@ function Get-EntryParameters {
             $default = $false
             if ($meta -and $meta.ContainsKey('Default')) { $default = Convert-ToBooleanDefault -Value ([string]$meta.Default) }
             $label = if ($meta -and $meta.ContainsKey('Label')) { [string]$meta.Label } else { 'Включить параметр -' + $name + '?' }
-            if (Read-YesNo -Prompt $label -Default $default) { $values[$name] = $true }
+            if (Read-YesNo -Prompt $label -Default $default) {
+                $values[$name] = $true
+                if ($Entry.Id -eq 'start' -and $name -eq 'EnableMtp') {
+                    # CLI принимает 0 как сигнал взять глубину из профиля; в меню выбираем явную глубину.
+                    $depthDefinition = $schema | Where-Object { $_.Name -eq 'MtpDraftNMax' } | Select-Object -First 1
+                    $maxDepth = [int]$depthDefinition.Range[1]
+                    $defaultDepth = 0
+                    $depthDefault = if ([int]::TryParse((Format-QwenMenuDefault $startDefaults['MtpDraftNMax']), [ref]$defaultDepth) -and
+                        $defaultDepth -ge 1 -and $defaultDepth -le $maxDepth) { [string]$defaultDepth } else { '' }
+                    while ($true) {
+                        $inputDepth = Read-RequiredText -Prompt "Глубина MTP (1–$maxDepth)" -Default $depthDefault -Required
+                        $depth = 0
+                        if ([int]::TryParse($inputDepth, [ref]$depth) -and $depth -ge 1 -and $depth -le $maxDepth) {
+                            $values['MtpDraftNMax'] = $depth
+                            break
+                        }
+                        Write-Host "Введите целое число от 1 до $maxDepth." -ForegroundColor Yellow
+                    }
+                }
+            }
             continue
         }
 
@@ -661,9 +775,39 @@ function Get-EntryParameters {
         if ($Entry.GenericWizard -and -not $meta -and -not $required -and [string]::IsNullOrWhiteSpace($defaultText)) {
             $label += ' (Enter — пропустить)'
         }
-        $inputText = Read-RequiredText -Prompt $label -Default $defaultText -Candidates $choices -PathCompletion:$pathCompletion -Required:$required
-        if ([string]::IsNullOrWhiteSpace($inputText)) { continue }
-        $values[$name] = Get-ArgumentValue -Text $inputText -TypeName $definition.TypeName -Name $name -Definition $definition
+        while ($true) {
+            $inputText = Read-RequiredText -Prompt $label -Default $defaultText -Candidates $choices -PathCompletion:$pathCompletion -Required:$required
+            if ([string]::IsNullOrWhiteSpace($inputText)) { break }
+            if ($meta -and $meta.ContainsKey('ChoiceAliases')) {
+                $inputText = $inputText.Trim()
+                if ($meta.ChoiceAliases.ContainsKey($inputText)) { $inputText = $meta.ChoiceAliases[$inputText] }
+                $canonical = $choices | Where-Object { $_ -eq $inputText } | Select-Object -First 1
+                if ($null -eq $canonical) {
+                    Write-Host ('Допустимые значения: ' + ($choices -join ', ') + '.') -ForegroundColor Yellow
+                    continue
+                }
+                $inputText = $canonical
+            }
+            try {
+                # Ловим только ошибку преобразования: Esc обрабатывается выше и не считается неправильным значением.
+                $parsed = Get-ArgumentValue -Text $inputText -TypeName $definition.TypeName -Name $name -Definition $definition
+                if ($Entry.Id -eq 'start' -and $name -eq 'Port' -and $parsed -in @(18081,18083)) {
+                    throw "Порт $parsed зарезервирован для другого сервера или Dev1 Lab."
+                }
+                if ($Entry.Id -eq 'start' -and $name -eq 'UBatchSize' -and $values.ContainsKey('BatchSize')) {
+                    $effectiveBatch = if ($values.BatchSize -gt 0) { $values.BatchSize } else { $startDefaults.BatchSize }
+                    $effectiveUBatch = if ($parsed -gt 0) { $parsed } else { $startDefaults.UBatchSize }
+                    if ($effectiveUBatch -gt $effectiveBatch) {
+                        throw "Micro-batch ($effectiveUBatch) не может превышать Batch ($effectiveBatch)."
+                    }
+                }
+            } catch {
+                Write-Host $_.Exception.Message -ForegroundColor Yellow
+                continue
+            }
+            $values[$name] = $parsed
+            break
+        }
     }
     return $values
 }
@@ -732,6 +876,25 @@ function Get-QwenMenuStartPlan {
     }
 }
 
+function Read-QwenBenchmarkContexts {
+    while ($true) {
+        $text = Read-RequiredText -Prompt 'Контексты через запятую (по умолчанию только 131072)' -Default '131072' -Required
+        $contexts = [System.Collections.Generic.List[int]]::new()
+        $parts = $text -split ','
+        foreach ($part in $parts) {
+            $number = 0
+            $token = $part.Trim()
+            if ($token -notmatch '\A[0-9]{1,7}\z' -or
+                -not [int]::TryParse($token, [Globalization.NumberStyles]::None,
+                    [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or
+                $number -lt 4096 -or $number -gt 1048576) { break }
+            $contexts.Add($number)
+        }
+        if ($contexts.Count -eq $parts.Count) { return ,($contexts.ToArray()) }
+        Write-Host 'Укажите один или несколько размеров от 4096 до 1048576 через запятую (цифры 0–9).' -ForegroundColor Yellow
+    }
+}
+
 function Invoke-PowerShellEntry {
     param($Entry)
     $path = Join-Path $script:Root $Entry.File
@@ -741,8 +904,7 @@ function Invoke-PowerShellEntry {
     if ($Entry.Id -eq 'benchmark' -and $parameters.ContainsKey('Mode') -and $parameters['Mode'] -eq 'Matrix') {
         Write-Host ''
         Write-Host '  ВНИМАНИЕ: Matrix — старый режим. Контексты ниже 128K противоречат текущему плану.' -ForegroundColor Yellow
-        $contexts = Read-RequiredText -Prompt 'Контексты через запятую (по умолчанию только 131072)' -Default '131072' -Candidates @('131072')
-        $parsedContexts = Get-ArgumentValue -Text $contexts -TypeName 'System.Int32[]' -Name 'Contexts' -Definition ([pscustomobject]@{Range=$null;ValidateSet=@()})
+        $parsedContexts = Read-QwenBenchmarkContexts
         if (@($parsedContexts | Where-Object { $_ -lt 131072 }).Count -gt 0) {
             $phrase = Read-MenuLine -Prompt 'Для запуска ниже 128K введите ALLOW-LOWER-CONTEXTS' -Candidates @('ALLOW-LOWER-CONTEXTS')
             if ($phrase -ne 'ALLOW-LOWER-CONTEXTS') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
@@ -933,9 +1095,14 @@ function Invoke-QwenInstallationRepair {
             Write-QwenConsoleLine ('  [WARN] ' + $item.message)
         }
     }
-    $raw = Read-MenuLine -Prompt 'Номер исправления (Enter или Esc — назад)'
-    $number = 0
-    if (-not [int]::TryParse($raw,[ref]$number) -or $number -lt 1 -or $number -gt $choices.Count) { return }
+    if (-not $choices.Count) { [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата'); return }
+    while ($true) {
+        $raw = Read-MenuLine -Prompt 'Номер исправления (Enter или Esc — назад)'
+        if ([string]::IsNullOrWhiteSpace($raw)) { return }
+        $number = 0
+        if ([int]::TryParse($raw,[ref]$number) -and $number -ge 1 -and $number -le $choices.Count) { break }
+        Write-Host ('Введите номер от 1 до ' + $choices.Count + '.') -ForegroundColor Yellow
+    }
     $action = $choices[$number-1].action
     if ($action -in @('install-upstream','hf-model-download')) {
         $entry = $Entries | Where-Object Id -eq $action | Select-Object -First 1
@@ -1024,10 +1191,8 @@ function Invoke-PythonCapture {
 }
 
 function Read-OutputPath {
-    param([string]$Prompt, [string]$Default)
-    $value = Read-RequiredText -Prompt $Prompt -Default $Default -PathCompletion
-    if ([string]::IsNullOrWhiteSpace($value)) { return '' }
-    return [Environment]::ExpandEnvironmentVariables($value)
+    param([string]$Prompt, [string]$Default, [ValidateSet('Leaf','Container')][string]$Kind='Leaf')
+    return Read-QwenMenuPath -Prompt $Prompt -Default $Default -Kind $Kind -Required
 }
 
 function Invoke-V4PreparationWizard {
@@ -1183,9 +1348,7 @@ function Invoke-V4PreparationWizard {
     if ($caps.features.moe_cache) { $maxCases += 3 }
     if ($maxCases -gt 23) { $maxCases = 23 }
     $budgetChoices = @('8','12','18',[string]$maxCases) | Select-Object -Unique
-    $budget = Read-RequiredText -Prompt ('Число случаев, включая контроль (доступно максимум ' + $maxCases + ')') -Default ([string]$maxCases) -Candidates $budgetChoices -Required
-    $budgetNumber = 0
-    if (-not [int]::TryParse($budget,[ref]$budgetNumber) -or $budgetNumber -lt 1 -or $budgetNumber -gt $maxCases) { throw ('Бюджет должен быть от 1 до ' + $maxCases + '.') }
+    $budgetNumber = Read-QwenMenuInt -Prompt ('Число случаев, включая контроль (максимум ' + $maxCases + ')') -Default $maxCases -Min 1 -Max $maxCases -Candidates $budgetChoices
     $planPath = Join-Path $plansDirectory ('v4-screen-' + $stamp + '.json')
     $pythonExit = Invoke-PythonScript -Path $ScriptPath -Arguments @('v4-plan','--capabilities',$capabilitiesPath,'--budget',[string]$budgetNumber,'--out',$planPath)
     if ($pythonExit -ne 0 -or -not (Test-Path -LiteralPath $planPath -PathType Leaf)) { throw 'Не удалось создать V4 screening plan.' }
@@ -1202,7 +1365,7 @@ function Invoke-V4PreparationWizard {
     $highMinutes = [math]::Ceiling($baseMinutes * 1.25)
     Write-Host ('  Ориентир длительности: {0}–{1} минут (примерно {2:N1}–{3:N1} ч). Это грубая оценка по прошлому cold-прогону Q8 U256, не гарантия.' -f $baseMinutes,$highMinutes,($baseMinutes/60.0),($highMinutes/60.0)) -ForegroundColor Yellow
     Write-Host '  UBatch 768/1024 и MoE cache могут быть остановлены memory guard. Не обходите защиту.' -ForegroundColor Yellow
-    Write-Host '  Рабочий config остаётся Q8/Q8 U256. Ни один screening-кандидат автоматически не становится production-профилем.' -ForegroundColor DarkGray
+    Write-Host '  Рабочий config не меняется. Ни один screening-кандидат автоматически не становится production-профилем.' -ForegroundColor DarkGray
 
     if (-not (Read-YesNo -Prompt 'Запустить этот screening сейчас на реальном backend/GPU?' -Default $false)) {
         Write-Host ''
@@ -1216,9 +1379,8 @@ function Invoke-V4PreparationWizard {
     if (-not $snapshot.ProcessScanAvailable -or $snapshot.AnyServer -or $snapshot.Exclusive.Count -gt 0) {
         throw 'Live screening запрещён: остановите управляемый llama-server на 18082, legacy matrix и другие inference/optimizer процессы. Мастер ничего не запускал.'
     }
-    $runName = Read-RequiredText -Prompt 'Имя запуска' -Default ('v4-screen-' + $stamp)
-    if ($runName -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$') { throw 'Недопустимое имя запуска.' }
-    $timeout = Read-RequiredText -Prompt 'Таймаут одного запроса, секунд' -Default '3600' -Candidates @('3600','5400','7200')
+    $runName = Read-QwenRunName -Prompt 'Имя запуска' -Default ('v4-screen-' + $stamp)
+    $timeout = Read-QwenMenuInt -Prompt 'Таймаут одного запроса, секунд' -Default 3600 -Min 30 -Max 14400 -Candidates @('3600','5400','7200')
     Write-Host ''
     Write-Host '  LIVE RUN: для каждого случая будет отдельно запущен и остановлен принадлежащий лаборатории backend.' -ForegroundColor Yellow
     Write-Host '  Перед стартом проверяются protected ports, backend/model/code provenance, свободная RAM/VRAM и telemetry.' -ForegroundColor DarkGray
@@ -1280,16 +1442,9 @@ function Invoke-V3LabMenu {
     Write-Host ''
     Write-Host '  DEV1 LAB — команды' -ForegroundColor Cyan
     for ($i=0; $i -lt $commands.Count; $i++) { Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title) }
-    $choices = @($commands | ForEach-Object { $_.Id })
-    $raw = Read-MenuLine -Prompt 'Команда (номер/имя, Tab — автодополнение)' -Candidates $choices
-    if ([string]::IsNullOrWhiteSpace($raw)) { return }
-    $command = $null
-    if ($raw -match '^\d+$' -and [int]$raw -ge 1 -and [int]$raw -le $commands.Count) { $command = $commands[[int]$raw-1].Id }
-    else {
-        $matches = @($commands | Where-Object { $_.Id -eq $raw -or $_.Id.StartsWith($raw,[StringComparison]::OrdinalIgnoreCase) })
-        if ($matches.Count -eq 1) { $command = $matches[0].Id }
-    }
-    if (-not $command) { Write-Host 'Неоднозначная/неизвестная команда.' -ForegroundColor Yellow; return }
+    $selected = Read-QwenMenuCommand -Prompt 'Команда (номер/имя, Tab — автодополнение)' -Commands $commands -AllowPrefix
+    if (-not $selected) { return }
+    $command = $selected.Id
     if ($command -eq 'v4-wizard') {
         Invoke-V4PreparationWizard -ScriptPath $scriptPath -V3Directory $v3Dir
         return
@@ -1298,8 +1453,8 @@ function Invoke-V3LabMenu {
     $cliArgs = @($command)
     switch ($command) {
         'final-run' {
-            $source = Read-RequiredText -Prompt 'ZIP или папка ЗАВЕРШЁННОЙ матрицы v2' -PathCompletion -Required
-            $runName = Read-RequiredText -Prompt 'Имя финального прогона' -Default 'final-128k'
+            $source = Read-QwenMenuPath -Prompt 'ZIP или папка ЗАВЕРШЁННОЙ матрицы v2' -Kind Any -Existing -Required
+            $runName = Read-QwenRunName -Prompt 'Имя финального прогона' -Default 'final-128k'
             $depth = '1'
             if (Read-YesNo -Prompt 'Испытать ранее измеренный MTP3 вместо осторожного MTP1? Экспериментально.' -Default $false) { $depth = '3' }
             $cliArgs += @($source,'--run-name',$runName,'--mtp-depth',$depth)
@@ -1321,11 +1476,11 @@ function Invoke-V3LabMenu {
             }
         }
         'final-status' {
-            $runName = Read-RequiredText -Prompt 'Имя финального прогона' -Default 'final-128k'
+            $runName = Read-QwenRunName -Prompt 'Имя финального прогона' -Default 'final-128k'
             $cliArgs += @('--run-name',$runName)
         }
         'final-bundle' {
-            $runName = Read-RequiredText -Prompt 'Имя финального прогона' -Default 'final-128k'
+            $runName = Read-QwenRunName -Prompt 'Имя финального прогона' -Default 'final-128k'
             $out = Read-OutputPath -Prompt 'ZIP результатов' -Default (Join-Path $v3Dir ('exports\' + $runName + '.zip'))
             $cliArgs += @('--run-name',$runName,'--out',$out)
         }
@@ -1334,88 +1489,83 @@ function Invoke-V3LabMenu {
             $cliArgs += @('--out',$out)
         }
         'import-v2' {
-            $source = Read-RequiredText -Prompt 'ZIP или каталог результатов v2' -PathCompletion -Required
+            $source = Read-QwenMenuPath -Prompt 'ZIP или каталог результатов v2' -Kind Any -Existing -Required
             $out = Read-OutputPath -Prompt 'Файл импорта' -Default (Join-Path $v3Dir 'v2-import.json')
             $cliArgs += @($source,'--out',$out)
         }
         'plan-screen' {
-            $source = Read-RequiredText -Prompt 'Файл v2-import.json' -Default (Join-Path $v3Dir 'v2-import.json') -PathCompletion -Required
-            $budgetText = Read-RequiredText -Prompt 'Максимум новых screening-профилей' -Default '8' -Candidates @('4','6','8')
-            $budget = [int]$budgetText
+            $source = Read-QwenMenuPath -Prompt 'Файл v2-import.json' -Default (Join-Path $v3Dir 'v2-import.json') -Kind Leaf -Existing -Required
+            $budget = Read-QwenMenuInt -Prompt 'Максимум новых screening-профилей' -Default 8 -Min 1 -Max 24 -Candidates @('4','6','8')
             $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\screen.json')
             $cliArgs += @($source,'--out',$out,'--budget',[string]$budget)
             if (Read-YesNo -Prompt 'Включить исследовательскую MoE-cache ветку?' -Default $false) { $cliArgs += '--include-moe' }
         }
         'plan-probe' {
-            $profile = Read-RequiredText -Prompt 'Profile JSON (Enter — профиль по умолчанию)' -PathCompletion
+            $profile = Read-QwenMenuPath -Prompt 'Profile JSON (Enter — профиль по умолчанию)' -Kind Leaf -Existing
             $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\probe.json')
             if ($profile) { $cliArgs += @('--profile',$profile) }
             $cliArgs += @('--out',$out)
         }
         'plan-pilot' {
-            $profile = Read-RequiredText -Prompt 'Profile JSON (Enter — профиль по умолчанию)' -PathCompletion
+            $profile = Read-QwenMenuPath -Prompt 'Profile JSON (Enter — профиль по умолчанию)' -Kind Leaf -Existing
             $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\pilot.json')
             if ($profile) { $cliArgs += @('--profile',$profile) }
             $cliArgs += @('--out',$out)
         }
         'plan-validate' {
-            $mode = Read-MenuLine -Prompt 'Источник кандидата: profile или screen-run' -Candidates @('profile','screen-run') -Default 'screen-run'
-            if ($null -eq $mode) { throw [System.OperationCanceledException]::new('Ввод отменён.') }
-            if ($mode -notin @('profile','screen-run')) { throw 'Выберите profile или screen-run.' }
+            $mode = Read-QwenMenuChoice -Prompt 'Источник кандидата: profile или screen-run' -Choices @('profile','screen-run') -Default 'screen-run'
             if ($mode -eq 'profile') {
-                $source = Read-RequiredText -Prompt 'Profile JSON' -PathCompletion -Required
+                $source = Read-QwenMenuPath -Prompt 'Profile JSON' -Kind Leaf -Existing -Required
                 $cliArgs += @('--profile',$source)
             } else {
-                $source = Read-RequiredText -Prompt 'Каталог screen-run' -PathCompletion -Required
+                $source = Read-QwenMenuPath -Prompt 'Каталог screen-run' -Kind Container -Existing -Required
                 $cliArgs += @('--screen-run',$source)
             }
             $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\validation.json')
             $cliArgs += @('--out',$out)
         }
         'plan-mtp' {
-            $profile = Read-RequiredText -Prompt 'Profile JSON' -PathCompletion -Required
+            $profile = Read-QwenMenuPath -Prompt 'Profile JSON' -Kind Leaf -Existing -Required
             $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir 'plans\mtp.json')
             $cliArgs += @('--profile',$profile,'--out',$out)
         }
         'v4-probe' {
-            $hostConfigPath = Read-RequiredText -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -PathCompletion -Required
+            $hostConfigPath = Read-QwenMenuPath -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -Kind Leaf -Existing -Required
             $out = Read-OutputPath -Prompt 'Файл backend-capabilities' -Default (Join-Path $v3Dir 'capabilities.json')
             $cliArgs += @('--host',$hostConfigPath,'--out',$out)
         }
         'v4-plan' {
-            $caps = Read-RequiredText -Prompt 'Файл capabilities.json' -Default (Join-Path $v3Dir 'capabilities.json') -PathCompletion -Required
-            $budget = Read-RequiredText -Prompt 'Бюджет screening (число случаев включая контроль; полный план — до 23)' -Default '23' -Candidates @('8','12','18','23')
+            $caps = Read-QwenMenuPath -Prompt 'Файл capabilities.json' -Default (Join-Path $v3Dir 'capabilities.json') -Kind Leaf -Existing -Required
+            $budget = Read-QwenMenuInt -Prompt 'Бюджет screening (число случаев включая контроль; полный план — до 23)' -Default 23 -Min 1 -Max 23 -Candidates @('8','12','18','23')
             $out = Read-OutputPath -Prompt 'Файл плана' -Default (Join-Path $v3Dir ('plans\v4-screen-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json'))
             $cliArgs += @('--capabilities',$caps,'--budget',$budget,'--out',$out)
         }
         'v4-refine-plan' {
-            $runDir = Read-RequiredText -Prompt 'Каталог завершённого v4-screen либо v4-combination-screen запуска' -PathCompletion -Required
-            $candidate = Read-RequiredText -Prompt 'Номер кандидата из top-3 отчёта' -Default '1' -Candidates @('1','2','3')
+            $runDir = Read-QwenMenuPath -Prompt 'Каталог завершённого v4-screen либо v4-combination-screen запуска' -Kind Container -Existing -Required
+            $candidate = Read-QwenMenuInt -Prompt 'Номер кандидата из top-3 отчёта' -Default 1 -Min 1 -Max 3 -Candidates @('1','2','3')
             $out = Read-OutputPath -Prompt 'Файл validation-плана' -Default (Join-Path $v3Dir ('plans\v4-validation-' + $candidate + '.json'))
             $cliArgs += @($runDir,'--candidate-index',$candidate,'--out',$out)
         }
         'v4-combine-plan' {
-            $runDir = Read-RequiredText -Prompt 'Каталог завершённого one-factor v4-screen запуска' -PathCompletion -Required
-            $budgetText = Read-RequiredText -Prompt 'Бюджет комбинаций, включая контроль' -Default '8' -Candidates @('4','6','8','12') -Required
-            $budgetValue = 0
-            if (-not [int]::TryParse($budgetText,[ref]$budgetValue) -or $budgetValue -lt 2 -or $budgetValue -gt 23) { throw 'Бюджет комбинаций должен быть от 2 до 23.' }
+            $runDir = Read-QwenMenuPath -Prompt 'Каталог завершённого one-factor v4-screen запуска' -Kind Container -Existing -Required
+            $budgetValue = Read-QwenMenuInt -Prompt 'Бюджет комбинаций, включая контроль' -Default 8 -Min 2 -Max 23 -Candidates @('4','6','8','12')
             $out = Read-OutputPath -Prompt 'Файл комбинационного плана' -Default (Join-Path $v3Dir ('plans\v4-combination-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json'))
             $cliArgs += @($runDir,'--budget',[string]$budgetValue,'--out',$out)
         }
         'v4-report' {
-            $runDir = Read-RequiredText -Prompt 'Каталог v4-screen или v4-combination-screen запуска' -PathCompletion -Required
+            $runDir = Read-QwenMenuPath -Prompt 'Каталог v4-screen или v4-combination-screen запуска' -Kind Container -Existing -Required
             $out = Read-OutputPath -Prompt 'JSON отчёта' -Default (Join-Path $v3Dir 'reports\v4-screen.json')
             $cliArgs += @($runDir,'--out',$out)
         }
         'show-plan' {
-            $plan = Read-RequiredText -Prompt 'Файл плана JSON' -PathCompletion -Required
+            $plan = Read-QwenMenuPath -Prompt 'Файл плана JSON' -Kind Leaf -Existing -Required
             $cliArgs += $plan
         }
         'run' {
-            $plan = Read-RequiredText -Prompt 'Файл плана JSON' -PathCompletion -Required
-            $hostConfigPath = Read-RequiredText -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -PathCompletion -Required
-            $runName = Read-RequiredText -Prompt 'Имя запуска' -Default ('menu-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-            $timeout = Read-RequiredText -Prompt 'Таймаут одного запроса, секунд' -Default '3600' -Candidates @('1800','3600','5400')
+            $plan = Read-QwenMenuPath -Prompt 'Файл плана JSON' -Kind Leaf -Existing -Required
+            $hostConfigPath = Read-QwenMenuPath -Prompt 'host.json' -Default (Join-Path $v3Dir 'host.json') -Kind Leaf -Existing -Required
+            $runName = Read-QwenRunName -Prompt 'Имя запуска' -Default ('menu-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+            $timeout = Read-QwenMenuInt -Prompt 'Таймаут одного запроса, секунд' -Default 3600 -Min 30 -Max 14400 -Candidates @('1800','3600','5400')
             $cliArgs += @($plan,'--host',$hostConfigPath,'--run-name',$runName,'--timeout',$timeout)
             if (Read-YesNo -Prompt 'Возобновить существующий запуск?' -Default $false) {
                 $cliArgs += '--resume'
@@ -1432,16 +1582,16 @@ function Invoke-V3LabMenu {
             }
         }
         'status' {
-            $runDir = Read-RequiredText -Prompt 'Каталог запуска (например runs\screen01)' -PathCompletion -Required
+            $runDir = Read-QwenMenuPath -Prompt 'Каталог запуска (например runs\screen01)' -Kind Container -Existing -Required
             $cliArgs += $runDir
         }
         'report' {
-            $runDir = Read-RequiredText -Prompt 'Каталог завершённого запуска' -PathCompletion -Required
+            $runDir = Read-QwenMenuPath -Prompt 'Каталог завершённого запуска' -Kind Container -Existing -Required
             $out = Read-OutputPath -Prompt 'JSON отчёта' -Default (Join-Path $v3Dir 'reports\report.json')
             $cliArgs += @($runDir,'--out',$out)
         }
         'bundle' {
-            $runDir = Read-RequiredText -Prompt 'Каталог завершённого запуска' -PathCompletion -Required
+            $runDir = Read-QwenMenuPath -Prompt 'Каталог завершённого запуска' -Kind Container -Existing -Required
             $out = Read-OutputPath -Prompt 'ZIP результатов' -Default (Join-Path $v3Dir 'exports\run-results.zip')
             $cliArgs += @($runDir,'--out',$out)
         }
@@ -1481,19 +1631,18 @@ function Invoke-QualityLabMenu {
     $scriptPath = Join-Path $script:Root $Entry.File
     $commands = @('generate','score')
     Clear-QwenMenuScreen
-    $cmd = Read-MenuLine -Prompt 'Quality Lab: generate или score' -Candidates $commands -Default 'generate'
-    if ($cmd -notin $commands) { return }
+    $cmd = Read-QwenMenuChoice -Prompt 'Quality Lab: generate или score' -Choices $commands -Default 'generate'
     $cliArgs = @($cmd)
     if ($cmd -eq 'generate') {
-        $out = Read-OutputPath -Prompt 'Каталог корпуса' -Default (Join-Path (Join-Path $script:Root 'data\dev1') 'quality-corpus')
-        $records = Read-RequiredText -Prompt 'Число записей (это не число токенов)' -Default '2300' -Candidates @('2300','2500','2800')
+        $out = Read-OutputPath -Prompt 'Каталог корпуса' -Kind Container -Default (Join-Path (Join-Path $script:Root 'data\dev1') 'quality-corpus')
+        $records = Read-QwenMenuInt -Prompt 'Число записей (это не число токенов)' -Default 2300 -Min 300 -Max ([int]::MaxValue) -Candidates @('2300','2500','2800')
         $cliArgs += @('--out',$out,'--records',$records)
     } else {
-        $manifest = Read-RequiredText -Prompt 'expected.json / manifest' -PathCompletion -Required
-        $response = Read-RequiredText -Prompt 'Файл ответа модели/API' -PathCompletion -Required
+        $manifest = Read-QwenMenuPath -Prompt 'expected.json / manifest' -Kind Leaf -Existing -Required
+        $response = Read-QwenMenuPath -Prompt 'Файл ответа модели/API' -Kind Leaf -Existing -Required
         $cliArgs += @($manifest,$response)
         if (Read-YesNo -Prompt 'Файл содержит полный API response?' -Default $true) { $cliArgs += '--api-response' }
-        $out = Read-RequiredText -Prompt 'Сохранить отчёт в файл (Enter — только экран)' -PathCompletion
+        $out = Read-QwenMenuPath -Prompt 'Сохранить отчёт в файл (Enter — только экран)' -Kind Leaf
         if ($out) { $cliArgs += @('--out',$out) }
     }
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
@@ -1505,9 +1654,9 @@ function Invoke-QualityLabMenu {
 function Invoke-AnalyzeMatrix {
     param($Entry)
     $scriptPath = Join-Path $script:Root $Entry.File
-    $input = Read-RequiredText -Prompt 'JSON/файл результатов матрицы' -PathCompletion -Required
+    $input = Read-QwenMenuPath -Prompt 'JSON/файл результатов матрицы' -Kind Leaf -Existing -Required
     $cliArgs = @($input)
-    $out = Read-RequiredText -Prompt 'Сохранить screening JSON (Enter — только экран)' -PathCompletion
+    $out = Read-QwenMenuPath -Prompt 'Сохранить screening JSON (Enter — только экран)' -Kind Leaf
     if ($out) { $cliArgs += @('--out',$out) }
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
@@ -1518,22 +1667,11 @@ function Invoke-AnalyzeMatrix {
 function Invoke-MockServerMenu {
     param($Entry)
     $scriptPath = Join-Path $script:Root $Entry.File
-    $portText = Read-RequiredText -Prompt 'Порт mock-сервера (только 127.0.0.1)' -Default '18084' -Candidates @('18083','18084','18085')
-    $port = 0
-    if (-not [int]::TryParse($portText,[ref]$port) -or $port -lt 1024 -or $port -gt 65535) { throw 'Порт должен быть целым числом от 1024 до 65535.' }
-    $keyPath = Read-RequiredText -Prompt 'Файл тестового API key' -Default (Join-Path $script:Root 'data\secrets\mock-api-key.txt') -PathCompletion -Required
-    $keyPath = [Environment]::ExpandEnvironmentVariables($keyPath)
-    if (-not (Test-Path -LiteralPath $keyPath -PathType Leaf)) {
-        if (-not (Read-YesNo -Prompt 'Файла нет. Создать локальный mock-only ключ?' -Default $true)) { return }
-        $parent = Split-Path -Parent $keyPath
-        if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
-        $mockKey = 'mock-' + [Guid]::NewGuid().ToString('N')
-        [IO.File]::WriteAllText($keyPath,$mockKey,[Text.Encoding]::ASCII)
-        Write-Host ('Создан тестовый ключ: ' + $keyPath) -ForegroundColor DarkGray
-    }
-    $cacheK = Read-MenuLine -Prompt 'Тип K-cache' -Candidates @('q8_0','q4_0') -Default 'q8_0'
-    if ($null -eq $cacheK) { throw [System.OperationCanceledException]::new('Ввод отменён.') }
-    if ($cacheK -notin @('q8_0','q4_0')) { throw 'Допустимы только q8_0 или q4_0.' }
+    $port = Read-QwenMenuInt -Prompt 'Порт mock-сервера (только 127.0.0.1)' -Default 18084 -Min 1024 -Max 65535 -Candidates @('18084','18085') -Excluded @((Get-QwenConfig).Port,18081,18082,18083)
+    $keyPath = Read-QwenMenuPath -Prompt 'Файл тестового API key' -Default (Join-Path $script:Root 'data\secrets\mock-api-key.txt') -Kind Leaf -Required
+    $createKey = -not (Test-Path -LiteralPath $keyPath -PathType Leaf)
+    if ($createKey -and -not (Read-YesNo -Prompt 'Файла нет. Создать локальный mock-only ключ при запуске?' -Default $true)) { return }
+    $cacheK = Read-QwenMenuChoice -Prompt 'Тип K-cache' -Choices @('q8_0','q4_0') -Default 'q8_0'
     $mtp = Read-YesNo -Prompt 'Включить синтетические MTP counters?' -Default $false
     $cliArgs = @('--port',[string]$port,'--api-key-file',$keyPath,'--cache-type-k',$cacheK)
     if ($mtp) { $cliArgs += '--spec-type' }
@@ -1542,6 +1680,17 @@ function Invoke-MockServerMenu {
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $scriptPath -Arguments $cliArgs)) -ForegroundColor DarkGray
     if (-not (Read-YesNo -Prompt 'Запустить mock-сервер в этом окне? Ctrl+C — остановить.' -Default $false)) { return }
+    if ($createKey) {
+        $parent = Split-Path -Parent $keyPath
+        [void][IO.Directory]::CreateDirectory($parent)
+        # Не перезаписываем файл, появившийся между вводом пути и подтверждением.
+        $stream = [IO.File]::Open($keyPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+        try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes('mock-' + [Guid]::NewGuid().ToString('N'))
+            $stream.Write($bytes,0,$bytes.Length)
+        } finally { $stream.Dispose() }
+        Write-Host ('Создан тестовый ключ: ' + $keyPath) -ForegroundColor DarkGray
+    }
     [void](Invoke-PythonScript -Path $scriptPath -Arguments $cliArgs)
     [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата в меню')
 }
@@ -1578,15 +1727,8 @@ function Invoke-OpenCodeSyncMenu {
     for ($i=0; $i -lt $commands.Count; $i++) {
         Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title)
     }
-    $choices = @($commands | ForEach-Object { $_.Id })
-    $raw = Read-MenuLine -Prompt 'Действие (номер/имя, Tab — автодополнение)' -Candidates $choices -Default 'check'
-    if ([string]::IsNullOrWhiteSpace($raw)) { return }
-    if ($raw -match '^\d+$' -and [int]$raw -ge 1 -and [int]$raw -le $commands.Count) {
-        $command = $commands[[int]$raw-1]
-    } else {
-        $command = $commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
-    }
-    if (-not $command) { Write-Host 'Неизвестное действие.' -ForegroundColor Yellow; return }
+    $command = Read-QwenMenuCommand -Prompt 'Действие (номер/имя, Tab — автодополнение)' -Default 'check' -Commands $commands
+    if (-not $command) { return }
     $commandArguments = @($command.Args)
     $endpointArgs = @(Get-OpenCodeSyncEndpointArguments)
     if ($command.Id -in @('sync','check')) { $commandArguments += $endpointArgs }
@@ -1790,14 +1932,8 @@ function Invoke-HFDownloadMenu {
     $commands = @(Get-HFManagerCommands)
     Clear-QwenMenuScreen
     Show-HFManagerMenu -State $status -Commands $commands
-    $raw = Read-MenuLine -Prompt 'Номер или команда' -Candidates @($commands | ForEach-Object { $_.Id }) -Default 'status'
-    if ([string]::IsNullOrWhiteSpace($raw)) { return }
-    $selected = $commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
-    $number = 0
-    if (-not $selected -and [int]::TryParse($raw, [ref]$number) -and $number -ge 1 -and $number -le $commands.Count) {
-        $selected = $commands[$number-1]
-    }
-    if (-not $selected) { Write-Host 'Неизвестное действие.' -ForegroundColor Yellow; return }
+    $selected = Read-QwenMenuCommand -Prompt 'Номер или команда' -Default 'status' -Commands $commands
+    if (-not $selected) { return }
 
     if ($selected.Id -eq 'status') {
         Show-HFManagerStatus -State $status -Details -LogPath $statusResult.LogPath
@@ -1902,19 +2038,28 @@ function Invoke-HFDownloadMenu {
         }
     } else {
         $repoDefault = 'Qwen/Qwen4-35B-A3B'
-        $repo = Read-RequiredText -Prompt 'HF repo-id (owner/repository)' -Default $repoDefault -Required
-        if ($repo -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$') {
-            throw 'Укажите репозиторий Hugging Face в формате owner/repository.'
+        $repo = Read-RequiredText -Prompt 'HF repo-id (owner/repository)' -Default $repoDefault -Required -Validate {
+            param($text)
+            if ($text -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$') {
+                return 'Укажите репозиторий Hugging Face в формате owner/repository.'
+            }
+        }
+        $validateMasks = {
+            param($text)
+            $parts = @($text -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if (-not $parts.Count -or @($parts | Where-Object { $_ -match '^/|[\\:]|(?:^|/)\.\.(?:/|$)' }).Count) {
+                return 'Введите хотя бы одну относительную маску, без абсолютных путей и ..'
+            }
         }
         if ($repo -eq $repoDefault) {
             Write-QwenStatusRow -Parts @('  Формат весов: ', (New-QwenStatusPart 'safetensors' 'Cyan'), ' (не GGUF).') -UseColor $hfColor
             Write-QwenStatusRow -Parts @('  По умолчанию: конфигурация и токенизатор, ', (New-QwenStatusPart 'без весов' 'Cyan'), '.') -UseColor $hfColor
-            $includeText = Read-RequiredText -Prompt 'Маски файлов через ;' -Default 'config.json;tokenizer.json' -Required
+            $includeText = Read-RequiredText -Prompt 'Маски файлов через ;' -Default 'config.json;tokenizer.json' -Required -Validate $validateMasks
         } else {
-            $includeText = Read-RequiredText -Prompt 'Маски файлов через ; (например *.gguf; для буквальной [ используйте [[] )' -Required
+            $includeText = Read-RequiredText -Prompt 'Маски файлов через ; (например *.gguf; для буквальной [ используйте [[] )' -Required -Validate $validateMasks
         }
         $targetDefault = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.lmstudio\models') ($repo.Split('/')[0])) ($repo.Split('/')[1])
-        $target = Read-RequiredText -Prompt 'Целевой каталог LM Studio' -Default $targetDefault -PathCompletion -Required
+        $target = Read-QwenMenuPath -Prompt 'Целевой каталог LM Studio' -Default $targetDefault -Kind Container -Required
         $hfArgs = @('download-custom','--repo-id',$repo,'--target',$target,'--max-workers','2','--dry-run')
         $patterns = @($includeText -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         foreach ($pattern in $patterns) { $hfArgs += @('--include',$pattern) }
@@ -2631,9 +2776,9 @@ try {
         $default = if ($category) { '' } else { $Filter }
         try {
             $selection = Read-MenuLine -Prompt $prompt -Candidates $choices -Default $default
+            if ($null -eq $selection -and [Console]::IsInputRedirected) { break }
             if ([string]::IsNullOrWhiteSpace($selection)) {
                 if ($category) { $category = '' }
-                elseif ([Console]::IsInputRedirected) { break }
                 continue
             }
             $selection = $selection.Trim()
@@ -2645,7 +2790,8 @@ try {
             if ($selection -match '^(?i:s|search|поиск)$') {
                 $query = Read-MenuLine -Prompt 'Поиск по имени/описанию (Tab — варианты)' -Candidates @($entries | ForEach-Object { $_.Id })
                 if ($query) {
-                    $found = @($entries | Where-Object { $_.Id -like "*$query*" -or $_.Title -like "*$query*" -or $_.Description -like "*$query*" -or $_.File -like "*$query*" })
+                    $literal = [WildcardPattern]::Escape($query)
+                    $found = @($entries | Where-Object { $_.Id -like "*$literal*" -or $_.Title -like "*$literal*" -or $_.Description -like "*$literal*" -or $_.File -like "*$literal*" })
                     if ($found.Count -eq 1) { Invoke-Entry -Entry $found[0] }
                     elseif ($found.Count -gt 1) { Show-DiscoveredEntries -Entries $found }
                     else { Write-Host 'Ничего не найдено.' -ForegroundColor Yellow; Start-Sleep -Milliseconds 800 }

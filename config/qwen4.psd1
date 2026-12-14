@@ -24,11 +24,11 @@
     Port = 18082
 
     # Owner/architect accepted this profile for personal pilot on 2026-12-11:
-    # Q8/Q8, Batch 1024, UBatch 512, Threads 6, Context 131072.
+    # Q8/Q8, Batch 1024, UBatch 1024, Threads 6, Context 131072.
     # Status: PERSONAL_PILOT_ACCEPTED; not final production acceptance.
     ContextSize = 131072
     BatchSize = 1024
-    UBatchSize = 512
+    UBatchSize = 1024
     Threads = 6
     Parallel = 1
 
@@ -54,7 +54,7 @@
     ApiKeyEnvironmentVariable = "QWEN4_DIRECT_API_KEY"
 
     # MTP remains opt-in; do not enable for baseline validation.
-    MtpDraftNMax = 1
+    MtpDraftNMax = 2
 
     StartupTimeoutSeconds = 600
 }

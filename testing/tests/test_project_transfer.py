@@ -19,6 +19,22 @@ from transfer_common import verify_zip
 
 
 class ProjectTransferTest(unittest.TestCase):
+    def test_diff_overwrite_prompt_retries_and_eof_preserves_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "diff.zip"
+            output.write_bytes(b"existing archive")
+            args = ["--root", str(root), "--output", str(output)]
+            for last_answer in ("n", EOFError(), KeyboardInterrupt()):
+                with self.subTest(last_answer=type(last_answer).__name__):
+                    with patch("builtins.input", side_effect=["maybe", last_answer]) as ask, patch.object(
+                        worktree_diff, "capture_diff"
+                    ) as capture:
+                        self.assertEqual(worktree_diff.main(args), 0)
+                    self.assertEqual(ask.call_count, 2)
+                    capture.assert_not_called()
+                    self.assertEqual(output.read_bytes(), b"existing archive")
+
     def test_evidence_publish_refuses_a_competing_archive(self):
         import package_evidence
         with tempfile.TemporaryDirectory() as temp:

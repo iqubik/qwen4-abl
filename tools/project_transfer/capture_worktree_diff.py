@@ -321,10 +321,17 @@ def main(argv: list[str] | None = None) -> int:
         root = args.root.resolve()
         output = (args.output if args.output else root / "diff.zip").resolve()
         if output.exists() and not args.yes:
-            answer = input(f"[WARN] {output} уже существует. Перезаписать? [Y/n] ").strip().casefold()
-            if answer not in {"", "y", "yes", "д", "да"}:
-                print_console("[INFO] Отменено; предыдущий архив сохранён.")
-                return 0
+            while True:
+                try:
+                    answer = input(f"[WARN] {output} уже существует. Перезаписать? [Y/n] ").strip().casefold()
+                except (EOFError, KeyboardInterrupt):
+                    answer = "n"
+                if answer in {"", "y", "yes", "д", "да"}:
+                    break
+                if answer in {"n", "no", "н", "нет"}:
+                    print_console("[INFO] Отменено; предыдущий архив сохранён.")
+                    return 0
+                print_console("Введите Y или N.")
         result = capture_diff(root, output, max_untracked_mib=args.max_untracked_mib)
     except (OSError, ValueError, DiffCaptureError, zipfile.BadZipFile) as exc:
         print_console(f"[ERROR] {exc}", file=sys.stderr)

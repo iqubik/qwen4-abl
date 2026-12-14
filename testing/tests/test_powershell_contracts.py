@@ -173,7 +173,8 @@ if ($rotationText.IndexOf('[IO.File]::WriteAllText') -ge $rotationText.IndexOf('
 
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'management\qwen4-menu.ps1'),[ref]$t,[ref]$e)
 if ($e) { throw ($e -join '; ') }
-foreach ($name in @('Invoke-PythonScript','Read-RequiredText','Get-OpenCodeSyncEndpointArguments','Invoke-HFDownloadMenu')) {
+foreach ($name in @('Invoke-PythonScript','Read-RequiredText','Get-OpenCodeSyncEndpointArguments','Invoke-HFDownloadMenu',
+                    'Read-QwenMenuPath','Read-QwenMenuChoice','Read-QwenMenuCommand','Read-QwenMenuInt','Read-QwenRunName','Read-QwenBenchmarkContexts')) {
     $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
     . ([scriptblock]::Create($def.Extent.Text))
 }
@@ -190,6 +191,53 @@ $cancelled = $false
 try { $null = Read-RequiredText -Prompt 'fixture' -Required }
 catch [System.OperationCanceledException] { $cancelled=$true }
 if (-not $cancelled) { throw 'Missing input did not cancel a mandatory prompt.' }
+$script:inputQueue = [System.Collections.Generic.Queue[string]]::new()
+function Read-MenuLine {
+    param($Prompt,$Default,$Candidates,[switch]$PathCompletion)
+    if (-not $script:inputQueue.Count) { return $null }
+    $line = $script:inputQueue.Dequeue()
+    if ([string]::IsNullOrWhiteSpace($line)) { return $Default }
+    return $line
+}
+$unicodeContext = -join (0x0661,0x0663,0x0661,0x0660,0x0667,0x0662 | ForEach-Object { [char]$_ })
+foreach ($line in @($unicodeContext,('4096'+[char]0),'4095','1048577','2147483648','131072,','4096, 131072 ,1048576')) {
+    $script:inputQueue.Enqueue($line)
+}
+$contexts = Read-QwenBenchmarkContexts
+if ($contexts -isnot [int[]] -or ($contexts -join ',') -ne '4096,131072,1048576' -or $script:inputQueue.Count) {
+    throw 'Benchmark context validation must retry invalid input and preserve the valid list.'
+}
+$script:inputQueue.Enqueue('')
+$contexts = Read-QwenBenchmarkContexts
+if ($contexts -isnot [int[]] -or ($contexts -join ',') -ne '131072') { throw 'Enter must select only 128K.' }
+$script:inputQueue.Enqueue($unicodeContext)
+try {
+    $null = Read-QwenBenchmarkContexts
+    throw 'EOF after an invalid context must cancel.'
+} catch [System.OperationCanceledException] {}
+foreach ($line in @('nope','18082','65536','')) { $script:inputQueue.Enqueue($line) }
+if ((Read-QwenMenuInt -Prompt 'Port' -Default 18084 -Min 1024 -Max 65535 -Excluded @(18082)) -ne 18084) {
+    throw 'Number, range, reserved port or Enter validation failed.'
+}
+foreach ($line in @('maybe','Q4_0')) { $script:inputQueue.Enqueue($line) }
+if ((Read-QwenMenuChoice -Prompt 'Cache' -Choices @('q8_0','q4_0') -Default 'q8_0') -cne 'q4_0') {
+    throw 'Choice retry or canonical spelling failed.'
+}
+$commands = @([pscustomobject]@{Id='verify'},[pscustomobject]@{Id='verify-chat'})
+foreach ($line in @('99999999999999999','ver','verify')) { $script:inputQueue.Enqueue($line) }
+if ((Read-QwenMenuCommand -Prompt 'Command' -Commands $commands -AllowPrefix).Id -ne 'verify') {
+    throw 'Command overflow, ambiguity, or exact-match priority failed.'
+}
+foreach ($line in @('CON.csv','bad.','../escape','normal-01')) { $script:inputQueue.Enqueue($line) }
+if ((Read-QwenRunName -Prompt 'Run name' -Default 'default') -ne 'normal-01') { throw 'Invalid run names were accepted.' }
+if ($env:OS -eq 'Windows_NT') {
+    $fixtureFile = Join-Path $Fixture 'space [test].json'
+    [IO.File]::WriteAllText($fixtureFile,'{}')
+    foreach ($line in @('Env:Path',(Join-Path $Fixture 'does-not-exist'),$Fixture,$fixtureFile)) { $script:inputQueue.Enqueue($line) }
+    if ((Read-QwenMenuPath -Prompt 'Input file' -Kind Leaf -Existing -Required) -ne $fixtureFile) {
+        throw 'Path validation did not reject wrong provider, missing path or wrong kind.'
+    }
+}
 function Get-QwenConfig { @{UseApiKey=$false} }
 function Get-QwenPaths { @{ KeyFile='not-used' } }
 function Get-QwenLiveLocalEndpoint { @{Host='localhost';Port=18111} }
@@ -213,7 +261,7 @@ function Read-MenuLine {
     if ($Prompt -eq 'Номер или команда') { 'download-custom' }
 }
 function Read-RequiredText {
-    param($Prompt,$Default,[switch]$PathCompletion,[switch]$Required)
+    param($Prompt,$Default,[switch]$PathCompletion,[switch]$Required,$Validate)
     if ($PathCompletion) { $Fixture } else { $Default }
 }
 function Invoke-LoggedNativeCommand {
@@ -249,22 +297,45 @@ foreach ($name in @('Get-AstLiteralValue','Get-TopLevelParameterSchema','Get-Ent
     . ([scriptblock]::Create($def.Extent.Text))
 }
 function Get-QwenConfig {
-    return @{ContextSize=98304;Port=20082;BatchSize=1024;UBatchSize=512;Threads=7;CacheTypeK='q8_0';CacheTypeV='q5_0'}
+    return @{ContextSize=98304;Port=20082;BatchSize=1024;UBatchSize=512;Threads=7;CacheTypeK='q8_0';CacheTypeV='q5_0';MtpDraftNMax=3}
 }
-function Read-YesNo { param($Prompt,$Default) return ($script:custom -and $Prompt -match 'KV, batch') }
+function Read-YesNo {
+    param($Prompt,$Default)
+    if ($Prompt -like '*EnableMtp*') {
+        $script:mtpPrompts += 'consent'
+        return $script:mtpEnabled
+    }
+    return ($script:custom -and $Prompt -match 'KV, batch')
+}
 function Read-RequiredText {
     param($Prompt,$Default,$Candidates,[switch]$PathCompletion,[switch]$Required)
+    if ($Prompt -like 'Глубина MTP*') {
+        $script:mtpPrompts += 'depth'
+        if (-not $Required -or $Prompt -notmatch '1–16') { throw 'Depth prompt must display its usable range.' }
+        if ($Default -ne '3') { throw 'Depth prompt must use the current profile default.' }
+        if ($script:cancelDepth) { throw [System.OperationCanceledException]::new('cancel') }
+        if ($script:depthInputs.Count -gt 0) { return $script:depthInputs.Dequeue() }
+    }
     if ($script:custom -and $Prompt -eq 'Batch override') { return '768' }
+    if ($Prompt -like 'KV*' -and $script:kvInputs.Count -gt 0) { return $script:kvInputs.Dequeue() }
     return $Default
 }
+$kvChoices=@('q8_0','q5_0','q4_0')
+$kvAliases=@{'8'='q8_0';'5'='q5_0';'4'='q4_0'}
+$script:kvInputs=[System.Collections.Generic.Queue[string]]::new()
 $start = [pscustomobject]@{
-    Id='start'; Kind='PowerShell'; GenericWizard=$false; AskSwitches=@()
+    Id='start'; Kind='PowerShell'; GenericWizard=$false; AskSwitches=@('EnableMtp')
     Prompts=@{ ContextSize=@{Label='Context'}; Port=@{Label='Port'};
                BatchSize=@{Label='Batch override';Advanced=$true}; UBatchSize=@{Advanced=$true};
-               CacheTypeK=@{Advanced=$true}; CacheTypeV=@{Advanced=$true}; Threads=@{Advanced=$true};
+               CacheTypeK=@{Label='KV K';Advanced=$true; Choices=$kvChoices; ChoiceAliases=$kvAliases};
+               CacheTypeV=@{Label='KV V';Advanced=$true; Choices=$kvChoices; ChoiceAliases=$kvAliases}; Threads=@{Advanced=$true};
                FitTarget=@{Advanced=$true}; FlashAttention=@{Label='Flash';Advanced=$true} }
 }
 $script:custom=$false
+$script:mtpEnabled=$false
+$script:cancelDepth=$false
+$script:mtpPrompts=@()
+$script:depthInputs=[System.Collections.Generic.Queue[string]]::new()
 $startPath=Join-Path $Root 'management\server\start-qwen4-abliterated.ps1'
 $d=Get-EntryParameters $start $startPath
 if ($d.ContextSize -ne 98304 -or $d.Port -ne 20082 -or $d.BatchSize -ne 1024 -or
@@ -272,9 +343,36 @@ if ($d.ContextSize -ne 98304 -or $d.Port -ne 20082 -or $d.BatchSize -ne 1024 -or
     $d.CacheTypeV -ne 'q5_0' -or $d.FlashAttention -ne 'on' -or $d.ContainsKey('Restart')) {
     throw 'Menu did not preserve the current profile defaults.'
 }
+if ($d.ContainsKey('EnableMtp') -or $d.ContainsKey('MtpDraftNMax') -or ($script:mtpPrompts -join ',') -ne 'consent') {
+    throw 'Declining MTP must not ask for or pass its depth.'
+}
+$script:mtpEnabled=$true
+$script:mtpPrompts=@()
+$d=Get-EntryParameters $start $startPath
+if (-not $d.EnableMtp -or $d.MtpDraftNMax -ne 3 -or ($script:mtpPrompts -join ',') -ne 'consent,depth') {
+    throw 'Accepting MTP and pressing Enter must pass the configured depth.'
+}
+$script:mtpPrompts=@()
+foreach ($inputDepth in @('0','17','foo','2')) { $script:depthInputs.Enqueue($inputDepth) }
+$d=Get-EntryParameters $start $startPath
+if ($d.MtpDraftNMax -ne 2 -or ($script:mtpPrompts -join ',') -ne 'consent,depth,depth,depth,depth') {
+    throw 'Invalid MTP depth must retry; valid depth must be passed explicitly.'
+}
+$script:cancelDepth=$true
+try {
+    $null=Get-EntryParameters $start $startPath
+    throw 'Cancelling depth must abort the startup wizard.'
+} catch [System.OperationCanceledException] {}
+$script:cancelDepth=$false
+$script:mtpEnabled=$false
 $script:custom=$true
 $d=Get-EntryParameters $start $startPath
 if ($d.BatchSize -ne 768 -or $d.UBatchSize -ne 512 -or $d.FitTarget -ne 1024) { throw 'Explicit input must override only its field.' }
+foreach ($inputKv in @('q3_0','8','5')) { $script:kvInputs.Enqueue($inputKv) }
+$d=Get-EntryParameters $start $startPath
+if ($d.CacheTypeK -cne 'q8_0' -or $d.CacheTypeV -cne 'q5_0' -or $script:kvInputs.Count -ne 0) {
+    throw 'Invalid KV must retry its field and numeric shortcuts must become canonical launch arguments.'
+}
 $generic=[pscustomobject]@{Id='fixture';Kind='PowerShell';GenericWizard=$true;AskSwitches=@();
                           Prompts=@{ Count=@{Label='Count'} }}
 $d=Get-EntryParameters $generic $Fixture
@@ -484,23 +582,33 @@ if ($keys -cne '[S],[A],[H],[Tab],[Q]' -or $text.Length -gt 75 -or $text -match 
         self.assertNotIn("Запустить / перезапустить сервер", screens[3])
 
     @unittest.skipUnless(__import__("os").name == "nt", "menu stdin interaction is Windows-specific")
-    def test_bad_menu_parameter_returns_to_main_menu(self):
+    def test_invalid_menu_parameter_retries_and_can_cancel_before_launch(self):
         powershell_exe = shutil.which("powershell") or POWERSHELL
         env = os.environ.copy()
         if powershell_exe and Path(powershell_exe).name.casefold() == "powershell.exe":
             # A PS7 module directory can precede Windows PowerShell's built-ins
             # in inherited PSModulePath and shadow Import-PowerShellDataFile.
             env["PSModulePath"] = str(Path(os.environ["WINDIR"]) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
-        result = subprocess.run(
-            [powershell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-File", str(ROOT / "management" / "qwen4-menu.ps1"), "-Filter", "diagnose"],
-            cwd=ROOT, input="\ny\nq\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            env=env, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+        command = [
+            powershell_exe, "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(ROOT / "management" / "qwen4-menu.ps1"), "-Filter", "diagnose",
+        ]
+        options = dict(
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW, env=env, text=True,
+            encoding="utf-8", errors="replace", timeout=30, check=False,
         )
+        result = subprocess.run(command, input="\ny\n10\nn\ns\n[\nq\n", **options)
         self.assertEqual(result.returncode, 0, result.stdout[-3000:])
         self.assertIn("Параметр Tail должен быть целым числом", result.stdout)
-        self.assertIn("Исправьте ввод и выберите пункт ещё раз", result.stdout)
+        self.assertGreaterEqual(result.stdout.count("Сколько последних строк лога"), 2)
+        self.assertIn("Отменено", result.stdout)
+        self.assertIn("Ничего не найдено.", result.stdout)
+        self.assertNotIn("stdout/stderr:", result.stdout)
+        eof = subprocess.run(command, input="\ny\n", **options)
+        self.assertEqual(eof.returncode, 0, eof.stdout[-3000:])
+        self.assertIn("Действие отменено", eof.stdout)
+        self.assertNotIn("stdout/stderr:", eof.stdout)
         self.assertGreaterEqual(result.stdout.count("QWEN4 LOCAL LAB"), 2)
         self.assertNotIn("ScriptStackTrace", result.stdout)
 
