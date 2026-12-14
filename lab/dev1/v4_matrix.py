@@ -342,7 +342,9 @@ def build_screen_report(plan_obj: dict, results: list[dict], *,
         "stage": stage,
         "plan_sha256": plan_obj["plan_sha256"],
         "cases_total": len(plan_obj["cases"]),
-        "cases_measured": len(results),
+        "cases_recorded": len(results),
+        "cases_measured": sum(bool((result.get("workload_result") or {}).get("steps")) for result in results),
+        "cases_rankable": len(rows),
         "statuses": statuses,
         "working_reference": WORKING_PROFILE.as_dict(),
         "rows": rows,
@@ -536,4 +538,11 @@ def build_refinement_from_run(run_dir: Path, candidate_index: int = 1) -> dict:
     if type(candidate_index) is not int or not 1 <= candidate_index <= min(3, len(candidates)):
         raise ValueError("candidate index must select an available top-3 passing candidate")
     candidate = Profile(**candidates[candidate_index - 1]["profile"])
-    return build_validation_plan(candidate)
+    validation = build_validation_plan(candidate)
+    # Фиксируем происхождение выбора, не подменяя следующий прогон старыми цифрами.
+    evidence = {**validation["evidence"], "refinement_source": {
+        "plan_sha256": plan_obj["plan_sha256"], "stage": stage,
+        "provenance_sha256": provenance["provenance_sha256"], "candidate_rank": candidate_index,
+        "candidate_id": candidates[candidate_index-1]["id"],
+    }}
+    return plan("validate", validation["cases"], evidence)

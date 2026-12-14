@@ -20,6 +20,42 @@ from testgate import _enable_ansi, _highlights, _isolated_test_environment, _run
 class TestGateLoggingTests(unittest.TestCase):
     TEST_CATEGORY = "integration"
 
+    def test_discovered_modules_ignore_test_method_names(self):
+        from run_tests import discovered_test_modules
+        class Sample(unittest.TestCase):
+            __module__='fixtures.test_v3_api'
+            def test_project_transfer(self): raise AssertionError('not executed')
+        suite=unittest.defaultTestLoader.loadTestsFromTestCase(Sample)
+        self.assertEqual(discovered_test_modules(suite),{'test_v3_api'})
+
+    def test_receipt_rejects_empty_failed_and_entirely_skipped_suites(self):
+        from testgate import validate_python_receipt, validate_menu_receipt
+        from run_tests import write_timing_report
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/'receipt.json'
+            with self.assertRaises(FileNotFoundError):
+                validate_python_receipt(path)
+            def row(category,status,name):
+                return {"test":name, "category":category, "status":status, "duration_seconds":0.1}
+            good=[row(category,"PASS",category+".check") for category in ("unit","integration","entrypoint")]
+            for index in ("empty","skip","failed","duplicate","good"):
+                records={"empty":[], "skip":good[:-1]+[row("entrypoint","SKIP","entry.skip")],
+                         "failed":good+[row("unit","ERROR","unit.error")],
+                         "duplicate":good+[good[0]], "good":good}[index]
+                with self.subTest(index=index):
+                    write_timing_report(path,records,1,"start","end")
+                    if index=="good": validate_python_receipt(path)
+                    else:
+                        with self.assertRaises(ValueError):
+                            validate_python_receipt(path)
+            for record in ("", "Entries: 23; PowerShell AST checks: 14; failures: 1",
+                           "Entries: 23; PowerShell AST checks: 0; failures: 0"):
+                path.write_text(record,encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    validate_menu_receipt(path)
+            path.write_text("Entries: 23; PowerShell AST checks: 14; failures: 0\n",encoding="utf-8")
+            validate_menu_receipt(path)
+
     def test_step_output_is_streamed_and_saved_to_step_and_combined_logs(self):
         root = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory(prefix="qwen-testgate-log-") as temp:
@@ -38,6 +74,29 @@ class TestGateLoggingTests(unittest.TestCase):
             self.assertIn("TESTGATE_LOG_MARKER", console.getvalue())
             self.assertIn("TESTGATE_LOG_MARKER", step_log.read_text(encoding="utf-8"))
             self.assertIn("TESTGATE_LOG_MARKER", combined_log.read_text(encoding="utf-8"))
+
+    def test_step_fails_if_child_exits_without_closing_stdout(self):
+        import threading
+        release=threading.Event()
+        class DeferredOutput:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def __iter__(self):
+                release.wait(5)
+                return iter(())
+        child=mock.Mock(stdout=DeferredOutput())
+        child.poll.return_value=0
+        child.wait.return_value=0
+        self.addCleanup(release.set)
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch('testgate.subprocess.Popen',return_value=child), \
+             mock.patch('testgate._CHILD_OUTPUT_GRACE_SECONDS',0.01), \
+             contextlib.redirect_stdout(io.StringIO()):
+            root=Path(temp)
+            self.assertEqual(_run_step("stale output",["test-child"],os.environ.copy(),
+                                       root/"step",root/"all"),124)
+            self.assertIn('EXIT_CODE=124',(root/"step").read_text(encoding="utf-8"))
+            child.kill.assert_not_called()
 
     def test_palette_colors_only_progress_tags(self):
         heading = "===== QWEN4 LOCAL LAB - TEST GATE ====="

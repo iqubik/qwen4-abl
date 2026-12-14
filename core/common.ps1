@@ -64,9 +64,13 @@ function Write-QwenConsoleLine {
     Write-Host $Line.Substring($span.Start + $span.Length)
 }
 
+function Get-QwenConfigPath {
+    return (Join-Path $script:Qwen4ProjectRoot 'config\qwen4.psd1')
+}
+
 function Get-QwenConfig {
     param([ValidateSet('lmstudio','upstream')][string]$BackendId = '')
-    $path = Join-Path $script:Qwen4ProjectRoot "config\qwen4.psd1"
+    $path = Get-QwenConfigPath
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Config not found: $path"
     }
@@ -112,24 +116,57 @@ function Set-QwenActiveBackend {
     Set-QwenActiveBackendInFile -Path $path -BackendId $BackendId
 }
 
-function Set-QwenActiveBackendInFile {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId)
+function Get-QwenBackendSelectorBytes {
+    param([Parameter(Mandatory)][byte[]]$Bytes, [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId)
     $BackendId = $BackendId.ToLowerInvariant()
-    $bytes = [IO.File]::ReadAllBytes($Path)
-    $content = [IO.File]::ReadAllText($Path)
-    $pattern = '(?im)^([ \t]*)ActiveBackend[ \t]*=[ \t]*"(?:lmstudio|upstream)"([ \t]*)(\r?)$'
+    $hasBom = $Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF
+    $encoding = [Text.UTF8Encoding]::new($hasBom, $true)
+    $offset = if ($hasBom) { 3 } else { 0 }
+    $content = $encoding.GetString($Bytes, $offset, $Bytes.Length - $offset)
+    $pattern = '(?im)^([ \t]*ActiveBackend[ \t]*=[ \t]*)(["''])(?:lmstudio|upstream)\2([ \t]*(?:;[ \t]*)?(?:#[^\r\n]*)?\r?)$'
     $matches = [regex]::Matches($content, $pattern)
-    if ($matches.Count -ne 1) { throw 'Config must contain exactly one valid ActiveBackend selector.' }
+    if ($matches.Count -ne 1) { throw 'Config must contain exactly one valid ActiveBackend selector on its own line.' }
+    # Строка в блочном комментарии, here-string или вложенной таблице не выбирает backend.
+    # Сверяем позицию литерала именно с ключом корневой таблицы PSD1 до остановки сервера.
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($content,[ref]$null,[ref]$errors)
+    $statements = $ast.EndBlock.Statements
+    if ($errors -or $statements.Count -ne 1 -or $statements[0] -isnot [Management.Automation.Language.PipelineAst] -or
+        $statements[0].PipelineElements.Count -ne 1 -or
+        $statements[0].PipelineElements[0] -isnot [Management.Automation.Language.CommandExpressionAst] -or
+        $statements[0].PipelineElements[0].Expression -isnot [Management.Automation.Language.HashtableAst]) {
+        throw 'Expected a single root hashtable in the backend configuration.'
+    }
+    $selector = @($statements[0].PipelineElements[0].Expression.KeyValuePairs | Where-Object {
+        $_.Item1 -is [Management.Automation.Language.StringConstantExpressionAst] -and $_.Item1.Value -eq 'ActiveBackend'
+    })
+    if ($selector.Count -ne 1 -or $selector[0].Item2.Extent.StartOffset -ne $matches[0].Groups[2].Index) {
+        throw 'ActiveBackend must be a real top-level configuration setting.'
+    }
     $updated = [regex]::Replace($content, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{
         param($match)
-        return $match.Groups[1].Value + 'ActiveBackend = "' + $BackendId + '"' +
+        return $match.Groups[1].Value + $match.Groups[2].Value + $BackendId +
             $match.Groups[2].Value + $match.Groups[3].Value
     }, 1)
-    $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
-    $encoding = New-Object Text.UTF8Encoding($hasBom)
-    $updatedBytes = $encoding.GetBytes($updated)
-    if ($hasBom) { $updatedBytes = @($encoding.GetPreamble()) + @($updatedBytes) }
-    Write-QwenConfigAtomically -Path $Path -Bytes $updatedBytes
+    [byte[]]$newBytes = $encoding.GetBytes($updated)
+    if ($hasBom) { $newBytes = [byte[]](@($encoding.GetPreamble()) + @($newBytes)) }
+    return ,$newBytes
+}
+
+function Test-QwenSameConfigBytes {
+    param([byte[]]$Left,[byte[]]$Right)
+    return ([Convert]::ToBase64String($Left) -ceq [Convert]::ToBase64String($Right))
+}
+
+function Set-QwenActiveBackendInFile {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId,
+          [byte[]]$ExpectedBytes)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($PSBoundParameters.ContainsKey('ExpectedBytes') -and -not (Test-QwenSameConfigBytes $bytes $ExpectedBytes)) {
+        throw 'Config changed after backend switch preflight; external edit preserved.'
+    }
+    $updatedBytes = Get-QwenBackendSelectorBytes -Bytes $bytes -BackendId $BackendId
+    Write-QwenConfigAtomically -Path $Path -Bytes $updatedBytes -ExpectedBytes $bytes
     $verified = Import-PowerShellDataFile -LiteralPath $Path
     if (-not $verified.ContainsKey('ActiveBackend') -or $verified.ActiveBackend -ne $BackendId) {
         throw 'Config selector verification failed after atomic write.'
@@ -137,12 +174,16 @@ function Set-QwenActiveBackendInFile {
 }
 
 function Write-QwenConfigAtomically {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes, [byte[]]$ExpectedBytes)
     $directory = Split-Path -Parent $Path
     $temp = Join-Path $directory ('.qwen-config-' + [guid]::NewGuid().ToString('N') + '.tmp')
     $backup = $temp + '.bak'
     try {
         [IO.File]::WriteAllBytes($temp, $Bytes)
+        if ($PSBoundParameters.ContainsKey('ExpectedBytes') -and
+            -not (Test-QwenSameConfigBytes ([IO.File]::ReadAllBytes($Path)) $ExpectedBytes)) {
+            throw 'Config changed during atomic update; external edit preserved.'
+        }
         if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, $backup) }
         else { [IO.File]::Move($temp, $Path) }
     } finally {
@@ -152,8 +193,10 @@ function Write-QwenConfigAtomically {
 }
 
 function Restore-QwenConfigSnapshot {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes)
-    Write-QwenConfigAtomically -Path $Path -Bytes $Bytes
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][byte[]]$Bytes, [byte[]]$ExpectedBytes)
+    if ($PSBoundParameters.ContainsKey('ExpectedBytes')) {
+        Write-QwenConfigAtomically -Path $Path -Bytes $Bytes -ExpectedBytes $ExpectedBytes
+    } else { Write-QwenConfigAtomically -Path $Path -Bytes $Bytes }
 }
 
 function Resolve-QwenPath {
@@ -431,6 +474,17 @@ function Get-QwenBackendNameForProcess {
         }
     }
     return 'внешний / не определён'
+}
+
+function Assert-QwenLaunchTokens {
+    param([System.Collections.IDictionary]$Config)
+    # Эти значения передаются без кавычек; каждый должен остаться одним аргументом.
+    foreach ($name in 'ModelAlias','FitMode','LoadMode','LazyMode') {
+        $value = $Config[$name]
+        if ($value -isnot [string] -or -not $value -or $value -match '^-|[\s"\p{Cc}]') {
+            throw "Missing or invalid server option: $name."
+        }
+    }
 }
 
 function Assert-QwenLocalLaunchEndpoint {

@@ -47,6 +47,8 @@ class V4MatrixTests(unittest.TestCase):
             payload = {"passed": True, "performance_comparable": True, "wall_seconds": 800.0,
                        "steps": [{"valid": True, "prompt_tokens": REFERENCE_PROMPT, "output_tokens": 192,
                                   "cache_tokens": 0, "prefill_tps": rates[0], "decode_tps": rates[1]}]}
+            if profile.mtp:
+                payload["mtp_evidence"] = {"verified": True, "draft_tokens": 100, "accepted_tokens": 60, "acceptance_rate": 0.6}
             results.append({"case": case_obj, "status": "PASS", "workload_result": payload,
                             "memory": {"memory_safe": True, "min_ram_gib": 6.0, "min_vram_mib": 600},
                             "log_evidence": {"no_reported_hard_error": True}})
@@ -132,7 +134,7 @@ class V4MatrixTests(unittest.TestCase):
                        "steps": [{"valid": True, "prompt_tokens": REFERENCE_PROMPT, "output_tokens": 192,
                                   "cache_tokens": 0, "prefill_tps": prefill, "decode_tps": decode}]}
             if profile.mtp:
-                payload["mtp_evidence"] = {"draft_tokens": 100, "accepted_tokens": 60, "acceptance_rate": 0.6}
+                payload["mtp_evidence"] = {"verified": True, "draft_tokens": 100, "accepted_tokens": 60, "acceptance_rate": 0.6}
             results.append({"case": case_obj, "status": "PASS", "workload_result": payload,
                             "memory": {"memory_safe": True, "min_ram_gib": 6.0, "min_vram_mib": 600},
                             "log_evidence": {"no_reported_hard_error": True}})
@@ -253,6 +255,8 @@ class V4CliTests(unittest.TestCase):
                        "steps": [{"valid": True, "prompt_tokens": REFERENCE_PROMPT,
                                   "output_tokens": 192, "cache_tokens": 0,
                                   "prefill_tps": prefill, "decode_tps": decode}]}
+            if profile.mtp:
+                payload["mtp_evidence"] = {"verified": True, "draft_tokens": 100, "accepted_tokens": 60, "acceptance_rate": 0.6}
             results.append({"case": case_obj, "status": status,
                             "error": "synthetic rejected case" if status != "PASS" else None,
                             "workload_result": payload,

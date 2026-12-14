@@ -8,6 +8,8 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
 
+. (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
+
 function Test-QwenTextSmokeMessage {
     param([Parameter(Mandatory)]$Message)
     if ($Message -is [array]) { return $false }
@@ -18,21 +20,6 @@ function Test-QwenTextSmokeMessage {
             ($toolCalls.Value -is [array] -and $toolCalls.Value.Count -eq 0)))
 }
 
-function Test-QwenSmokeToolArguments {
-    param($Raw)
-    # PS 5.1 разворачивает JSON-массив, а свойства PSObject ищутся без учёта регистра.
-    return ($Raw -is [string] -and
-        $Raw -cmatch '\A[ \t\r\n]*\{[ \t\r\n]*"value"[ \t\r\n]*:[ \t\r\n]*"ping"[ \t\r\n]*\}[ \t\r\n]*\z')
-}
-
-function Assert-QwenSmokeCompletion {
-    param($Result, [string]$Alias, [string]$Finish)
-    if ($null -eq $Result -or $Result -is [array] -or $Result.model -isnot [string] -or $Result.model -cne $Alias -or
-        $Result.choices -isnot [array] -or $Result.choices.Count -ne 1 -or $null -eq $Result.choices[0] -or $Result.choices[0] -is [array] -or
-        $Result.choices[0].finish_reason -isnot [string] -or $Result.choices[0].finish_reason -cne $Finish) {
-        throw 'Invalid completion model/choices/finish reason.'
-    }
-}
 if ($ContractSelfTest) {
     $cases = @(
         @{ Name = 'missing'; Message = [pscustomobject]@{ role = 'assistant'; content = 'QWEN4-ABLITERATED-OK' }; Expected = $true },
@@ -129,13 +116,5 @@ $body = @{
     stream = $false
 }
 $result = Invoke-QwenApi -Uri "$base/v1/chat/completions" -ApiKey $apiKey -Method POST -Body $body -TimeoutSec 600
-Assert-QwenSmokeCompletion -Result $result -Alias $alias -Finish 'tool_calls'
-$message = $result.choices[0].message
-if ($null -eq $message -or $message -is [array] -or $message.role -isnot [string] -or $message.role -cne 'assistant') { throw 'Missing assistant message.' }
-$calls = $message.tool_calls
-if ($calls -isnot [array] -or $calls.Count -ne 1 -or $null -eq $calls[0] -or $calls[0] -is [array] -or
-    $calls[0].type -isnot [string] -or $calls[0].type -cne 'function' -or
-    $null -eq $calls[0].function -or $calls[0].function -is [array] -or $calls[0].function.name -isnot [string] -or
-    $calls[0].function.name -cne 'qwen4_ping') { throw 'Tool smoke: required function not returned exactly once.' }
-if (-not (Test-QwenSmokeToolArguments -Raw $calls[0].function.arguments)) { throw 'Tool smoke: incorrect arguments.' }
+Assert-QwenPingSmokeReply -Result $result -Alias $alias
 Write-QwenConsoleLine 'Tool API smoke test PASS.'

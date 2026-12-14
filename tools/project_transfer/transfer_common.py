@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Iterable
@@ -218,6 +219,80 @@ def publish_new_file(temporary: Path, output: Path) -> None:
         temporary.unlink()
 
 
+
+def _walk_run_files(root: Path):
+    # Ошибка scandir, ссылка или junction делают архив непроверяемым, а не «частично успешным».
+    stack = [root]
+    while stack:
+        directory = stack.pop()
+        with os.scandir(directory) as scan:
+            entries = sorted(scan, key=lambda entry: (entry.name.casefold(), entry.name))
+        for entry in entries:
+            path = Path(entry.path)
+            relative = path.relative_to(root).as_posix()
+            if entry.is_symlink() or path.is_junction():
+                raise ValueError(f"Link in run output: {relative}")
+            if is_secret_path(relative):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(path)
+            elif entry.is_file(follow_symlinks=False):
+                yield path, relative
+            else:
+                raise ValueError(f"Unexpected run output entry: {relative}")
+
+
+def package_lab_run(root: Path, output: Path, project_root: Path) -> Path:
+    root = Path(root)
+    if root.is_symlink() or root.is_junction():
+        raise ValueError("Lab run directory is a link")
+    root = root.resolve(strict=True)
+    output = Path(output)
+    target = output.parent.resolve() / output.name
+    if target.is_relative_to(root):
+        raise ValueError("Bundle output must be outside run directory")
+    if os.path.lexists(target):
+        raise FileExistsError(target)
+    files = sorted(_walk_run_files(root), key=lambda item: (item[1].casefold(), item[1]))
+    if not files:
+        raise ValueError("Lab run has no exportable evidence files")
+    if len(files) > 50_000:
+        raise ValueError("Lab run exceeds ZIP member limit")
+    entries = []
+    total = 0
+    for path, relative in files:
+        if path.is_symlink() or path.is_junction() or not path.resolve(strict=True).is_relative_to(root):
+            raise ValueError(f"Run file moved outside its evidence folder: {relative}")
+        size = path.stat().st_size
+        total += size
+        if size > 128 * 1024 * 1024 or total > 1024 * 1024 * 1024:
+            raise ValueError(f"Lab run exceeds archive size limit: {relative}")
+        entries.append((path, f"{root.name}/{relative}", size, sha256_file(path)))
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".lab-bundle-", suffix=".zip", dir=target.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for path, member, _, _ in entries:
+                archive.write(path, arcname=member)
+        verify_zip(temporary, [member for _, member, _, _ in entries], allow_run_files=True,
+                   forbidden_values=known_secret_values(project_root))
+        with zipfile.ZipFile(temporary, "r") as archive:
+            for _, member, size, expected_hash in entries:
+                if archive.getinfo(member).file_size != size:
+                    raise ValueError(f"Evidence size changed during packaging: {member}")
+                with archive.open(member) as handle:
+                    if hashlib.file_digest(handle, "sha256").hexdigest() != expected_hash:
+                        raise ValueError(f"Evidence changed during packaging: {member}")
+        if {rel for _, rel in _walk_run_files(root)} != {rel for _, rel in files}:
+            raise ValueError("Lab run evidence list changed during packaging")
+        publish_new_file(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -341,7 +416,7 @@ def verify_zip(path: Path, expected_names: list[str], *, allow_run_files: bool =
             rel = PurePosixPath(name)
             if rel.is_absolute() or ".." in rel.parts or "\\" in name:
                 raise ValueError(f"Unsafe ZIP member: {name!r}")
-            if (is_secret_path(rel) or (not allow_run_files and
+            if (any(part.casefold()=='.git' for part in rel.parts) or is_secret_path(rel) or (not allow_run_files and
                     (is_generated_path(rel) or is_embedded_python_payload(rel) or is_environment_path(rel)
                      or (is_runtime_data_path(rel) and not is_runtime_placeholder(rel))))):
                 raise ValueError(f"Blocked ZIP member: {name!r}")

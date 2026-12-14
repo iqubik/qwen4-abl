@@ -1,11 +1,12 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 . (Join-Path $root 'core\server_profile.ps1')
+. (Join-Path $root 'core\backend_preflight.ps1')
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root 'testing\acceptance\matrix\run-qwen4-matrix.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors) { throw ($errors -join '; ') }
-foreach ($name in @('Measure-MatrixReply','Confirm-MatrixLaunchProfile','Get-QwenSlotBusy','Test-MatrixNeedles','Test-MatrixFallbackAllowed','Open-MatrixReservation','Get-MatrixQualityGateStatus','Test-MatrixMemorySample')) {
+foreach ($name in @('Measure-MatrixReply','Confirm-MatrixLaunchProfile','Get-QwenSlotBusy','Test-MatrixNeedles','Test-MatrixFallbackAllowed','Open-MatrixReservation','Get-MatrixQualityGateStatus','Test-MatrixMemorySample','Test-MatrixMemoryEvidence','Invoke-QwenToolSmoke','Assert-MatrixCanIgnorePriorQ4Request','Save-MatrixJson','Get-MatrixMemoryStatus','ConvertFrom-MatrixPhysicalMemory')) {
     $def = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $def) { throw "Missing $name" }
     . ([scriptblock]::Create($def.Extent.Text))
@@ -16,6 +17,38 @@ function Assert-Throws([scriptblock]$Action,[string]$Expected) {
         throw
     }
     throw "Expected rejection: $Expected"
+}
+
+# Подставляем исходные строки; тесту не нужны реальный GPU, CIM или сервер.
+& {
+    Set-StrictMode -Version Latest
+    $line = 'Mock, 1024, 600, 350, 32.5'
+    $gpu = ConvertFrom-QwenGpuTelemetry @($line)
+    if ($gpu.FreeMiB -ne 350 -or $gpu.Utilization -ne 32.5) { throw 'Valid GPU sample rejected' }
+    if ($null -ne (ConvertFrom-QwenGpuTelemetry @($line,'Other, 1024, 1000, 24, 90'))) { throw 'Ambiguous GPU accepted' }
+    foreach ($bad in 'Mock, 0, 0, 0, 0','Mock, 128, 30, 351, 0','Mock, 1024, -1, 351, 0',
+        'Mock, 1024, 300, N/A, 0','Mock, 1024, 300, , 0','Mock, 1024, 300, NaN, 0') {
+        if ($null -ne (ConvertFrom-QwenGpuTelemetry @($bad))) { throw "Bad GPU reading accepted: $bad" }
+    }
+    $unknown = ConvertFrom-QwenGpuTelemetry @('Mock, 1024, N/A, 500, N/A')
+    if ($null -ne $unknown.UsedMiB -or $null -ne $unknown.Utilization -or $unknown.FreeMiB -ne 500) { throw 'Unknown sensor became zero' }
+    foreach ($invalid in $null,-1,33MB) {
+        if ($null -ne (ConvertFrom-MatrixPhysicalMemory ([pscustomobject]@{TotalVisibleMemorySize=32MB; FreePhysicalMemory=$invalid}))) { throw 'Bad RAM reading accepted' }
+    }
+    $cim = [pscustomobject]@{TotalVisibleMemorySize=32MB; FreePhysicalMemory=3MB-1}
+    $r = [pscustomobject]@{FreeRAM_GB=(ConvertFrom-MatrixPhysicalMemory $cim).FreeGiB; GPU_Free_MiB=350}
+    if ((Get-MatrixMemoryStatus $r) -ne 'SKIPPED_UNSAFE_MEMORY') { throw 'RAM rounded up before admission' }
+    $cim.FreePhysicalMemory = 3MB
+    $r.FreeRAM_GB = (ConvertFrom-MatrixPhysicalMemory $cim).FreeGiB
+    if (-not (Test-MatrixMemorySample $r)) { throw 'Exact RAM and VRAM floor rejected' }
+    $stats = [pscustomobject]@{RequiredSamplesComplete=$true; MinFreeRAM_GB=3; MinGPUFree_MiB=350}
+    if (-not (Test-MatrixMemoryEvidence $stats)) { throw 'Safe smoke blocked' }
+    $stats.MinGPUFree_MiB=349
+    if (Test-MatrixMemoryEvidence $stats) { throw 'Smoke allowed after low VRAM' }
+    $stats.MinGPUFree_MiB=350; $stats.RequiredSamplesComplete=$false
+    if (Test-MatrixMemoryEvidence $stats) { throw 'Smoke allowed after telemetry gap' }
+    $r.GPU_Free_MiB = $null
+    if ((Get-MatrixMemoryStatus $r) -ne 'UNVERIFIED') { throw 'Missing sensor reported as measured low memory' }
 }
 
 if ((Get-MatrixQualityGateStatus ([pscustomobject]@{Status='PASS';QualityStatus='PASS';MemorySafe=$false})) -ne 'UNVERIFIED_QUALITY_MEMORY') { throw 'Unsafe quality case passed' }
@@ -79,6 +112,54 @@ function Start-QwenMatrixProfile($Case) {
     }
 }
 try {
+    New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+    $singleton = Join-Path $runDir 'singleton.json'
+    Save-MatrixJson -Path $singleton -Value @([pscustomobject]@{ ID = 'only' })
+    if (-not (Get-Content -LiteralPath $singleton -Raw).TrimStart().StartsWith('[')) {
+        throw 'A one-row matrix result must remain a JSON array.'
+    }
+
+    $script:priorTicket = 'stopped'
+    function Get-QwenManagedStartTicket {
+        if ($script:priorTicket -eq 'unknown') { throw 'unverified listener' }
+        $script:priorTicket
+    }
+    Assert-MatrixCanIgnorePriorQ4Request -Paths @{} -Port 18082
+    foreach ($script:priorTicket in @('12:34:18082','unknown')) {
+        Assert-Throws { Assert-MatrixCanIgnorePriorQ4Request -Paths @{} -Port 18082 } 'not proven stopped'
+    }
+
+    & {
+        $config = @{Port=18082}; $apiUri='http://127.0.0.1:18082/v1'; $apiKey=''; $alias='local'
+        $script:smokeOwner = 777
+        $script:smokeRequests = 0
+        function Assert-QwenListenerOwner {
+            param($Port,$ExpectedId)
+            if ($Port -ne 18082 -or $ExpectedId -ne $script:smokeOwner) { throw 'listener changed' }
+        }
+        function Invoke-QwenApi { $script:smokeRequests++; $script:smokeResponse }
+        $goodSmoke = '{"model":"local","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"qwen4_ping","arguments":"{\"value\":\"ping\"}"}}]}}]}'
+        $script:smokeResponse = $goodSmoke | ConvertFrom-Json
+        if ((Invoke-QwenToolSmoke -CaseDir $runDir -ExpectedId 777) -ne 'PASS') { throw 'valid MTP tool smoke failed' }
+        foreach ($raw in @(
+            $goodSmoke.Replace('"model":"local"','"model":"wrong"'),
+            $goodSmoke.Replace('"finish_reason":"tool_calls"','"finish_reason":"length"'),
+            $goodSmoke.Replace('"role":"assistant"','"role":"user"'),
+            $goodSmoke.Replace('"type":"function"','"type":"unexpected"'),
+            $goodSmoke.Replace('"arguments":"{\"value\":\"ping\"}"','"arguments":{"value":"ping"}')
+        )) {
+            $script:smokeResponse = $raw | ConvertFrom-Json
+            if ((Invoke-QwenToolSmoke -CaseDir $runDir -ExpectedId 777) -ne 'FAIL_PROTOCOL') { throw 'a malformed tool smoke passed' }
+        }
+        $script:smokeResponse = $goodSmoke | ConvertFrom-Json
+        $script:smokeResponse.choices[0].message.tool_calls += $script:smokeResponse.choices[0].message.tool_calls[0]
+        if ((Invoke-QwenToolSmoke -CaseDir $runDir -ExpectedId 777) -ne 'FAIL_PROTOCOL') { throw 'multiple tool calls passed' }
+        $before = $script:smokeRequests
+        $script:smokeOwner = 888
+        if ((Invoke-QwenToolSmoke -CaseDir $runDir -ExpectedId 777) -ne 'ERROR' -or
+                $script:smokeRequests -ne $before -or -not $script:FatalStop) { throw 'changed owner was not refused' }
+    }
+
     $reserve = Open-MatrixReservation (Join-Path $runDir 'state')
     try {
         Assert-Throws { Open-MatrixReservation (Join-Path $runDir 'state') } 'Cannot reserve'

@@ -76,6 +76,38 @@ function Invoke-QwenNativeProcess {
     }
 }
 
+function ConvertFrom-QwenGpuTelemetry {
+    param([string[]]$Lines)
+    # Legacy-скрипты не привязывают процесс к конкретной карте. При нескольких
+    # устройствах первая строка nvidia-smi не доказывает запас памяти у backend.
+    $rows = @($Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($rows.Count -ne 1) { return $null }
+    $fields = $rows[0].Split(',')
+    if ($fields.Count -ne 5 -or [string]::IsNullOrWhiteSpace($fields[0])) { return $null }
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $integer = [Globalization.NumberStyles]::None
+    $total = 0L; $free = 0L; $used = 0L; $util = 0.0
+    if (-not [long]::TryParse($fields[1].Trim(), $integer, $culture, [ref]$total) -or $total -le 0 -or
+        -not [long]::TryParse($fields[3].Trim(), $integer, $culture, [ref]$free) -or $free -gt $total) { return $null }
+    # Драйвер может резервировать память: равенства used + free == total не требуем.
+    if ($fields[2].Trim() -in @('', 'N/A', '[Not Supported]')) { $used = $null }
+    elseif (-not [long]::TryParse($fields[2].Trim(), $integer, $culture, [ref]$used) -or $used -gt $total) { return $null }
+    if (-not [double]::TryParse($fields[4].Trim(), [Globalization.NumberStyles]::AllowDecimalPoint, $culture, [ref]$util) -or
+        [double]::IsNaN($util) -or $util -lt 0 -or $util -gt 100) { $util = $null }
+    return [pscustomobject]@{ Name=$fields[0].Trim(); TotalMiB=$total; UsedMiB=$used; FreeMiB=$free; Utilization=$util }
+}
+
+function Get-QwenGpuTelemetry {
+    # Тайм-аут датчика обязателен: он вызывается внутри циклов контроля запроса.
+    try {
+        $exe = (Get-Command nvidia-smi.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $probe = Invoke-QwenNativeProcess -Executable $exe -TimeoutSeconds 5 -Arguments @(
+            '--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu', '--format=csv,noheader,nounits')
+        if ($probe.ExitCode -eq 0) { return ConvertFrom-QwenGpuTelemetry -Lines ($probe.StdOut -split '\r?\n') }
+    } catch { return $null }
+    return $null
+}
+
 function Test-QwenBackendOption {
     param([string]$HelpText, [string]$Option)
     # --fit-target не подтверждает наличие --fit, как и --threads-batch не заменяет --threads.
@@ -158,4 +190,32 @@ function Get-QwenSwitchWrapperTimeoutSeconds {
     return ($StartupTimeoutSeconds + 2 * $DiagnosticTimeoutSeconds +
         $ReadinessPollDelaySeconds + 3 * $ReadinessApiTimeoutSeconds +
         $InferenceTimeoutSeconds + $stopBudget + $SafetyMarginSeconds)
+}
+
+function Test-QwenSmokeToolArguments {
+    param($Raw)
+    # PS 5.1 разворачивает JSON-массив, а свойства PSObject ищутся без учёта регистра.
+    return ($Raw -is [string] -and
+        $Raw -cmatch '\A[ \t\r\n]*\{[ \t\r\n]*"value"[ \t\r\n]*:[ \t\r\n]*"ping"[ \t\r\n]*\}[ \t\r\n]*\z')
+}
+
+function Assert-QwenSmokeCompletion {
+    param($Result, [string]$Alias, [string]$Finish)
+    if ($null -eq $Result -or $Result -is [array] -or $Result.model -isnot [string] -or $Result.model -cne $Alias -or
+        $Result.choices -isnot [array] -or $Result.choices.Count -ne 1 -or $null -eq $Result.choices[0] -or $Result.choices[0] -is [array] -or
+        $Result.choices[0].finish_reason -isnot [string] -or $Result.choices[0].finish_reason -cne $Finish) {
+        throw 'Invalid completion model/choices/finish reason.'
+    }
+}
+function Assert-QwenPingSmokeReply {
+    param($Result, [string]$Alias)
+    Assert-QwenSmokeCompletion -Result $Result -Alias $Alias -Finish 'tool_calls'
+    $message = $Result.choices[0].message
+    if ($null -eq $message -or $message -is [array] -or $message.role -isnot [string] -or $message.role -cne 'assistant') { throw 'Missing assistant message.' }
+    $calls = $message.tool_calls
+    if ($calls -isnot [array] -or $calls.Count -ne 1 -or $null -eq $calls[0] -or $calls[0] -is [array] -or
+        $calls[0].type -isnot [string] -or $calls[0].type -cne 'function' -or
+        $null -eq $calls[0].function -or $calls[0].function -is [array] -or $calls[0].function.name -isnot [string] -or
+        $calls[0].function.name -cne 'qwen4_ping') { throw 'Tool smoke: required function not returned exactly once.' }
+    if (-not (Test-QwenSmokeToolArguments -Raw $calls[0].function.arguments)) { throw 'Tool smoke: incorrect arguments.' }
 }

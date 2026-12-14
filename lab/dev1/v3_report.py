@@ -5,12 +5,30 @@ from v3_core import *
 from v3_planner import estimate
 
 
+def valid_memory_evidence(m):
+    if (not isinstance(m,dict) or m.get('memory_safe') is not True or m.get('hard_error') or m.get('stop_code')
+            or m.get('telemetry_status','HEALTHY') not in ('HEALTHY','DEGRADED')
+            or not all(number(m.get(k)) and m[k]>=0 for k in ('min_ram_gib','min_vram_mib'))):
+        return False
+    # В старых отчётах нет счётчиков фазы. Частичный новый формат не считаем старым.
+    fields=('inference_memory_samples','inference_samples','active_samples','samples')
+    if 'inference_telemetry_complete' in m or any(k in m for k in fields[:2]):
+        return (m.get('inference_telemetry_complete') is True and all(type(m.get(k)) is int for k in fields)
+                and 0<m['inference_memory_samples']<=m['inference_samples']<=m['active_samples']<=m['samples'])
+    return True
+
+
 def good(r):
     p=r.get('workload_result') or {}; m=r.get('memory') or {}; log=r.get('log_evidence') or {}
-    return (r.get('status')=='PASS' and p.get('passed') is True and m.get('memory_safe') is True and not m.get('hard_error')
-            and number(m.get('min_ram_gib')) and number(m.get('min_vram_mib'))
+    return (r.get('status')=='PASS' and p.get('passed') is True and valid_memory_evidence(m)
             and log.get('no_reported_hard_error') is True and bool(p.get('steps')) and all(s.get('valid') is True for s in p['steps'])
             and number(p.get('wall_seconds')) and p['wall_seconds']>0)
+
+
+def valid_mtp_evidence(mtp):
+    return (isinstance(mtp,dict) and mtp.get('verified') is True and
+            type(mtp.get('draft_tokens')) is int and type(mtp.get('accepted_tokens')) is int and
+            0<mtp['accepted_tokens']<=mtp['draft_tokens'])
 
 
 def screen_report(p,results):
@@ -18,10 +36,12 @@ def screen_report(p,results):
     for r in results:
         c=r['case']; payload=r.get('workload_result') or {}
         if c['workload']!='cold' or not good(r) or not payload.get('performance_comparable'): continue
+        prof=Profile(**c['profile'])
+        if prof.mtp and not valid_mtp_evidence(payload.get('mtp_evidence')): continue
         s=payload['steps'][0]
         if s['prompt_tokens']!=REFERENCE_PROMPT or s['output_tokens']!=192 or s['cache_tokens']!=0: continue
         if not all(number(s.get(k)) and s[k]>0 for k in ('prefill_tps','decode_tps')): continue
-        prof=Profile(**c['profile']); seen.add(prof.key)
+        seen.add(prof.key)
         data.append({'id':c['id'],'profile':prof.as_dict(),'profile_key':prof.key,'prefill':s['prefill_tps'],'decode':s['decode_tps'],'evidence':'v3 verified cold request','wall_seconds':payload['wall_seconds']})
     for h in p.get('evidence',{}).get('anchors',[]):
         if h['profile_key'] not in seen and not h.get('reasons'):
@@ -37,38 +57,101 @@ def screen_report(p,results):
             'note':'Single-run estimated ranking only, not a measured agent performance or production approval.'}
 
 
+def exact_score(score_record, total):
+    return (isinstance(score_record,dict) and score_record.get('passed') is True and
+            score_record.get('finish_reason')=='stop' and score_record.get('valid_json',True) is True and
+            not score_record.get('missing') and not score_record.get('extra') and type(score_record.get('total')) is int and
+            type(score_record.get('correct')) is int and score_record['correct']==score_record['total']==total)
+
+
+def pair_evidence_error(case_obj,payload):
+    # Проверяем исходные счётчики. Summary-флаг не подменяет замер.
+    steps=payload['steps']; workload=case_obj['workload']; quality=payload.get('quality')
+    if not all(number(step.get('wall_seconds')) and step['wall_seconds']>0 for step in steps):
+        return 'missing request wall times'
+    if abs(sum(step['wall_seconds'] for step in steps)-payload['wall_seconds'])>1e-6:
+        return 'request wall times do not match workload total'
+    first=steps[0]
+    if (type(first.get('prompt_tokens')) is not int or abs(first['prompt_tokens']-case_obj['target'])>128 or
+            type(first.get('cache_tokens')) is not int or first['cache_tokens']!=0 or first.get('cache_policy','cold')!='cold'):
+        return 'initial prompt calibration or cold-cache proof'
+    if workload=='warm':
+        if len(steps)!=4 or not isinstance(quality,list) or len(quality)!=4 or not all(
+                exact_score(row,n) for row,n in zip(quality,(3,2,2,3))):
+            return 'exact four-turn warm proof missing'
+        if any(step.get('finish_reason')!='stop' for step in steps):
+            return 'warm reply did not stop normally'
+        if payload.get('cache_reuse_90pct') is not True or any(
+                type(step.get('common_prefix_tokens')) is not int or step['common_prefix_tokens']<=100000 or
+                type(step.get('cache_tokens')) is not int or type(step.get('prompt_tokens')) is not int or
+                not 0<=step['cache_tokens']<=step['prompt_tokens'] or
+                10*step['cache_tokens']<9*step['common_prefix_tokens'] for step in steps[1:]):
+            return 'warm cache counter proof missing'
+    elif workload=='quality':
+        if len(steps)!=1 or steps[0].get('finish_reason')!='stop' or not exact_score(quality,10):
+            return 'exact ten-answer quality proof missing'
+    elif workload=='tools':
+        if not isinstance(quality,dict): return 'complete tool repair proof missing'
+        q=quality; hidden=q.get('hidden'); public=q.get('public')
+        if not isinstance(hidden,dict) or not isinstance(public,dict): return 'complete tool repair proof missing'
+        if (not 2<=len(steps)<=8 or steps[-1].get('finish_reason')!='stop' or
+                any(step.get('finish_reason')!='tool_calls' for step in steps[:-1]) or
+                not all(q.get(key) is True for key in ('passed','final_json','completed_with_stop','tested_final_revision')) or
+                ('repair_passed' in q and q['repair_passed'] is not True) or
+                hidden.get('total')!=1000 or hidden.get('passed')!=1000 or
+                public.get('total')!=5 or public.get('passed')!=5):
+            return 'complete tool repair proof missing'
+    return None
+
+
 def paired_report(p,results):
-    base=Profile(**p['evidence']['baseline']); candidate=Profile(**p['evidence']['candidate']); byid={r['case']['id']:r for r in results}
-    groups={}; blockers=[]; pairs=[]
+    base=Profile(**p['evidence']['baseline']); candidate=Profile(**p['evidence']['candidate'])
+    registered={case_obj['id']:case_obj for case_obj in p['cases']}
+    byid={}; groups={}; blockers=[]; pairs=[]; order=[]
+    for result in results:
+        case_obj=result.get('case') or {}; cid=case_obj.get('id')
+        if cid not in registered or case_obj!=registered[cid] or cid in byid:
+            blockers.append('unexpected, duplicate or mismatched result: '+str(cid))
+            continue
+        byid[cid]=result
+    holdout={c['seed'] for c in p['cases'] if c['seed']!=281}
     for c in p['cases']:
         key=(c['workload'],c['seed']); role='A' if Profile(**c['profile'])==base else 'B' if Profile(**c['profile'])==candidate else None
+        order.append((role,c['seed'],c['repeat'],c['workload']))
         if role is None: blockers.append('unexpected profile '+c['id']); continue
         if role in groups.setdefault(key,{}): blockers.append('duplicate paired case '+c['id']); continue
         groups[key][role]=byid.get(c['id'])
+    if len(holdout)!=1:
+        blockers.append('expected one independent holdout seed')
+    else:
+        seed=next(iter(holdout))
+        expected=[(role,s,repeat,w) for role,s,repeat in [('A',281,0),('B',281,0),('B',seed,1),('A',seed,1)]
+                  for w in ('warm','quality','tools')]
+        if order!=expected: blockers.append('plan does not use matched ABBA order')
+    used_corpora={}
     for (workload,seed),pair in sorted(groups.items()):
         a,b=pair.get('A'),pair.get('B'); label=f'{workload}/{seed}'
         if not a or not b: blockers.append(label+': missing paired results'); continue
         if not good(a) or not good(b): blockers.append(label+': reference or candidate failed quality/evidence/memory'); continue
         x,y=a['workload_result'],b['workload_result']
         if not x.get('corpus_sha256') or x['corpus_sha256']!=y.get('corpus_sha256'): blockers.append(label+': corpus mismatch'); continue
+        used=used_corpora.setdefault(workload,set())
+        if x['corpus_sha256'] in used:
+            blockers.append(label+': holdout reuses a previous corpus'); continue
+        used.add(x['corpus_sha256'])
         # First request must be identical across profiles (subsequent tool path may vary as part of measured task).
         sx,sy=x['steps'][0],y['steps'][0]
-        if any(sx.get(k) is None or sx.get(k)!=sy.get(k) for k in ('request_sha256','template_sha256','token_ids_sha256','prompt_tokens')):
+        if (any(not isinstance(sx.get(k),str) or not sx[k] or sx[k]!=sy.get(k)
+                for k in ('request_sha256','template_sha256','token_ids_sha256')) or
+                sx.get('prompt_tokens')!=sy.get('prompt_tokens')):
             blockers.append(label+': first request mismatch'); continue
-        if workload=='warm':
-            if len(x['steps'])!=4 or len(y['steps'])!=4: blockers.append(label+': warm step count'); continue
-            if x.get('cache_reuse_90pct') is not True or y.get('cache_reuse_90pct') is not True: blockers.append(label+': reference or candidate cache coverage below 90% of previous input prefix')
-        if workload=='tools':
-            for k,v in (('A',x),('B',y)):
-                q=v.get('quality') or {}; hidden=q.get('hidden') or {}; public=q.get('public') or {}
-                if q.get('passed') is not True or hidden.get('total')!=1000 or hidden.get('passed')!=1000 or public.get('total')!=5 or public.get('passed')!=5 or q.get('tested_final_revision') is not True:
-                    blockers.append(label+': '+k+' tool repair proof missing')
-        if workload in ('warm','quality'):
-            for k,v in (('A',x),('B',y)):
-                q=v.get('quality'); scores=q if isinstance(q,list) else [q]
-                if not scores or not all(isinstance(s,dict) and s.get('passed') is True and s.get('correct')==s.get('total') and s.get('total',0)>0 for s in scores): blockers.append(label+': '+k+' exact quality proof missing')
+        insufficiencies=[f'{label}: {role} {reason}' for role,r in (('A',a),('B',b))
+                         if (reason:=pair_evidence_error(r['case'],r['workload_result'])) is not None]
+        if insufficiencies:
+            blockers.extend(insufficiencies)
+            continue
         for k,r in (('A',a),('B',b)):
-            if Profile(**r['case']['profile']).mtp and not r['workload_result'].get('mtp_evidence',{}).get('verified'):
+            if Profile(**r['case']['profile']).mtp and not valid_mtp_evidence(r['workload_result'].get('mtp_evidence')):
                 blockers.append(label+': '+k+' MTP actual draft/acceptance evidence missing')
         ma,mb=a['memory'],b['memory']
         ram=mb.get('min_ram_gib'); ram0=ma.get('min_ram_gib'); vr=mb.get('min_vram_mib'); vr0=ma.get('min_vram_mib')

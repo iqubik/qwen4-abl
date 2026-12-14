@@ -28,8 +28,8 @@ def _raise_walk_error(error):
 def _evidence_paths(source):
     for directory, dirs, files in os.walk(source, onerror=_raise_walk_error, followlinks=False):
         root=Path(directory)
-        dirs[:] = sorted(dirs, key=str.casefold)
-        for name in dirs + sorted(files, key=str.casefold):
+        dirs[:] = sorted((name for name in dirs if name.casefold() != '.git'), key=str.casefold)
+        for name in dirs + sorted((name for name in files if name.casefold() != '.git'), key=str.casefold):
             yield root / name
 
 
@@ -61,8 +61,8 @@ def create_evidence_zip(source: Path, output: Path, project_root: Path) -> dict:
         if size > 128*1024*1024 or total > 1024*1024*1024 or len(entries) >= 49000:
             raise ValueError(f"Evidence source exceeds export limits: {relative}")
         entries.append((path, relative.as_posix(), size))
-    if not entries:
-        raise ValueError("Evidence source contains no safe files")
+    if not any(size and PurePosixPath(name).name.casefold() != '.gitkeep' for _,name,size in entries):
+        raise ValueError("Evidence source contains no non-empty evidence files")
 
     manifest = {
         "schema": "qwen4-evidence-bundle-v1",

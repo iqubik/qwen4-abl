@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
 cd /d "%~dp0" || exit /b 1
 chcp 65001 >nul
 

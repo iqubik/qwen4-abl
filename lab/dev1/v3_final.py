@@ -3,7 +3,7 @@ Phase 1: near-capacity warm conversation + short complete tool loop per profile.
 Phase 2: one matched long-context tool pair for the winner and original reference.
 """
 from __future__ import annotations
-import os, tempfile, zipfile
+import os
 from pathlib import Path
 from v3_core import *
 from v3_planner import import_v2
@@ -44,9 +44,13 @@ def final_plan(imported, mtp_depth=1):
                 'note':'No v2 synthetic performance request is repeated. Fresh Q8 control is on a different corpus and workload.'})
 
 
-def first_equal(a,b):
+def first_request_equal(a,b):
     x,y=a['steps'][0],b['steps'][0]
-    return bool(a.get('corpus_sha256')) and a['corpus_sha256']==b.get('corpus_sha256') and all(x.get(k) is not None and x[k]==y.get(k) for k in ('request_sha256','template_sha256','token_ids_sha256','prompt_tokens'))
+    return all(x.get(k) is not None and x[k]==y.get(k) for k in ('request_sha256','template_sha256','token_ids_sha256','prompt_tokens'))
+
+
+def first_equal(a,b):
+    return bool(a.get('corpus_sha256')) and a['corpus_sha256']==b.get('corpus_sha256') and first_request_equal(a,b)
 
 
 def tools_ok(r):
@@ -116,18 +120,25 @@ def quality_details(r):
 
 
 def final_screen_report(p,results):
-    byid=_results_by_id(p,results); rows=[]; base_warm=None
+    byid=_results_by_id(p,results); rows=[]; base_warm=None; base_probe=None
     profiles=p['evidence']['profiles']
     # Контроль проверяем первым: порядок ключей меняется при сохранении JSON.
     for role in ('reference', *sorted(set(profiles)-{'reference'})):
         profile=profiles[role]
         w=byid.get(role+'-near-warm'); t=byid.get(role+'-tools-smoke'); reasons=[]
+        if any(r and r['case']['profile']!=profile for r in (w,t)):
+            raise ValueError(f'final screen profile does not match planned cases: {role}')
         if not warm_ok(w): reasons.append('near-capacity exact quality/cache/1536 decode/evidence gate')
         if not tools_ok(t): reasons.append('short complete tool/code repair gate')
         if not reasons:
             wp=w['workload_result']; tp=t['workload_result']; margin=margins([w,t]); steps=wp['steps']
-            if role=='reference': base_warm=wp
-            elif base_warm is None or not first_equal(base_warm,wp): reasons.append('reference corpus/template mismatch or invalid control')
+            if role=='reference':
+                base_warm=wp; base_probe=tp
+            else:
+                if base_warm is None or not first_equal(base_warm,wp):
+                    reasons.append('reference corpus/template mismatch or invalid control')
+                if base_probe is None or not first_request_equal(base_probe,tp):
+                    reasons.append('short tool probe first request differs from the reference')
             if margin is None: reasons.append('sampled memory margins absent')
             if not reasons:
                 rows.append({'role':role,'profile':profile,'eligible':True,'reasons':[],
@@ -251,27 +262,8 @@ def final_status(folder):
 
 
 def bundle_final(root,out):
-    root=Path(root); out=Path(out); out.parent.mkdir(parents=True,exist_ok=True)
-    if out.exists(): raise FileExistsError(out)
-    if out.resolve().is_relative_to(root.resolve()): raise ValueError('bundle must be outside run')
-    from transfer_common import is_secret_path, known_secret_values, verify_zip
-    expected=[]
-    fd,tmp=tempfile.mkstemp(prefix='.final-',suffix='.zip',dir=out.parent); os.close(fd)
-    try:
-        with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-            for f in sorted(root.rglob('*')):
-                if f.is_symlink(): raise ValueError('symlink in run output')
-                if f.is_file():
-                    relative=f.relative_to(root).as_posix()
-                    if is_secret_path(relative): continue
-                    name=root.name+'/'+relative
-                    z.write(f,name); expected.append(name)
-        verify_zip(Path(tmp),expected,allow_run_files=True,
-                   forbidden_values=known_secret_values(Path(__file__).resolve().parents[2]))
-        os.replace(tmp,out)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
-    return out
+    from transfer_common import package_lab_run
+    return package_lab_run(Path(root),Path(out),Path(__file__).resolve().parents[2])
 
 
 def run_final(p,host,root,*,resume=False,retry_failed=False,timeout=3600,allow_non_windows=False):
@@ -287,6 +279,19 @@ def _run_final(p,host,root,*,resume=False,retry_failed=False,timeout=3600,allow_
     if root.exists():
         if not resume: raise FileExistsError('final run exists; use --resume after inspecting state')
         if read_json(root/'final-plan.json')!=p: raise ValueError('final plan/source changed; use original archive and options')
+        prior=read_json(root/'final-state.json')
+        if prior.get('status')=='FINISHED':
+            raise FileExistsError('final run is already finished; use final-audit or final-bundle')
+        if prior.get('status') not in ('STOPPED','RUNNING') or prior.get('plan_sha256')!=p['plan_sha256']:
+            raise ValueError('final checkpoint does not match the saved plan')
+        if prior.get('phase')=='confirm':
+            screen_state=read_json(root/'screen'/'state.json')
+            if screen_state.get('status')!='FINISHED':
+                raise ValueError('confirm checkpoint requires finished screen evidence')
+            sp,_,_,sr=read_run(root/'screen')
+            if sp!=p: raise ValueError('screen plan does not match final checkpoint')
+            from v3_runner import verify_resume_checkpoint
+            verify_resume_checkpoint(sp,screen_state,sr)
     else:
         if resume: raise FileNotFoundError(root)
         root.mkdir(parents=True); atomic_json(root/'final-plan.json',p)
@@ -308,4 +313,4 @@ def _run_final(p,host,root,*,resume=False,retry_failed=False,timeout=3600,allow_
         atomic_json(root/'final-report.json',result); (root/'final-report.md').write_text(markdown_final(result),encoding='utf-8')
         state['status']='FINISHED'; state['phase']='done'; state['decision']=result['status']; checkpoint(); return result
     except BaseException as exc:
-        state['status']='STOPPED'; state['error']=str(exc); checkpoint(); raise
+        state['status']='STOPPED'; state['error']='MANUAL_STOP' if isinstance(exc,KeyboardInterrupt) else str(exc); checkpoint(); raise

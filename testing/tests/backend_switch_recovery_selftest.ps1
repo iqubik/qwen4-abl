@@ -2,10 +2,10 @@
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 . (Join-Path $projectRoot 'management\server\switch-qwen-backend.ps1') -BackendId upstream -ConfirmRunningRestart
 $script:RealStartQwenSwitchTarget = (Get-Command Start-QwenSwitchTarget).ScriptBlock
-$script:FixtureRoot = Join-Path $projectRoot 'tmp\tests\backend-switch-recovery'
+$script:FixtureRoot = Join-Path $projectRoot ('tmp\tests\backend-switch-recovery-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $script:FixtureRoot | Out-Null
 $script:ConfigPath = Join-Path $script:FixtureRoot 'qwen4.psd1'
-[IO.File]::WriteAllText($script:ConfigPath, '@{ ActiveBackend = "lmstudio" }', (New-Object Text.UTF8Encoding($true)))
+
 foreach ($backend in @('lmstudio','upstream')) {
     $dir = Join-Path $script:FixtureRoot $backend
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -23,6 +23,7 @@ function New-SwitchFakeProcess {
 }
 function Reset-SwitchState {
     param([string]$Active='lmstudio',[bool]$Running=$true,[string[]]$Failures=@(),[bool]$PortBusy=$false)
+    Set-Content -LiteralPath $script:ConfigPath -Value @('@{', ('    ActiveBackend = "' + $Active + '"'), '}') -Encoding UTF8
     $script:SwitchState = [pscustomobject]@{
         Active=$Active; Running=$Running; LiveBackend=$(if($Running){$Active}else{''})
         Process=$(if($Running){New-SwitchFakeProcess -Id 9101 -Backend $Active}else{$null})
@@ -32,6 +33,7 @@ function Reset-SwitchState {
     Remove-Item -LiteralPath $script:SwitchState.ChildPidPath -Force -ErrorAction SilentlyContinue
 }
 function Has-SwitchFailure { param([string]$Name) return $script:SwitchState.Failures -contains $Name }
+function Get-QwenConfigPath { $script:ConfigPath }
 function Get-QwenConfig {
     param([ValidateSet('lmstudio','upstream')][string]$BackendId='')
     $id=if($BackendId){$BackendId}else{$script:SwitchState.Active}
@@ -41,7 +43,11 @@ function Get-QwenConfig {
         BackendId=$id; BackendName=$(if($id -eq 'lmstudio'){'LM Studio'}else{'Upstream llama.cpp'})
         BackendDirectory=(Join-Path $script:FixtureRoot $id); CudaVendorDirectory=(Join-Path $script:FixtureRoot $id)
         ModelDirectory=(Join-Path $script:FixtureRoot $id); Shard1='model-00001-of-00002.gguf'; Shard2='model-00002-of-00002.gguf'
-        Port=18082; ContextSize=131072; ModelAlias='qwen4-test'; Host='127.0.0.1'; StartupTimeoutSeconds=2
+        Port=18082; ContextSize=131072; ModelAlias='qwen4-test'; Host='127.0.0.1'
+        StartupTimeoutSeconds=$(if (Has-SwitchFailure 'bad-timeout') { 0 } else { 2 })
+        FitMode=$(if (Has-SwitchFailure 'bad-fit') { 'invalid mode' } else { 'on' }); LoadMode='mmap'; LazyMode='on'; VerboseLogging=$false; MtpDraftNMax=1
+        UseApiKey=$false
+        BatchSize=1024; UBatchSize=512; Threads=6; CacheTypeK='q8_0'; CacheTypeV='q8_0'
     }
 }
 function Get-QwenPaths {
@@ -62,24 +68,27 @@ function Get-QwenLifecycleTarget {
 }
 function Get-QwenProcessById { param([int]$ProcessId) return [pscustomobject]@{ CommandLine='llama-server.exe --port 18082 --ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --batch-size 1024 --ubatch-size 512 --threads 6 --fit-target 1024 --flash-attn on ' + $(if (-not (Has-SwitchFailure 'no-mtp')) { '--spec-type draft-mtp --spec-draft-n-max 1' }) } }
 function Invoke-QwenSwitchPreflight {
-    param([string]$TargetBackend,[bool]$EnableMtp)
+    param([string]$TargetBackend,[bool]$EnableMtp,[int]$ThreadsBatch)
     $script:SwitchState.PreflightCalls++
     if (Has-SwitchFailure 'preflight') { throw 'injected preflight failure' }
+    if (Has-SwitchFailure 'edit-during-preflight') { Add-Content -LiteralPath $script:ConfigPath -Value '# manual preflight edit' -Encoding UTF8 }
     if (Has-SwitchFailure 'exit-during-preflight') { $script:SwitchState.Running=$false }
 }
 function Test-QwenPortListening { param([int]$Port) return $script:SwitchState.PortBusy }
 function Get-QwenListenerOwner { param([int]$Port) return $script:SwitchState.Process.Id }
-function Set-QwenActiveBackend {
-    param([string]$BackendId)
+function Set-QwenActiveBackendInFile {
+    param([string]$Path,[string]$BackendId,[byte[]]$ExpectedBytes)
     $script:SwitchState.ConfigSetCalls++
     if ((Has-SwitchFailure 'config-before-write') -and $BackendId -eq 'upstream') { throw 'injected config write failure' }
+    [IO.File]::WriteAllBytes($Path,(Get-QwenBackendSelectorBytes -Bytes $ExpectedBytes -BackendId $BackendId))
     $script:SwitchState.Active=$BackendId
     if ((Has-SwitchFailure 'config-after-write') -and $BackendId -eq 'upstream') { throw 'injected post-write failure' }
 }
 function Restore-QwenConfigSnapshot {
-    param([string]$Path,[byte[]]$Bytes)
+    param([string]$Path,[byte[]]$Bytes,[byte[]]$ExpectedBytes)
     $script:SwitchState.RestoreCalls++
     if (Has-SwitchFailure 'config-restore') { throw 'injected config restore failure' }
+    [IO.File]::WriteAllBytes($Path,$Bytes)
     $script:SwitchState.Active='lmstudio'
 }
 function Stop-QwenLifecycleTarget {
@@ -112,6 +121,10 @@ function Start-QwenSwitchTarget {
         $err.Data['QwenChildExitUnconfirmed'] = $true
         throw $err
     }
+    if ($script:SwitchState.Active -eq 'upstream' -and (Has-SwitchFailure 'external-edit')) {
+        Add-Content -LiteralPath $script:ConfigPath -Value '# external change' -Encoding UTF8
+        throw 'injected startup failure with external configuration edit'
+    }
     if ($script:SwitchState.Active -eq 'upstream' -and (Has-SwitchFailure 'target-start')) { throw 'injected target start failure' }
     if ($script:SwitchState.Active -eq 'lmstudio' -and (Has-SwitchFailure 'server-restore')) { throw 'injected previous server start failure' }
     if ($script:SwitchState.Active -eq 'upstream' -and (Has-SwitchFailure 'target-ready')) {
@@ -128,6 +141,7 @@ function Start-QwenSwitchTarget {
 }
 function Confirm-QwenSwitchServerReady {
     param($Config,$Paths,[int]$Port,[int]$Context)
+    if (Has-SwitchFailure 'edit-before-ready') { Add-Content -LiteralPath $script:ConfigPath -Value '# manual edit while starting' -Encoding UTF8 }
     return ($script:SwitchState.Running -and $script:SwitchState.LiveBackend -eq $Config.BackendId -and
         -not ($Config.BackendId -eq 'lmstudio' -and (Has-SwitchFailure 'old-not-ready')))
 }
@@ -148,9 +162,24 @@ try {
     try { Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart; throw 'Missing projector accepted' }
     catch { if ($_.Exception.Message -notmatch 'vision projector not found') { throw } }
     Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.ConfigSetCalls -eq 0) 'Missing projector disrupted server'
+    # Между подтверждением в меню и стартом дочернего процесса сервер мог измениться.
+    Reset-SwitchState
+    $hotTicket=Get-QwenManagedStartTicket -Paths (Get-QwenPaths (Get-QwenConfig)) -Port 18082
+    foreach ($change in 'appeared','replaced','reused-pid','disappeared') {
+        Reset-SwitchState -Running:($change -ne 'disappeared')
+        $ticket=if ($change -eq 'appeared') { 'stopped' } else { $hotTicket }
+        if ($change -eq 'replaced') { $script:SwitchState.Process.Id++ }
+        if ($change -eq 'reused-pid') { $script:SwitchState.Process.StartTime=$script:SwitchState.Process.StartTime.AddSeconds(1) }
+        $message=''
+        try { Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart -MenuSwitchTicket $ticket }
+        catch { $message=$_.Exception.Message }
+        Assert-SwitchTest ($message -match 'changed after menu confirmation' -and
+            $script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.ConfigSetCalls -eq 0 -and
+            $script:SwitchState.StartCalls.Count -eq 0) "Stale switch ticket accepted: $change"
+    }
     # Successful switch preserves supported live overrides, including MTP.
     Reset-SwitchState
-    Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart
+    Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart -MenuSwitchTicket $hotTicket
     Assert-SwitchTest ($script:SwitchState.Active -eq 'upstream' -and $script:SwitchState.Running) 'Successful switch did not leave upstream ready.'
     $successful=$script:SwitchState.StartCalls[0].Parameters
     foreach($key in @('ContextSize','Port','BatchSize','UBatchSize','Threads','FitTarget','CacheTypeK','CacheTypeV','FlashAttention','EnableMtp','MtpDraftNMax')) {
@@ -167,6 +196,40 @@ try {
 
     $null=Invoke-SwitchExpectFailure 'changed after menu confirmation' @('exit-during-preflight')
     Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.ConfigSetCalls -eq 0 -and $script:SwitchState.StartCalls.Count -eq 0) 'A rejected switch restarted a vanished process.'
+
+    $null=Invoke-SwitchExpectFailure 'invalid server option: FitMode' @('bad-fit')
+    Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.ConfigSetCalls -eq 0) 'Invalid launch token caused an unnecessary stop.'
+    foreach ($value in @('Qwen 4','-alias','q"uen',("q"+[char]1+"wen"))) {
+        $badConfig=Get-QwenConfig
+        $badConfig.FitMode='on'; $badConfig.ModelAlias=$value
+        $rejected=$false
+        try { Assert-QwenLaunchTokens -Config $badConfig } catch { $rejected=$_.Exception.Message -like '*ModelAlias*' }
+        Assert-SwitchTest $rejected 'Malformed model alias accepted.'
+    }
+    foreach ($block in @(@('<#','#>'),@('Nested = @{','}'))) {
+        Reset-SwitchState
+        Set-Content -LiteralPath $script:ConfigPath -Value @('@{',$block[0]," ActiveBackend = 'lmstudio'",$block[1],'}') -Encoding UTF8
+        $message=''
+        try { Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart } catch { $message=$_.Exception.Message }
+        Assert-SwitchTest ($message -like '*top-level*' -and $script:SwitchState.StopCalls -eq 0 -and
+            $script:SwitchState.ConfigSetCalls -eq 0) 'A commented or nested selector was treated as active.'
+    }
+    $null=Invoke-SwitchExpectFailure 'startup timeout' @('bad-timeout')
+    Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.Running) 'Bad startup timeout stopped the previous server.'
+    $null=Invoke-SwitchExpectFailure 'changed after backend switch preflight' @('edit-during-preflight')
+    Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.ConfigSetCalls -eq 0) 'Concurrent preflight edit was ignored.'
+    $null=Invoke-SwitchExpectFailure 'Configuration changed before backend switch completion' @('edit-before-ready')
+    Assert-SwitchTest ($script:SwitchState.RestoreCalls -eq 0 -and $script:SwitchState.StartCalls.Count -eq 1 -and
+        [IO.File]::ReadAllText($script:ConfigPath).Contains('# manual edit while starting')) 'Replaced external edit after startup.'
+    $message=Invoke-SwitchExpectFailure 'external version was preserved' @('external-edit')
+    Assert-SwitchTest ($script:SwitchState.RestoreCalls -eq 0 -and $script:SwitchState.StartCalls.Count -eq 1) 'External edit was overwritten or server restarted using unverified configuration.'
+    Assert-SwitchTest ([IO.File]::ReadAllText($script:ConfigPath).Contains('# external change')) 'External configuration edit was not preserved.'
+
+    Reset-SwitchState -Running:$false
+    $single = @('@{', "    ActiveBackend = 'lmstudio' # user note", '}')
+    Set-Content -LiteralPath $script:ConfigPath -Value $single -Encoding UTF8
+    Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart
+    Assert-SwitchTest ([IO.File]::ReadAllText($script:ConfigPath).Contains("'upstream' # user note")) 'A valid selector with inline comment was not preserved.'
 
     # Failed config write after old-server stop restores the original server.
     $null=Invoke-SwitchExpectFailure 'injected config write failure' @('config-before-write')
@@ -196,7 +259,7 @@ try {
 
     # A server that was stopped stays stopped; selecting the active backend does not restart.
     Reset-SwitchState -Running:$false
-    Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart
+    Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart -MenuSwitchTicket stopped
     Assert-SwitchTest ($script:SwitchState.Active -eq 'upstream' -and -not $script:SwitchState.Running -and $script:SwitchState.StartCalls.Count -eq 0) 'Stopped server was started by backend selection.'
     Reset-SwitchState
     Invoke-QwenBackendSwitch -TargetBackendId lmstudio -ConfirmRunningRestart

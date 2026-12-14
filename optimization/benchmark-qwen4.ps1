@@ -152,19 +152,11 @@ function Get-QwenTelemetry {
         } catch {}
     }
 
-    try {
-        $gpuLines = @(& nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu --format=csv,noheader,nounits 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $gpuLines.Count -gt 0) {
-            $parts = ([string]$gpuLines[0]).Split(',')
-            if ($parts.Count -ge 5) {
-                $gpuName = $parts[0].Trim()
-                $gpuTotal = $parts[1].Trim()
-                $gpuUsed = $parts[2].Trim()
-                $gpuFree = $parts[3].Trim()
-                $gpuUtil = $parts[4].Trim()
-            }
-        }
-    } catch {}
+    $gpu = Get-QwenGpuTelemetry
+    if ($null -ne $gpu) {
+        $gpuName = $gpu.Name; $gpuTotal = $gpu.TotalMiB; $gpuUsed = $gpu.UsedMiB
+        $gpuFree = $gpu.FreeMiB; $gpuUtil = $gpu.Utilization
+    }
 
     [pscustomobject]@{
         Timestamp = $now

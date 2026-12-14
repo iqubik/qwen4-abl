@@ -41,9 +41,11 @@ class DiffCaptureError(RuntimeError):
 def run_git(root: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "-c", "core.quotepath=false", *args]
     env = {k: v for k, v in os.environ.items() if k.upper() not in {
-        'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'
+        'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS',
+        'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX',
+        'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_DIFF_OPTS',
     }}
-    result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
     if check and result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise DiffCaptureError(f"Git command failed ({result.returncode}): {' '.join(command)}\n{detail}")
@@ -126,7 +128,18 @@ def tracked_review_paths(root: Path, head: str) -> list[str]:
     # Separate rename endpoints before filtering so a rename cannot reintroduce
     # either excluded side through an otherwise safe path.
     changed = run_git(root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", head, "--"]).stdout
-    return [p for raw in changed.split(b"\0") if raw and not excluded_path(p := decode_path(raw))]
+    names = [decode_path(raw) for raw in changed.split(b"\0") if raw]
+    by_name = {path: not excluded_path(path) for path in names}
+    result = []
+    for path in names:
+        ancestors = [parent.as_posix() for parent in PurePosixPath(path).parents
+                     if parent.as_posix() in by_name]
+        # Git pathspec для бывшего файла захватывает и новых потомков.
+        if any(by_name[parent] != by_name[path] for parent in ancestors):
+            raise DiffCaptureError("File/directory transition crosses the review export filter; split the changes before exporting.")
+        if by_name[path] and not ancestors:
+            result.append(path)
+    return result
 
 
 def make_status_text(rows: list[dict[str, str]]) -> str:
@@ -158,7 +171,7 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
     status_raw = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
     rows = parse_status_z(status_raw)
     paths = tracked_review_paths(root, head)
-    patch_args = ["diff", *PATCH_FORMAT, "--binary", "--full-index", "--find-renames", head]
+    patch_args = ["diff", *PATCH_FORMAT, "--unified=3", "--binary", "--full-index", "--find-renames", head]
     tracked = review_git_diff(root, patch_args, paths)
     patch_parts = [tracked]
     tracked_patch_digest = hashlib.sha256(tracked).hexdigest()
@@ -188,7 +201,7 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
         untracked_paths.append(relative)
         untracked_digests[relative] = sha256_file(path)
         result = run_git(root, [
-            "diff", "--no-index", *PATCH_FORMAT, "--binary", "--full-index", "--", "/dev/null", relative
+            "diff", "--no-index", *PATCH_FORMAT, "--unified=3", "--binary", "--full-index", "--", "/dev/null", relative
         ], check=False)
         if result.returncode not in (0, 1):
             detail = result.stderr.decode("utf-8", errors="replace").strip()
@@ -219,21 +232,6 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
     # This is a path-only inventory, not a second source export. FILE- is intentional.
     # The walker prunes runtime/log/artifact trees instead of reading their contents.
     tree_text = "".join(tree_inventory_lines(root, set(), label="Qwen4 worktree tree"))
-
-    # Refuse to publish a mixed snapshot if Git-visible content changed while capture ran.
-    status_after = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
-    paths_after = tracked_review_paths(root, head)
-    tracked_after = review_git_diff(root, patch_args, paths_after)
-    if (status_after != status_raw or paths_after != paths or
-            hashlib.sha256(tracked_after).hexdigest() != tracked_patch_digest):
-        raise DiffCaptureError("Git-visible worktree changed during capture; previous diff.zip was left untouched. Run capture again.")
-    for relative, expected_digest in untracked_digests.items():
-        current = root.joinpath(*PurePosixPath(relative).parts)
-        if not current.is_file() or current.is_symlink() or sha256_file(current) != expected_digest:
-            raise DiffCaptureError(f"Untracked file changed during capture: {relative}; previous diff.zip was left untouched.")
-    tree_after = "".join(tree_inventory_lines(root, set(), label="Qwen4 worktree tree"))
-    if tree_after != tree_text:
-        raise DiffCaptureError("Project path tree changed during capture; previous diff.zip was left untouched. Run capture again.")
 
     readme = """Qwen4 Local Lab — worktree diff bundle\n\n""" \
         + f"Created: {stamp}\nHEAD: {head}\nBranch: {branch}\n" \
@@ -276,6 +274,21 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
             for name, data in files.items():
                 archive.writestr(name, data)
         verify_zip(temporary, expected, forbidden_values=known_secret_values(root))
+        # Refuse to publish a mixed snapshot if Git-visible content changed while capture ran.
+        status_after = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
+        paths_after = tracked_review_paths(root, head)
+        tracked_after = review_git_diff(root, patch_args, paths_after)
+        if (parse_status_z(status_after) != rows or paths_after != paths or
+                hashlib.sha256(tracked_after).hexdigest() != tracked_patch_digest):
+            raise DiffCaptureError("Git-visible worktree changed during capture; previous diff.zip was left untouched. Run capture again.")
+        for relative, expected_digest in untracked_digests.items():
+            current = root.joinpath(*PurePosixPath(relative).parts)
+            if not current.is_file() or current.is_symlink() or sha256_file(current) != expected_digest:
+                raise DiffCaptureError(f"Untracked file changed during capture: {relative}; previous diff.zip was left untouched.")
+        tree_after = "".join(tree_inventory_lines(root, set(), label="Qwen4 worktree tree"))
+        if tree_after != tree_text:
+            raise DiffCaptureError("Project path tree changed during capture; previous diff.zip was left untouched. Run capture again.")
+
         if (run_git(root, ["rev-parse", "HEAD"]).stdout.strip() != head.encode("ascii") or
                 run_git(root, ["branch", "--show-current"], check=False).stdout != branch_result.stdout):
             raise DiffCaptureError("HEAD or branch changed during capture; previous diff.zip was left untouched.")

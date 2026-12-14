@@ -143,6 +143,7 @@ class Workloads:
     def smoke(self):
         # Compare actual usage against tokenization. A fixed BOS offset of at most one is allowed;
         # every subsequent request must still match exactly, including tool templates.
+        self.guard()
         msg=user('Reply with OK.'); tok=self.client.tokenize(msg)
         self.client.erase(); response=self.client.chat(chat_body(msg,8,cache=False),self.folder/'smoke')
         p=response['usage'].get('prompt_tokens')

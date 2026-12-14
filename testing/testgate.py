@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
+import threading
+import time
 import re
 import stat
 import subprocess
@@ -204,6 +207,13 @@ def _say(line: str, ansi: bool, *, end: str = "\n") -> None:
     print(_styled(line, ansi), end=end, flush=True)
 
 
+class ChildOutputTimeout(TimeoutError):
+    pass
+
+
+_CHILD_OUTPUT_GRACE_SECONDS = 2.0
+
+
 def _run_step(label: str, command: list[str], env: dict[str, str],
               step_log: Path, combined_log: Path, *, ansi: bool = False) -> int:
     print(flush=True)
@@ -217,7 +227,6 @@ def _run_step(label: str, command: list[str], env: dict[str, str],
             process = subprocess.Popen(
                 command, cwd=ROOT, env=child_env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 text=True, encoding="utf-8",
                 errors="replace", bufsize=1,
             )
@@ -230,13 +239,76 @@ def _run_step(label: str, command: list[str], env: dict[str, str],
             combined.write("\nEXIT_CODE=127\n")
             return 127
         assert process.stdout is not None
-        with process.stdout:
-            for raw in process.stdout:
-                line = _SGR.sub("", raw)
-                _say(line, ansi, end="")
+        # Ctrl+C доставляется главному потоку: не блокируем его на readline.
+        lines = queue.Queue(maxsize=256)
+        stop_reader = threading.Event()
+        def offer(item):
+            while not stop_reader.is_set():
+                try:
+                    lines.put(item,timeout=.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def read_output():
+            try:
+                with process.stdout:
+                    for raw in process.stdout:
+                        if not offer(raw): break
+            except Exception as exc:
+                offer(exc)
+            finally:
+                offer(None)
+
+        def drain(deadline=None):
+            exit_at = None
+            while deadline is None or time.monotonic() < deadline:
+                if process.poll() is not None:
+                    exit_at = exit_at or time.monotonic()
+                    if time.monotonic() - exit_at > _CHILD_OUTPUT_GRACE_SECONDS:
+                        raise ChildOutputTimeout("child exited without closing its output")
+                try:
+                    row = lines.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                if row is None:
+                    return
+                if isinstance(row, Exception):
+                    raise row
+                line = _SGR.sub("", row)
                 own.write(line)
                 combined.write(line)
-        code = process.wait()
+                if deadline is None:
+                    _say(line, ansi, end="")
+        try:
+            threading.Thread(target=read_output, daemon=True).start()
+            drain()
+            code = process.wait()
+        except BaseException as exc:
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            deadline = time.monotonic() + (3 if interrupted else 0)
+            if interrupted:
+                try:
+                    drain(deadline)
+                except (OSError, ValueError, KeyboardInterrupt):
+                    pass
+            try:
+                code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try: code = process.wait(timeout=2)
+                except subprocess.TimeoutExpired: code = None
+            for handle in (own, combined):
+                handle.write(f"\nABORTED: {type(exc).__name__}; child exit={code!r}\n")
+            if isinstance(exc,ChildOutputTimeout):
+                code=124
+            elif interrupted:
+                code=130
+            else:
+                raise
+        finally:
+            stop_reader.set()
         own.write(f"\nEXIT_CODE={code}\n")
         combined.write(f"\nEXIT_CODE={code}\n")
     _say(f"[{ 'PASS' if code == 0 else 'FAIL' }] {label}: exit {code}", ansi)
@@ -258,6 +330,56 @@ def _finish(status: int, run_dir: Path, python_log: Path,
         _say(f"[TESTGATE TIMINGS] {timings_json.resolve()}", ansi)
     return status
 
+
+
+def validate_python_receipt(path: Path) -> None:
+    receipt = json.loads(path.read_text(encoding="utf-8-sig"))
+    categories = {"unit", "integration", "entrypoint"}
+    if not isinstance(receipt, dict) or receipt.get("schema") != "qwen4-test-timings-v1":
+        raise ValueError("unexpected Python test receipt schema")
+    tests, fixtures = receipt.get("tests"), receipt.get("fixture_outcomes")
+    count = receipt.get("tests_run")
+    if type(count) is not int or count < 1 or not isinstance(tests, list) or len(tests) != count:
+        raise ValueError("Python test receipt is empty or internally inconsistent")
+    if not isinstance(fixtures, list) or not isinstance(receipt.get("categories"), dict):
+        raise ValueError("Python receipt is missing category or fixture outcomes")
+    keys = {"PASS":"pass", "SKIP":"skip", "XFAIL":"xfail"}
+    seen = set()
+    observed = {category:{key:0 for key in ("tests","pass","skip","xfail","fail","error","unexpected_success")}
+                for category in categories}
+    for rows, fixture in ((tests, False), (fixtures, True)):
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("Python receipt contains an invalid outcome")
+            category, status, name = (row.get(k) for k in ("category","status","test"))
+            if not isinstance(category,str) or category not in categories or not isinstance(status,str) or status not in keys:
+                raise ValueError("Python receipt contains an unknown or failing outcome")
+            if not isinstance(name,str) or not name.strip() or (not fixture and name in seen):
+                raise ValueError("Python receipt contains an empty or duplicate test ID")
+            if fixture and status != "SKIP":
+                raise ValueError("fixture receipt contains an invalid successful outcome")
+            if not fixture:
+                observed[category]["tests"] += 1
+                seen.add(name)
+            observed[category][keys[status]] += 1
+    manifest = receipt["categories"]
+    if set(manifest) != categories:
+        raise ValueError("Python receipt categories do not match the test contract")
+    for category, expected in observed.items():
+        actual = manifest[category]
+        if (not expected["pass"] or not isinstance(actual,dict) or
+                any(type(actual.get(key)) is not int or actual[key] != value for key,value in expected.items())):
+            raise ValueError(f"Python receipt does not verify category: {category}")
+
+
+def validate_menu_receipt(path: Path) -> None:
+    pattern = r"^Entries: (\d+); PowerShell AST checks: (\d+); failures: (\d+)\s*$"
+    summaries = re.findall(pattern, path.read_text(encoding="utf-8-sig"), re.M)
+    if len(summaries) != 1:
+        raise ValueError("PowerShell self-test produced no unique summary")
+    entries, checked, failures = map(int,summaries[0])
+    if not 0 < checked <= entries or failures:
+        raise ValueError("PowerShell self-test reported incomplete or failed checks")
 
 def main() -> int:
     ansi = _enable_ansi()
@@ -307,12 +429,31 @@ def main() -> int:
             powershell_log.write_text("NOT RUN: Embedded Python preflight failed.\n", encoding="utf-8")
             return _finish(3, run_dir, python_log, powershell_log, combined_log, timings_json, ansi=ansi)
 
+    fixture_template = temp_dir / "empty-git-template"
+    fixture_template.mkdir()
+    child_env = dict(env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                     GIT_TERMINAL_PROMPT="0", GIT_TEMPLATE_DIR=str(fixture_template))
+    # Временные Git-фикстуры не читают подпись, исключения и hooks пользователя;
+    # идентичность настоящего checkout считаем с его правилами игнорирования.
     before = _source_snapshot(ROOT, env)
     with combined_log.open("a", encoding="utf-8") as handle:
         handle.write(f"SOURCE_START: {json.dumps(before, sort_keys=True)}\n")
     python_command = [sys.executable, "-B", str(ROOT / "testing" / "run_tests.py")]
     py_rc = _run_step("Embedded Python offline/unit/integration tests", python_command,
-                      env, python_log, combined_log, ansi=ansi)
+                      child_env, python_log, combined_log, ansi=ansi)
+    def require_receipt(label, validator, artifact):
+        try:
+            validator(artifact)
+            return 0
+        except (OSError,ValueError) as exc:
+            message=f"[FAIL] {label} evidence: {exc}"
+            _say(message,ansi)
+            with combined_log.open("a",encoding="utf-8") as handle:
+                handle.write(message+"\n")
+            return 5
+
+    if py_rc==0:
+        py_rc=require_receipt("Python",validate_python_receipt,timings_json)
     if py_rc != 0:
         ps_rc = None
         powershell_log.write_text("SKIPPED: Python test suite failed; PowerShell self-test not started.\n", encoding="utf-8")
@@ -321,7 +462,9 @@ def main() -> int:
         ps_command = [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                       "-File", str(ROOT / "management" / "qwen4-menu.ps1"), "-SelfTest"]
         ps_rc = _run_step("PowerShell menu self-test", ps_command,
-                          env, powershell_log, combined_log, ansi=ansi)
+                          child_env, powershell_log, combined_log, ansi=ansi)
+        if ps_rc==0:
+            ps_rc=require_receipt("PowerShell",validate_menu_receipt,powershell_log)
     else:
         ps_rc = None
         powershell_log.write_text("SKIPPED: PowerShell menu self-test is Windows-only.\n", encoding="utf-8")

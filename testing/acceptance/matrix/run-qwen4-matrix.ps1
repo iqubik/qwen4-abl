@@ -63,7 +63,7 @@ function Write-MatrixLog {
 
 function Save-MatrixJson {
     param([string]$Path, $Value)
-    $Value | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath $Path -Encoding UTF8
+    ConvertTo-Json -InputObject $Value -Depth 40 | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
 function Enable-QwenSystemAwake {
@@ -224,6 +224,18 @@ function Test-PreviousOptimizerRunning {
     } catch { return $false }
 }
 
+function Assert-MatrixCanIgnorePriorQ4Request {
+    param($Paths, [int]$Port)
+    # Старый отчёт не доказывает активность. Игнорировать его можно лишь
+    # если этот экземпляр действительно остановлен и порт свободен.
+    $stopped = $false
+    try { $stopped = (Get-QwenManagedStartTicket -Paths $Paths -Port $Port) -ceq 'stopped' }
+    catch {}
+    if (-not $stopped) {
+        throw 'The previous Q4 experiment reports a possibly active request, and the server is not proven stopped. No restart.'
+    }
+}
+
 function Wait-ForCurrentExperiment {
     $deadline = (Get-Date).AddHours(6)
     $announced = $false
@@ -264,6 +276,7 @@ function Wait-ForCurrentExperiment {
         Where-Object { $_.Name -like '*-optimize-q4_0-q4_0-128k' } |
         Sort-Object LastWriteTime -Descending)
     $latestOldRunIncomplete = $false
+    $priorQ4RequestUnknown = $false
     if ($oldRuns.Count -gt 0) {
         $completionPath = Join-Path $oldRuns[0].FullName 'completion.json'
         $summaryPath = Join-Path $oldRuns[0].FullName 'summary.json'
@@ -272,15 +285,18 @@ function Wait-ForCurrentExperiment {
             try {
                 $record = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
                 if ([string]$record.RollbackStatus -eq 'SKIPPED_POSSIBLY_ACTIVE_REQUEST') {
-                    throw 'The previous Q4 experiment reports a possibly active request. Matrix runner refuses to restart the server; inspect its logs/slots first.'
+                    $priorQ4RequestUnknown = $true
                 }
-            } catch {
-                if ($_.Exception.Message -like 'The previous Q4 experiment reports*') { throw }
-            }
+            } catch {}
         }
         if (-not (Test-Path -LiteralPath $completionPath) -and -not (Test-Path -LiteralPath $summaryPath)) {
             $latestOldRunIncomplete = $true
         }
+    }
+
+    if ($priorQ4RequestUnknown) {
+        Assert-MatrixCanIgnorePriorQ4Request -Paths $paths -Port ([int]$config.Port)
+        Write-MatrixLog 'Previous Q4 request outcome is unknown, but its server is stopped and the port is free.' 'WARN'
     }
 
     $priorMatrixCandidates = @(Get-ChildItem -LiteralPath $benchRoot -Directory -ErrorAction SilentlyContinue |
@@ -301,6 +317,9 @@ function Wait-ForCurrentExperiment {
     }
     $priorMatrixRuns = $priorMatrixList.ToArray()
     $managed = Get-QwenManagedServer
+    if ($managed) {
+        Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $managed.PID
+    }
     if ($priorMatrixRuns.Count -gt 0 -and $managed) {
         $priorMatrixBusy = Get-QwenSlotBusy
         if ($priorMatrixBusy -eq $true) {
@@ -359,8 +378,8 @@ function Add-CaseTelemetry {
     $gpuName = $null; $gpuTotal = $null; $gpuUsed = $null; $gpuFree = $null; $gpuUtil = $null
     try {
         $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-        $totalRam = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
-        $freeRam = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+        $physical = ConvertFrom-MatrixPhysicalMemory $os
+        if ($null -ne $physical) { $totalRam = $physical.TotalGiB; $freeRam = $physical.FreeGiB }
     } catch {}
     try {
         $mem = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
@@ -383,17 +402,11 @@ function Add-CaseTelemetry {
             $privateMemory = [math]::Round($proc.PrivateMemorySize64 / 1GB, 2)
         } catch {}
     }
-    try {
-        $gpuLine = @(& nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $gpuLine.Count -gt 0) {
-            $parts = ([string]$gpuLine[0]).Split(',')
-            if ($parts.Count -ge 5) {
-                $gpuName = $parts[0].Trim(); $gpuTotal = [int]$parts[1].Trim()
-                $gpuUsed = [int]$parts[2].Trim(); $gpuFree = [int]$parts[3].Trim()
-                $gpuUtil = [int]($parts[4].Trim() -replace '[^0-9]', '')
-            }
-        }
-    } catch {}
+    $gpu = Get-QwenGpuTelemetry
+    if ($null -ne $gpu) {
+        $gpuName = $gpu.Name; $gpuTotal = $gpu.TotalMiB; $gpuUsed = $gpu.UsedMiB
+        $gpuFree = $gpu.FreeMiB; $gpuUtil = $gpu.Utilization
+    }
     $row = [pscustomobject]@{
         Timestamp = (Get-Date).ToString('o'); CaseId = $script:CurrentCase.Id; Stage = $Stage
         ContextSize = $script:CurrentCase.ContextSize; CacheTypeK = $script:CurrentCase.K; CacheTypeV = $script:CurrentCase.V
@@ -413,16 +426,41 @@ function Add-CaseTelemetry {
     return $row
 }
 
+function ConvertFrom-MatrixPhysicalMemory {
+    param($Sample)
+    # CIM отдаёт KiB. Не округляем перед порогом: 3 GiB минус 1 KiB не проходят.
+    $total = 0L; $free = 0L
+    if ($null -eq $Sample -or -not [long]::TryParse([string]$Sample.TotalVisibleMemorySize, [ref]$total) -or $total -le 0 -or
+        -not [long]::TryParse([string]$Sample.FreePhysicalMemory, [ref]$free) -or $free -lt 0 -or $free -gt $total) { return $null }
+    return [pscustomobject]@{ TotalGiB=$total/1MB; FreeGiB=$free/1MB }
+}
+
+function Get-MatrixMemoryStatus {
+    param($Sample)
+    if ($null -eq $Sample -or $null -eq $Sample.FreeRAM_GB -or $null -eq $Sample.GPU_Free_MiB) {
+        return 'UNVERIFIED'
+    }
+    if ($Sample.FreeRAM_GB -lt 3.0 -or $Sample.GPU_Free_MiB -lt 350) { return 'SKIPPED_UNSAFE_MEMORY' }
+    return 'READY'
+}
+
 function Test-MatrixMemorySample {
     param($Sample)
-    return ($null -ne $Sample -and $null -ne $Sample.FreeRAM_GB -and $null -ne $Sample.GPU_Free_MiB -and
-            [double]$Sample.FreeRAM_GB -ge 3.0 -and [double]$Sample.GPU_Free_MiB -ge 350)
+    return (Get-MatrixMemoryStatus $Sample) -eq 'READY'
+}
+
+function Test-MatrixMemoryEvidence {
+    param($Stats)
+    if (-not $Stats -or -not $Stats.RequiredSamplesComplete) { return $false }
+    return Test-MatrixMemorySample ([pscustomobject]@{
+        FreeRAM_GB = $Stats.MinFreeRAM_GB; GPU_Free_MiB = $Stats.MinGPUFree_MiB
+    })
 }
 
 function Get-CaseTelemetryStats {
     $rows = $script:TelemetryRows.ToArray()
     $required = @($rows | Where-Object { $_.Stage -in @('before-inference','inference','after-inference') })
-    $complete = @($required | Where-Object { -not (Test-MatrixMemorySample $_) }).Count -eq 0
+    $complete = @($required | Where-Object { (Get-MatrixMemoryStatus $_) -eq 'UNVERIFIED' }).Count -eq 0
     foreach ($stage in @('before-inference','inference','after-inference')) {
         if (-not @($required | Where-Object { $_.Stage -eq $stage }).Count) { $complete = $false }
     }
@@ -735,7 +773,7 @@ function Invoke-QwenMatrixRequest {
 }
 
 function Invoke-QwenToolSmoke {
-    param([string]$CaseDir)
+    param([string]$CaseDir, [int]$ExpectedId)
     $tool = @{
         type = 'function'
         function = @{
@@ -759,30 +797,23 @@ function Invoke-QwenToolSmoke {
         chat_template_kwargs = @{ enable_thinking = $false; reasoning_effort = 'off' }
     }
     try {
+        Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $ExpectedId
         $result = Invoke-QwenApi -Uri "$apiUri/chat/completions" -ApiKey $apiKey -Method POST -Body $body -TimeoutSec 300
         Save-MatrixJson -Path (Join-Path $CaseDir 'mtp-tool-smoke-response.json') -Value $result
-        $message = $result.choices[0].message
-        $calls = @()
-        if ($message -and $message.PSObject.Properties.Name -contains 'tool_calls') { $calls = @($message.tool_calls) }
-        $matched = $null
-        foreach ($call in $calls) {
-            if ([string]$call.function.name -eq 'qwen4_ping') { $matched = $call; break }
+        try { Assert-QwenPingSmokeReply -Result $result -Alias $alias }
+        catch {
+            Set-Content -LiteralPath (Join-Path $CaseDir 'mtp-tool-smoke.txt') -Value ('FAIL: ' + $_.Exception.Message) -Encoding UTF8
+            return 'FAIL_PROTOCOL'
         }
-        if (-not $matched) {
-            Set-Content -LiteralPath (Join-Path $CaseDir 'mtp-tool-smoke.txt') -Value 'FAIL: no qwen4_ping tool call returned.' -Encoding UTF8
-            return 'FAIL_NO_EXPECTED_TOOL_CALL'
-        }
-        $arguments = $matched.function.arguments
-        if ($arguments -is [string]) { $arguments = $arguments | ConvertFrom-Json }
-        if ([string]$arguments.value -eq 'ping') {
-            Set-Content -LiteralPath (Join-Path $CaseDir 'mtp-tool-smoke.txt') -Value 'PASS: qwen4_ping(value=ping).' -Encoding UTF8
-            return 'PASS'
-        }
-        Set-Content -LiteralPath (Join-Path $CaseDir 'mtp-tool-smoke.txt') -Value ("FAIL: unexpected tool arguments: " + ($matched.function.arguments | Out-String)) -Encoding UTF8
-        return 'FAIL_WRONG_TOOL_ARGUMENTS'
+        Set-Content -LiteralPath (Join-Path $CaseDir 'mtp-tool-smoke.txt') -Value 'PASS: qwen4_ping(value=ping).' -Encoding UTF8
+        return 'PASS'
     } catch {
         Set-Content -LiteralPath (Join-Path $CaseDir 'mtp-tool-smoke.txt') -Value ("ERROR: " + $_.Exception.Message) -Encoding UTF8
-        $busy = Get-QwenSlotBusy
+        $busy = $null
+        try {
+            Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $ExpectedId
+            $busy = Get-QwenSlotBusy
+        } catch {}
         if ($busy -eq $true -or $null -eq $busy) {
             $script:FatalStop = $true
             $script:FatalReason = 'MTP tool-call smoke failed and the backend did not prove the slot idle; matrix stopped without restarting the server.'
@@ -814,10 +845,7 @@ function New-ResultRow {
         $q4DecodeDelta = [math]::Round((($DecodeTps / [double]$script:Q4Baseline.DecodeTokensPerSec) - 1) * 100, 2)
         $q4Score = [math]::Round([math]::Sqrt(($PrefillTps / [double]$script:Q4Baseline.PrefillTokensPerSec) * ($DecodeTps / [double]$script:Q4Baseline.DecodeTokensPerSec)), 4)
     }
-    $memorySafe = $false
-    if ($Stats -and $Stats.RequiredSamplesComplete -and $null -ne $Stats.MinFreeRAM_GB -and $null -ne $Stats.MinGPUFree_MiB) {
-        $memorySafe = ([double]$Stats.MinFreeRAM_GB -ge 3.0 -and [double]$Stats.MinGPUFree_MiB -ge 350)
-    }
+    $memorySafe = Test-MatrixMemoryEvidence $Stats
     [pscustomobject]@{
         CaseId = $Case.Id; Status = $Status; TestType = $Case.TestType; ContextSize = $Case.ContextSize; PromptLines = $Case.PromptLines
         CacheK = $Case.K; CacheV = $Case.V; Batch = $Case.Batch; UBatch = $Case.UBatch; Threads = $Case.Threads
@@ -871,25 +899,21 @@ function Invoke-OneMatrixCase {
         $caseMetadata.Launch = Start-QwenMatrixProfile -Case $Case
         Save-MatrixJson -Path (Join-Path $caseDir 'case.json') -Value $caseMetadata
         try { Copy-QwenServerLogs -Label 'startup' | Out-Null } catch {}
-        $preflightSample = Add-CaseTelemetry -Stage 'candidate-ready'
-        $unsafeReasons = New-Object System.Collections.Generic.List[string]
-        if ($null -eq $preflightSample.FreeRAM_GB) {
-            $unsafeReasons.Add('RAM telemetry unavailable; refusing unattended inference')
-        } elseif ([double]$preflightSample.FreeRAM_GB -lt 3.0) {
-            $unsafeReasons.Add("free RAM $($preflightSample.FreeRAM_GB) GB < 3.0 GB")
+        foreach ($stage in 'candidate-ready','before-inference') {
+            $sample = Add-CaseTelemetry -Stage $stage
+            $admission = Get-MatrixMemoryStatus $sample
+            if ($admission -ne 'READY') {
+                $status = $admission
+                $errorText = if ($admission -eq 'UNVERIFIED') {
+                    "RAM or GPU telemetry unavailable or ambiguous at $stage; refusing unattended inference."
+                } else {
+                    "Free RAM $($sample.FreeRAM_GB) GiB, free VRAM $($sample.GPU_Free_MiB) MiB at $stage; required: 3 GiB and 350 MiB."
+                }
+                Write-MatrixLog "Skipping inference for $($Case.Id): $errorText" 'WARN'
+                break
+            }
         }
-        if ($null -eq $preflightSample.GPU_Free_MiB) {
-            $unsafeReasons.Add('GPU telemetry unavailable; refusing unattended inference')
-        } elseif ([double]$preflightSample.GPU_Free_MiB -lt 350) {
-            $unsafeReasons.Add("free VRAM $($preflightSample.GPU_Free_MiB) MiB < 350 MiB")
-        }
-        if ($unsafeReasons.Count -gt 0) {
-            $status = 'SKIPPED_UNSAFE_MEMORY'
-            $errorText = ($unsafeReasons -join '; ')
-            Write-MatrixLog "Skipping inference for $($Case.Id): $errorText. The managed server will be replaced by the next profile." 'WARN'
-        } else {
-            $beforeSample = Add-CaseTelemetry -Stage 'before-inference'
-            if (-not (Test-MatrixMemorySample $beforeSample)) { throw 'Memory limits not proven immediately before inference.' }
+        if ($admission -eq 'READY') {
             Write-MatrixLog "Inference started: $($Case.Id); prompt chars=$($Prompt.Length); max_tokens=$MaxTokens."
             $requestSent = $true
             $request = Invoke-QwenMatrixRequest -Prompt $Prompt -MaxTokens $MaxTokens
@@ -908,7 +932,10 @@ function Invoke-OneMatrixCase {
                 Write-MatrixLog "$($Case.Id): actual prompt token count differs from the same-run control; excluded from ranking." 'WARN'
             }
             if ($Case.MTP) {
-                $toolCallStatus = Invoke-QwenToolSmoke -CaseDir $caseDir
+                # Smoke — ещё один запрос: при нехватке памяти или пробеле измерений его не отправляем.
+                $toolCallStatus = if (Test-MatrixMemoryEvidence (Get-CaseTelemetryStats)) {
+                    Invoke-QwenToolSmoke -CaseDir $caseDir -ExpectedId $caseMetadata.Launch.PID
+                } else { 'SKIPPED_MEMORY_GATE' }
                 Write-MatrixLog "$($Case.Id) tool-call smoke: $toolCallStatus" $(if ($toolCallStatus -eq 'PASS') { 'PASS' } else { 'WARN' })
             }
             if ($ExpectedNeedles.Count -gt 0) {
@@ -918,7 +945,6 @@ function Invoke-OneMatrixCase {
                 Write-MatrixLog "$($Case.Id) retrieval gate: $qualityStatus (prompt tokens=$promptTokens)" $(if ($qualityStatus -eq 'PASS') { 'PASS' } else { 'WARN' })
             }
             $status = 'PASS'
-            Write-MatrixLog "$($Case.Id) completed: prompt=$promptTokens, prefill=$prefillTps tok/s, decode=$decodeTps tok/s, wall=$wall sec." 'PASS'
         }
     } catch {
         $errorText = $_.Exception.Message
@@ -945,6 +971,16 @@ function Invoke-OneMatrixCase {
         try { Copy-QwenServerLogs -Label 'failed' | Out-Null } catch {}
     }
     $stats = Get-CaseTelemetryStats
+    # Успешный ответ API не заменяет доказательство запаса памяти. Даже если
+    # данных мало, проверку освобождения слота после запроса пропускать нельзя.
+    $needsIdleCheck = $status -eq 'PASS'
+    if ($needsIdleCheck -and -not $stats.RequiredSamplesComplete) {
+        $status = 'UNVERIFIED'
+        $errorText = 'Incomplete RAM/GPU samples before, during or after inference.'
+        Write-MatrixLog "$($Case.Id): $errorText" 'WARN'
+    } elseif ($needsIdleCheck) {
+        Write-MatrixLog "$($Case.Id) completed: prompt=$promptTokens, prefill=$prefillTps tok/s, decode=$decodeTps tok/s, wall=$wall sec." 'PASS'
+    }
     $row = New-ResultRow -Case $Case -Status $status -CaseDir $caseDir -Response $response -Baseline $Baseline -PromptHash $promptHash `
         -PromptTokens $promptTokens -CompletionTokens $completionTokens -PromptMs $promptMs -DecodeMs $decodeMs `
         -PrefillTps $prefillTps -DecodeTps $decodeTps -WallSeconds $wall -Stats $stats -ErrorText $errorText `
@@ -956,7 +992,7 @@ function Invoke-OneMatrixCase {
         $row.ScoreVsQ4Base = 1.0
     }
     $null = $script:Results.Add($row)
-    if (-not $script:FatalStop -and $status -eq 'PASS') {
+    if (-not $script:FatalStop -and $needsIdleCheck) {
         $busy = Get-QwenSlotBusy
         $idleDeadline = (Get-Date).AddMinutes(5)
         while ($busy -eq $true -and (Get-Date) -lt $idleDeadline) {

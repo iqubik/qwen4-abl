@@ -1,5 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
 chcp 65001 >nul
 set "QWEN_PY=%~dp0..\..\core\python313\python.exe"
 set "QWEN_PROJECT_TEMP=%~dp0..\..\tmp\runtime"

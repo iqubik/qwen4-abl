@@ -110,7 +110,9 @@ class RunnerTest(unittest.TestCase):
         pp,meta,prov,rs=read_run(d); self.assertEqual(len(rs),2)
         warm=rs[0]['workload_result']; self.assertTrue(warm['cache_reuse_90pct']); self.assertEqual(len(warm['steps']),4)
         self.assertEqual(rs[1]['workload_result']['quality']['hidden']['passed'],1000)
+        before=(d/'state.json').read_bytes()
         st=self.run_quiet(p,d,resume=True); self.assertTrue(all(x['reused'] for x in st['completed'])); self.assertEqual(len(attempts(d,p['cases'][0])),1)
+        self.assertEqual((d/'state.json').read_bytes(),before)
         from lab import bundle_run
         with contextlib.redirect_stdout(io.StringIO()): bundle_run(d,self.d/'results.zip')
         with zipfile.ZipFile(self.d/'results.zip') as z: self.assertIsNone(z.testzip()); self.assertIn('run/state.json',z.namelist())
@@ -144,7 +146,18 @@ class RunnerTest(unittest.TestCase):
         p=plan('screen',[case(Profile(),'cold','control'),case(Profile(k='q4_0'),'cold','failure')]); d=self.d/'failrun'
         with patch.dict(os.environ,{'QWEN_TEST_FAIL_K':'q4_0'}),self.assertRaises(RuntimeError): self.run_quiet(p,d)
         pp,meta,prov,rs=read_run(d); self.assertEqual([x['status'] for x in rs],['PASS','FAILED']); self.assertFalse(fast_local_port_open(self.host.port))
+        state_before=(d/'state.json').read_bytes()
         with self.assertRaises(RuntimeError): self.run_quiet(p,d,resume=True)
+        self.assertEqual((d/'state.json').read_bytes(),state_before)
+        lost=attempts(d,p['cases'][1])[0]/'result.json'
+        preserved=lost.with_suffix('.hold')
+        lost.rename(preserved)
+        try:
+            with self.assertRaisesRegex(ValueError,'failed result missing'):
+                self.run_quiet(p,d,resume=True,retry_failed=True)
+            self.assertEqual((d/'state.json').read_bytes(),state_before)
+        finally:
+            preserved.rename(lost)
         st=self.run_quiet(p,d,resume=True,retry_failed=True); self.assertEqual([x['status'] for x in st['completed']],['PASS','PASS']); self.assertTrue(st['completed'][0]['reused']); self.assertEqual(len(attempts(d,p['cases'][1])),2)
     def test_no_takeover(self):
         with socket.socket() as s:
@@ -191,6 +204,29 @@ class RunnerTest(unittest.TestCase):
                 self.run_quiet(p,d)
         execute_case.assert_not_called()
         self.assertFalse(d.exists())
+    def test_derived_validation_rejects_other_source_before_creating_run(self):
+        p=plan('validate',[case(Profile(),'tools','holdout',seed=281,target=110000)],{
+            'refinement_source':{'provenance_sha256':'b'*64,'plan_sha256':'c'*64}})
+        d=self.d/'derived-mismatch'
+        with patch('v3_runner.provenance',return_value={'provenance_sha256':'a'*64}), \
+             patch('v3_runner.execute_case') as execute_case:
+            with self.assertRaisesRegex(ValueError,'validation provenance differs'):
+                self.run_quiet(p,d)
+        execute_case.assert_not_called()
+        self.assertFalse(d.exists())
+
+    def test_finished_checkpoint_rejects_wrong_status_order_and_counts(self):
+        p=pilot_plan()
+        rows=[{'case':c,'status':'PASS'} for c in p['cases']]
+        completed=[{'id':c['id'],'status':'PASS'} for c in p['cases']]
+        state={'status':'FINISHED','completed':completed,'total':len(completed),'current':None}
+        verify_resume_checkpoint(p,state,rows)
+        for override in ({'total':len(completed)+1},{'current':{'id':completed[0]['id']}},
+            {'completed':list(reversed(completed))},
+            {'completed':[completed[0]|{'status':'FAILED'},*completed[1:]]}):
+            with self.subTest(override=override),self.assertRaisesRegex(ValueError,'incomplete evidence'):
+                verify_resume_checkpoint(p,state|override,rows)
+
     def test_final_warm_real_child(self):
         from v3_final import warm_ok
         p=plan('final',[case(Profile(mtp=1),'final-warm','final-test',seed=281,target=123000)])

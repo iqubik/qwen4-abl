@@ -29,7 +29,10 @@ function Invoke-LoggedNativeCommand {
         [Parameter(Mandatory)][string]$LogPath,
         [string]$CommandLabel = '',
         [scriptblock]$DisplayLine,
-        [switch]$Capture
+        [switch]$Capture,
+        [switch]$Foreground,
+        [switch]$CloseInput,
+        [ValidateRange(500,20000)][int]$CancelGraceMilliseconds = 3000
     )
 
     $parent = Split-Path -Parent $LogPath
@@ -40,6 +43,8 @@ function Invoke-LoggedNativeCommand {
 
     $writer = $null
     $process = $null
+    $started = $false
+    $reported = $false
     try {
         $argumentLine = (@($Arguments | ForEach-Object { ConvertTo-QwenProcessArgument -Value ([string]$_) }) -join ' ')
         $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -47,7 +52,10 @@ function Invoke-LoggedNativeCommand {
         $startInfo.Arguments = $argumentLine
         $startInfo.WorkingDirectory = (Get-Location).Path
         $startInfo.UseShellExecute = $false
-        $startInfo.CreateNoWindow = $true
+        # Foreground Python принимает Ctrl+C в консоли меню. Отдельные
+        # лаунчеры не привязываем к консоли и не завершаем при обрыве оболочки.
+        $startInfo.CreateNoWindow = -not $Foreground
+        $startInfo.RedirectStandardInput = [bool]$CloseInput
         $startInfo.RedirectStandardOutput = $true
         $startInfo.RedirectStandardError = $true
         $startInfo.StandardOutputEncoding = $utf8
@@ -55,6 +63,8 @@ function Invoke-LoggedNativeCommand {
         $process = New-Object System.Diagnostics.Process
         $process.StartInfo = $startInfo
         if (-not $process.Start()) { throw "Could not start child process: $Executable" }
+        $started = $true
+        if ($CloseInput) { $process.StandardInput.Close() }
         $writer = New-Object System.IO.StreamWriter($LogPath, $true, $utf8)
         $writer.AutoFlush = $true
 
@@ -73,11 +83,11 @@ function Invoke-LoggedNativeCommand {
                 $line = $stdoutTask.GetAwaiter().GetResult()
                 if ($null -eq $line) { $stdoutDone = $true }
                 else {
+                    $stdoutTask = $process.StandardOutput.ReadLineAsync()
                     $writer.WriteLine($line)
                     if ($Capture) { $capturedOut.Add($line) }
                     elseif ($DisplayLine) { & $DisplayLine $line | Out-Null }
                     else { [Console]::WriteLine($line) }
-                    $stdoutTask = $process.StandardOutput.ReadLineAsync()
                     $lastDrainProgress = $clock.ElapsedMilliseconds
                 }
             }
@@ -85,11 +95,11 @@ function Invoke-LoggedNativeCommand {
                 $line = $stderrTask.GetAwaiter().GetResult()
                 if ($null -eq $line) { $stderrDone = $true }
                 else {
+                    $stderrTask = $process.StandardError.ReadLineAsync()
                     $writer.WriteLine($line)
                     if ($Capture) { $capturedErr.Add($line) }
                     elseif ($DisplayLine) { & $DisplayLine $line | Out-Null }
                     else { [Console]::WriteLine($line) }
-                    $stderrTask = $process.StandardError.ReadLineAsync()
                     $lastDrainProgress = $clock.ElapsedMilliseconds
                 }
             }
@@ -123,13 +133,60 @@ function Invoke-LoggedNativeCommand {
         $process.WaitForExit()
         $exitCode = [int]$process.ExitCode
         $writer.WriteLine("EXIT_CODE: $exitCode")
+        $reported = $true
         if ($Capture) {
             if (-not ($stdoutDone -and $stderrDone)) { throw 'Child capture is incomplete. See the combined log.' }
             return [pscustomobject]@{ ExitCode=$exitCode; StdOut=$capturedOut.ToArray(); StdErr=$capturedErr.ToArray() }
         }
         return $exitCode
     } finally {
-        if ($writer) { $writer.Dispose() }
-        if ($process) { $process.Dispose() }
+        try {
+            if ($started -and -not $reported) {
+                if ($writer) { try { $writer.WriteLine('ABORTED: wrapper ended before collecting the child result.') } catch {} }
+                if ($Foreground) {
+                    # Во время Ctrl+C не рисуем UI, но продолжаем читать оба канала:
+                    # иначе ребёнок зависнет на записи последнего сообщения и будет убит.
+                    $budget = [Diagnostics.Stopwatch]::StartNew()
+                    try {
+                        $channels = @(
+                            @{ Reader=$process.StandardOutput; Pending=$stdoutTask; Done=$stdoutDone }
+                            @{ Reader=$process.StandardError; Pending=$stderrTask; Done=$stderrDone }
+                        )
+                        while ($budget.ElapsedMilliseconds -lt $CancelGraceMilliseconds) {
+                            $active = $false
+                            $advanced = $false
+                            foreach ($channel in $channels) {
+                                if ($channel.Done -or -not $channel.Pending) { continue }
+                                $active = $true
+                                if (-not $channel.Pending.IsCompleted) { continue }
+                                $advanced = $true
+                                try {
+                                    $tail = $channel.Pending.GetAwaiter().GetResult()
+                                    if ($null -eq $tail) { $channel.Done = $true; continue }
+                                    $channel.Pending = $channel.Reader.ReadLineAsync()
+                                    if ($writer) { try { $writer.WriteLine($tail) } catch {} }
+                                } catch { $channel.Done = $true }
+                            }
+                            if (-not $active -and $process.HasExited) { break }
+                            if (-not $advanced) { [Threading.Thread]::Sleep(10) }
+                        }
+                    } catch {}
+                }
+                if ($Foreground -and -not $process.HasExited) {
+                    # Это сохранённый handle именно нашего foreground-ребёнка, не поиск по PID.
+                    $process.Kill()
+                    [void]$process.WaitForExit(2000)
+                }
+                if ($writer) {
+                    if ($process.HasExited) { $writer.WriteLine(("EXIT_CODE: " + $process.ExitCode)) }
+                    else { $writer.WriteLine('EXIT_CODE: unavailable; child exit not confirmed.') }
+                }
+            }
+        } catch {
+            if ($writer) { try { $writer.WriteLine('WARNING: foreground cleanup could not confirm exit.') } catch {} }
+        } finally {
+            if ($writer) { try { $writer.Dispose() } catch {} }
+            if ($process) { $process.Dispose() }
+        }
     }
 }

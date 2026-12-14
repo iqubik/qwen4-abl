@@ -60,6 +60,8 @@ def execute_case(host,c,helptext,folder,prov,timeout,*,allow_mtp3=False):
             runner=Workloads(client,folder,folder.parents[2]/'corpora',server.telemetry.guard)
             payload=runner.execute(c)
             memory=server.telemetry.summary()
+            if memory.get('inference_telemetry_complete') is False and not memory.get('hard_error'):
+                raise TelemetryLost('no paired RAM/VRAM observation during inference')
             if not memory['memory_safe'] or memory.get('hard_error'): raise UnsafeMemory('unsafe sampled inference memory')
         evidence=log_evidence(folder/'server.stderr.log')
         if not evidence['no_reported_hard_error']: raise RuntimeError('hard error indicated in server log; inspect exact lines')
@@ -77,7 +79,10 @@ def execute_case(host,c,helptext,folder,prov,timeout,*,allow_mtp3=False):
     except BaseException as exc:
         status='FAILED'; error=f'{type(exc).__name__}: {exc}'
         (folder/'exception.txt').write_text(traceback.format_exc(),encoding='utf-8')
-        if isinstance(exc,KeyboardInterrupt): error='interrupted by operator; owned child closed'; reason_code='MANUAL_STOP'
+        if isinstance(exc,KeyboardInterrupt):
+            notes=getattr(exc,'__notes__',[])
+            error='interrupted by operator'+('; '+ '; '.join(notes) if notes else '')
+            reason_code='MANUAL_STOP'
         else: reason_code=server.telemetry.stop_code if server.telemetry and server.telemetry.stop_code else 'RUNNER_FAILURE'
     if server.telemetry: memory=server.telemetry.summary()
     if not evidence: evidence=log_evidence(folder/'server.stderr.log')
@@ -98,6 +103,13 @@ def read_run(run_dir,*,verify_artifacts=True):
     results=[]
     for c in p['cases']:
         a=attempts(d,c)
+        for previous in a[:-1]:
+            path=previous/'result.json'
+            if not path.is_file():
+                continue  # interrupted attempts can legitimately lack a terminal file
+            old=load_result(path,c,prov['provenance_sha256'],verify_artifacts=verify_artifacts)
+            if old['status']!='FAILED':
+                raise ValueError(f'an earlier attempt for {c["id"]} is already terminal')
         if a and (a[-1]/'result.json').is_file():
             r=load_result(a[-1]/'result.json',c,prov['provenance_sha256'],verify_artifacts=verify_artifacts)
             payload=r.get('workload_result') or {}
@@ -133,7 +145,14 @@ def verify_resume_checkpoint(plan, state, results):
             raise ValueError('resume refused: invalid checkpoint result status')
         if status in TERMINAL and current.get(cid)!=status:
             raise ValueError(f'resume refused: completed result missing or changed: {cid}')
-    if state['status']=='FINISHED' and (set(current)!=expected or any(v not in TERMINAL for v in current.values())):
+        if status=='FAILED' and cid not in current:
+            raise ValueError(f'resume refused: recorded failed result missing: {cid}')
+    if state['status']=='FINISHED' and (
+            [entry['id'] for entry in recorded] != [c['id'] for c in plan['cases']]
+            or set(current)!=expected or any(v not in TERMINAL for v in current.values())
+            or any(entry['status']!=current[entry['id']] for entry in recorded)
+            or state.get('current') is not None
+            or ('total' in state and (type(state['total']) is not int or state['total']!=len(expected)))):
         raise ValueError('resume refused: finished run has incomplete evidence')
 
 
@@ -143,10 +162,11 @@ def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow
     if not integer(timeout) or not 30<=timeout<=14400: raise ValueError('timeout must be 30..14400 seconds')
     if p['stage'] in ('screen','v4-screen','v4-combination-screen','final','final-confirm') and host.expected_commit.lower()!=COMMIT: raise ValueError('historical v2 screen must use original backend; new backend is a separate paired validation branch')
     if retry_failed and not resume: raise ValueError('retry-failed requires resume')
-    with HostLock(Path(host.v2_root)/'data'/'state'/'qwen4-v3.lock'), Awake():
+    with HostLock(Path(host.v2_root)/'data'/'state'/'qwen4-v3.lock'), windows_server_operation_guard(host.v2_root), Awake():
         host.assert_exclusive(); version,helptext=inspect_backend(host)
         if p['stage'] in ('v4-screen','v4-combination-screen'):
-            caps=p.get('evidence',{}).get('capabilities',{})
+            from v4_matrix import validate_capabilities
+            caps=validate_capabilities(p.get('evidence',{}).get('capabilities',{}))
             if caps.get('backend_help_sha256')!=text_sha(helptext) or caps.get('backend_version')!=version.strip():
                 raise ValueError('v4 capability probe is stale or belongs to a different backend build; rerun v4-probe')
             if caps.get('capabilities_sha256')!=p.get('evidence',{}).get('capabilities_sha256'):
@@ -156,12 +176,24 @@ def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow
         prov=provenance(host,version,helptext); fingerprint=prov['provenance_sha256']
         if p['stage']=='v4-combination-screen' and fingerprint!=p.get('evidence',{}).get('source_provenance_sha256'):
             raise ValueError('combination-screen provenance does not match the source one-factor run; rebuild it from the same backend, model, code and driver state')
+        refinement=p.get('evidence',{}).get('refinement_source')
+        if p['stage']=='validate' and refinement is not None:
+            if not isinstance(refinement,dict) or refinement.get('provenance_sha256')!=fingerprint:
+                raise ValueError('validation provenance differs from the source screening run')
         host.assert_exclusive()
         if run_dir.exists():
             if not resume: raise FileExistsError('run already exists; use --resume after inspecting state')
             oldp,meta,oldprov,prior_results=read_run(run_dir,verify_artifacts=True)
             if oldp!=p or oldprov!=prov: raise ValueError('resume refused: plan/backend/model/code/driver provenance changed')
-            verify_resume_checkpoint(p,read_json(run_dir/'state.json'),prior_results)
+            previous_state=read_json(run_dir/'state.json')
+            verify_resume_checkpoint(p,previous_state,prior_results)
+            if previous_state['status']=='FINISHED':
+                # Полностью проверенный прогон не переписываем даже при resume.
+                return {**previous_state,'completed':[dict(x,reused=True) for x in previous_state['completed']]}
+            if not retry_failed:
+                terminal={r['case']['id'] for r in prior_results if r['status'] in TERMINAL}
+                if any(c['id'] not in terminal and attempts(run_dir,c) for c in p['cases']):
+                    raise RuntimeError('incomplete/technical failure exists; inspect artifacts, then use --resume --retry-failed')
         else:
             if resume: raise FileNotFoundError('run to resume does not exist')
             run_dir.mkdir(parents=True,exist_ok=False)
@@ -187,7 +219,10 @@ def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow
                 result=execute_case(host,c,helptext,folder,fingerprint,timeout,allow_mtp3=p['stage'] in ('final','final-confirm','v4-screen','v4-combination-screen','validate') and p['evidence'].get('allow_mtp3') is True)
                 state['completed'].append({'id':c['id'],'status':result['status'],'reused':False}); state['current']=None; checkpoint()
                 printlog(f'{c["id"]}: {result["status"]}'+(' — '+result['error'] if result['error'] else ''))
+                if result.get('reason_code')=='MANUAL_STOP':
+                    # Кейс записан, но CLI сохраняет нормальный код прерывания 130.
+                    raise KeyboardInterrupt
                 if result['status']=='FAILED': raise RuntimeError('technical failure; matrix stopped, evidence retained')
             state['status']='FINISHED'; checkpoint(); return state
         except BaseException as exc:
-            state['status']='STOPPED'; state['error']=str(exc); checkpoint(); raise
+            state['status']='STOPPED'; state['error']='MANUAL_STOP' if isinstance(exc,KeyboardInterrupt) else str(exc); checkpoint(); raise

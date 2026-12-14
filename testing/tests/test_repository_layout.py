@@ -47,10 +47,20 @@ class RepositoryLayoutTest(unittest.TestCase):
 
     def test_embedded_python_runtime_is_committed_and_system_python_is_not_resolved(self):
         from core.runtime_contract import RUNTIME_REQUIRED
+        from core.startup_check import check_runtime
+        self.assertEqual(check_runtime(ROOT), [])
         for name in RUNTIME_REQUIRED:
             with self.subTest(runtime_file=name):
                 path = ROOT/'core'/'python313'/name
                 self.assertTrue(path.is_file() and path.stat().st_size > 0)
+        if (ROOT/'.git').exists():
+            expected = [f'core/python313/{name}' for name in RUNTIME_REQUIRED]
+            indexed = subprocess.run(
+                ["git","-c",f"safe.directory={ROOT.resolve().as_posix()}","-C",str(ROOT),"ls-files","--error-unmatch","--",*expected],
+                capture_output=True,text=True,timeout=15,check=False,
+            )
+            self.assertEqual(indexed.returncode,0,indexed.stderr)
+            self.assertEqual(set(indexed.stdout.splitlines()),set(expected))
         self.assertTrue((ROOT / 'core' / 'python313' / 'python.exe').is_file())
         self.assertTrue((ROOT / 'core' / 'python313' / 'python313.dll').is_file())
         self.assertTrue((ROOT / 'core' / 'python313' / 'python313.zip').is_file())

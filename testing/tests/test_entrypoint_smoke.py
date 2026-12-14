@@ -21,6 +21,7 @@ def registered_python_entrypoints():
     # separate menu item, so it must be covered as well.
     registered.append("integrations/opencode/verify_opencode.py")
     registered.append("tools/project_transfer/package_evidence.py")
+    registered.append("core/startup_check.py")
     return tuple(dict.fromkeys((path, ("--help",)) for path in registered))
 
 
@@ -28,6 +29,39 @@ ENTRYPOINTS = registered_python_entrypoints()
 
 
 class EntrypointSmokeTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows BAT entrypoint")
+    def test_menu_bat_lists_fixed_ids_and_fails_for_empty_package(self):
+        with tempfile.TemporaryDirectory(prefix="qwen menu [fixture]-") as temp:
+            root = Path(temp)
+            for relative in (
+                "qwen4-menu.bat", "management/qwen4-menu.ps1", "core/common.ps1",
+                "core/server_profile.ps1", "core/child_process.ps1", "core/lifecycle.ps1",
+                "core/console.ps1",
+            ):
+                source = ROOT / relative
+                if source.is_file():
+                    dst = root / relative
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, dst)
+
+            def menu(*flags):
+                return subprocess.run(
+                    ["cmd.exe", "/d", "/c", "qwen4-menu.bat", *flags],
+                    cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, encoding="utf-8", errors="replace", timeout=12, check=False,
+                )
+
+            failed = menu("-ListOnly")
+            self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+            self.assertIn("не найдено", failed.stdout.lower())
+            stop = root / "management/server/stop-qwen4-abliterated.ps1"
+            stop.parent.mkdir()
+            stop.write_text("throw 'inventory-only fixture must not run'", encoding="utf-8-sig")
+            good = menu("-ListOnly")
+            self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            self.assertRegex(good.stdout, r"stop\s+management/server/stop-qwen4-abliterated\.ps1 \[ 2\]")
+            self.assertNotRegex(good.stdout, r"stop\s+management/server/stop-qwen4-abliterated\.ps1 \[ 1\]")
+
     def test_registered_python_entrypoints_start_and_parse_help(self):
         self.assertGreaterEqual(
             len(ENTRYPOINTS), 9,

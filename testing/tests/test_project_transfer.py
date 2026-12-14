@@ -36,6 +36,23 @@ class ProjectTransferTest(unittest.TestCase):
                     create_evidence_zip(source, output, root)
             self.assertEqual(output.read_bytes(), b"other writer")
 
+    def test_evidence_excludes_git_metadata_and_refuses_empty_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); source=root/'run'; source.mkdir()
+            (source/'child').mkdir()
+            (source/'child'/'.git').write_text('local fixture pointer',encoding='utf-8')
+            (source/'.git').mkdir()
+            (source/'.git'/'config').write_text('local fixture metadata',encoding='utf-8')
+            (source/'result.json').touch()
+            output=root/'proof.zip'
+            with self.assertRaisesRegex(ValueError,'no non-empty evidence'):
+                create_evidence_zip(source,output,root)
+            self.assertFalse(output.exists())
+            (source/'result.json').write_text('{}',encoding='utf-8')
+            create_evidence_zip(source,output,root)
+            with zipfile.ZipFile(output) as ar:
+                self.assertEqual(ar.namelist(),['result.json','EVIDENCE_MANIFEST.json'])
+
     def test_evidence_does_not_publish_when_directory_walk_fails(self):
         import package_evidence
         with tempfile.TemporaryDirectory() as temp:
@@ -105,6 +122,51 @@ class ProjectTransferTest(unittest.TestCase):
             root.joinpath("report.md").write_text("Bearer " + ("C" * 32), encoding="ascii")
             with self.assertRaisesRegex(ValueError, "Secret-like credential content"):
                 bundle_final(root, Path(temp) / "unsafe.zip")
+
+    def test_final_bundle_refuses_incomplete_file_walk_and_concurrent_output(self):
+        import transfer_common
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            source = parent / "run"
+            source.mkdir()
+            (source / "report.md").write_text("finished evidence", encoding="utf-8")
+            output = parent / "result.zip"
+
+            def incomplete(root):
+                yield root / "report.md", "report.md"
+                raise PermissionError("fixture cannot read nested evidence")
+            with patch.object(transfer_common, "_walk_run_files", side_effect=incomplete):
+                with self.assertRaises(PermissionError):
+                    bundle_final(source, output)
+            self.assertFalse(output.exists())
+
+            real = transfer_common.verify_zip
+            def race(*args, **kwargs):
+                real(*args, **kwargs)
+                output.write_bytes(b"other writer")
+            with patch.object(transfer_common, "verify_zip", side_effect=race):
+                with self.assertRaises(FileExistsError):
+                    bundle_final(source, output)
+            self.assertEqual(output.read_bytes(), b"other writer")
+
+    def test_finished_final_bundle_demands_screen_and_selected_confirmation(self):
+        from lab import verify_final_bundle_evidence
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder/"final-report.json").write_text(
+                json.dumps({"screen": {"next_candidate": {"role": "candidate"}}}), encoding="utf-8")
+            plan = {"cases": [{"id": "base"}]}
+            result = {"case": {"id": "base"}, "status": "PASS"}
+            with patch("lab.audit_final") as audit:
+                verify_final_bundle_evidence(folder, {"status": "FINISHED"})
+                audit.assert_called_once_with(folder)
+            with patch("lab.audit_final", side_effect=ValueError("incomplete evidence")):
+                with self.assertRaisesRegex(ValueError, "incomplete evidence"):
+                    verify_final_bundle_evidence(folder, {"status": "FINISHED"})
+            with patch("lab.read_run", return_value=(plan, {}, {}, [])):
+                with self.assertRaisesRegex(ValueError, "incomplete evidence"):
+                    verify_final_bundle_evidence(folder, {"status":"STOPPED","phase":"confirm"})
+
 
     def test_source_export_refuses_credential_values_in_safe_named_files(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -314,6 +376,46 @@ class ProjectTransferTest(unittest.TestCase):
                     for name in (b".env.local", b"local.key", b"generated.cfg.bak"):
                         self.assertNotIn(name, data, member)
 
+    def test_review_paths_reject_mixed_file_directory_transition_and_dedupe_allowed(self):
+        from capture_worktree_diff import tracked_review_paths, DiffCaptureError
+        safe=b'report\0report/item.txt\0unrelated.txt\0'
+        with patch.object(worktree_diff,'run_git',return_value=subprocess.CompletedProcess([],0,safe)):
+            self.assertEqual(tracked_review_paths(Path('.'),'head'),['report','unrelated.txt'])
+        mixed=b'report\0report/item.txt\0report/generated.log\0'
+        with patch.object(worktree_diff,'run_git',return_value=subprocess.CompletedProcess([],0,mixed)):
+            with self.assertRaisesRegex(DiffCaptureError,'crosses the review export filter'):
+                tracked_review_paths(Path('.'),'head')
+
+    def test_project_export_applies_with_user_diff_context_and_git_index_override(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args,cwd=root):
+                return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE)
+            git("init","-q")
+            git("config","user.email","test@example.invalid")
+            git("config","user.name","Transfer Test")
+            path=root/"data.txt"
+            path.write_bytes(b"before\nafter\n")
+            git("add","data.txt")
+            git("commit","-qm","base")
+            git("config","diff.context","0")
+            git("config","core.autocrlf","false")
+            alternative=root/"external.index"
+            alternative.write_bytes((root/".git"/"index").read_bytes())
+            with patch.dict(os.environ, {"GIT_INDEX_FILE":str(alternative)}):
+                git("update-index","--assume-unchanged","data.txt")
+                path.write_bytes(b"before\ninserted\nafter\n")
+                with patch.dict(os.environ, {"GIT_DIFF_OPTS":"--unified=0"}):
+                    capture_diff(root,root/"diff.zip")
+            same_base=root/"application"
+            git("worktree","add","--detach",str(same_base),"HEAD")
+            patch_file=root/"verified.patch"
+            with zipfile.ZipFile(root/"diff.zip") as archive:
+                patch_file.write_bytes(archive.read("diff.patch"))
+            git("apply","--index","--check",str(patch_file),cwd=same_base)
+            git("apply","--index",str(patch_file),cwd=same_base)
+            self.assertEqual((same_base/"data.txt").read_bytes(),path.read_bytes())
+
     def test_project_export_normalizes_git_patch_and_omits_worktree_metadata(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -370,6 +472,27 @@ class ProjectTransferTest(unittest.TestCase):
                 with self.assertRaisesRegex(worktree_diff.DiffCaptureError, "HEAD or branch changed"):
                     capture_diff(root, output)
             self.assertEqual(output.read_bytes(), b"previous")
+
+    def test_diff_does_not_publish_when_verified_archive_outlives_worktree_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            def git(*args):
+                return subprocess.check_output(["git",*args],cwd=root,stderr=subprocess.PIPE)
+            git("init","-q")
+            git("config","user.email","test@example.invalid")
+            git("config","user.name","Transfer Test")
+            tracked=root/"tracked.py"; tracked.write_text("before",encoding="utf-8")
+            git("add",tracked.name); git("commit","-qm","baseline")
+            tracked.write_text("edit",encoding="utf-8")
+            output=root/"diff.zip"; output.write_bytes(b"prior archive")
+            real=worktree_diff.verify_zip
+            def race(*args,**kwargs):
+                real(*args,**kwargs)
+                tracked.write_text("later edit",encoding="utf-8")
+            with patch.object(worktree_diff,"verify_zip",side_effect=race), self.assertRaisesRegex(
+                    worktree_diff.DiffCaptureError,"worktree changed during capture"):
+                capture_diff(root,output)
+            self.assertEqual(output.read_bytes(),b"prior archive")
 
     def test_diff_excludes_project_temp_payload(self):
         with tempfile.TemporaryDirectory() as temp:

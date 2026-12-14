@@ -31,6 +31,40 @@ def result(c,seconds=100):
 
 
 class FinalTests(unittest.TestCase):
+    def test_replay_rejects_contradictory_case_evidence(self):
+        from v3_audit import _check_case_evidence
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp); log=path/'server.stderr.log'; log.write_text('ok')
+            row=result({'id':'probe','workload':'probe','seed':1,'profile':{'mtp':0}})
+            w=row['workload_result']; q=w['quality']
+            def check(): _check_case_evidence(path,row,q)
+            check()
+            self.assertRaisesRegex(ValueError,'tool verdict',_check_case_evidence,path,row,{'passed':False})
+            row['status']='QUALITY_FAIL'
+            self.assertRaisesRegex(ValueError,'workload verdict',check)
+            row['case']['profile']['mtp']=1
+            w.update(passed=False,mtp_evidence={'before':{'draft':0,'accepted':0},'after':{'draft':2,'accepted':0},
+                     'draft_tokens':2,'accepted_tokens':0,'verified':False,'acceptance_rate':0.0})
+            check()
+            w['mtp_evidence']['verified']=True
+            self.assertRaisesRegex(ValueError,'MTP counters',check)
+            log.write_text('failed to allocate')
+            self.assertRaisesRegex(ValueError,'server hard error',check)
+
+    def test_replay_reconstructs_warm_timing(self):
+        from v3_audit import _check_case_evidence
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp); (path/'server.stderr.log').write_text('ok')
+            row=result({'id':'warm','workload':'final-warm','seed':1,'profile':{'mtp':0}})
+            w=row['workload_result']; w['long_decode'].update(ttft_seconds=1.,seconds=5.)
+            for i,s in enumerate(w['steps']): s['wall_seconds']=5. if i else 80.
+            _check_case_evidence(path,row,w['quality'])
+            w['steps'][-1].update(output_tokens=9,finish_reason='stop')
+            w['long_decode'].update(output_tokens=9,comparable=False)
+            _check_case_evidence(path,row,w['quality'])
+            w['long_decode']['seconds']=0.1
+            self.assertRaisesRegex(ValueError,'warm timing',_check_case_evidence,path,row,w['quality'])
+
     def test_replay_treats_startup_skip_as_not_replayed(self):
         for status in ("SKIPPED_UNSUPPORTED", "SKIPPED_UNSAFE_MEMORY"):
             row = replay_case(Path("not-needed"), {"case":{"id":"fixture"}, "status":status,
@@ -56,7 +90,9 @@ class FinalTests(unittest.TestCase):
         for i, row in enumerate(rows):
             row.update(status=reasons[i % len(reasons)], workload_result=None, reason_code="fixture")
         original = final_decision(final_screen_report(plan, rows))
-        with patch("v3_audit.read_json", side_effect=[original, plan]), \
+        with patch("v3_audit.read_json", side_effect=[original, plan, {"status":"FINISHED","phase":"done",
+                 "plan_sha256":plan["plan_sha256"],"decision":original["status"]},
+                 {"status":"FINISHED","completed":[{"id":r["case"]["id"],"status":r["status"]} for r in rows]}]), \
              patch("v3_audit.read_run", return_value=(plan, {}, {}, rows)), \
              patch("v3_audit.file_sha", return_value="fixture"):
             result = audit_final(Path("unused"))
@@ -66,6 +102,25 @@ class FinalTests(unittest.TestCase):
         self.assertTrue(all(not row["replayed"] for row in result["cases"]))
         for row in result["decision"]["screen"]["rows"]:
             self.assertNotIn("quality_turns", row["warm_details"])
+
+    def test_final_replay_rejects_forged_decision_or_unfinished_stage(self):
+        plan, rows = self.fixtures()
+        for row in rows:
+            row.update(status="SKIPPED_UNSUPPORTED", workload_result=None)
+        original = final_decision(final_screen_report(plan, rows))
+        for edits, status, message in (
+            ({"production_approved":True}, "FINISHED", "production_approved"),
+            ({"gate_passed":0}, "FINISHED", "gate_passed"),
+            ({"comparison_status":"MATCHED_GATES_PASSED"}, "FINISHED", "comparison_status"),
+            ({}, "STOPPED", "screen did not finish"),
+        ):
+            with self.subTest(edits=edits,status=status), patch("v3_audit.read_json", side_effect=[
+                original | edits, plan,
+                {"status":"FINISHED","phase":"done","plan_sha256":plan["plan_sha256"],"decision":original["status"]},
+                {"status":status,"completed":[{"id":r["case"]["id"],"status":r["status"]} for r in rows]},
+            ]), patch("v3_audit.read_run", return_value=(plan, {}, {}, rows)):
+                with self.assertRaisesRegex(ValueError,message):
+                    audit_final(Path("unused"))
 
     def test_exact_candidates_no_old_cold(self):
         p=final_plan(history(),3); validate_plan(p); self.assertEqual(len(p['cases']),10)
@@ -127,6 +182,30 @@ class FinalTests(unittest.TestCase):
             new={'memory':{'samples':1,'active_samples':1,'min_ram_gib':3.43,'min_vram_mib':156,'memory_safe':True}}
             self.assertEqual(_memory(folder,new)['active_samples'],1)
             self.assertEqual(_memory(folder,new)['thermal_guard_replay'],'NOT_VERIFIED')
+    def test_memory_audit_replays_paired_samples_and_streaks(self):
+        from v3_report import good
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            row={'phase':'inference','time':'2026-12-11T00:00:00+00:00','free_ram_gib':4,
+                 'gpu':{'memory.free':27,'memory.total':1024},'memory_state':'PRESSURE','memory_safe':True}
+            gap={k:v for k,v in row.items() if k!='gpu'}
+            ok=row|{'gpu':{'memory.free':500},'memory_state':'NORMAL'}
+            m={'samples':3,'active_samples':3,'inference_samples':3,'inference_memory_samples':2,
+               'inference_telemetry_complete':True,'memory_safe':True,'min_ram_gib':4,'min_vram_mib':27,
+               'guard_config':Host('server','one','two','vendor',d).memory_guard_config()}
+            def check(rows,**overrides):
+                (folder/'telemetry.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in rows))
+                return _memory(folder,{'memory':m|overrides})
+            valid=[row,gap,ok]
+            self.assertEqual(check(valid)['samples'],3)
+            self.assertTrue(good(result({'workload':'probe','seed':42})|{'memory':m}))
+            for last in (row,ok|{'free_ram_gib':True},ok|{'memory_state':'unknown'},ok|{'gpu':{'memory.free':500,'memory.total':400}}):
+                with self.assertRaises(ValueError): check([row,gap,last])
+            for bad in ({'stop_code':'THERMAL_LIMIT'},{'min_ram_gib':-1},{'inference_samples':True},
+                        {'inference_telemetry_complete':False},{'inference_memory_samples':4}):
+                with self.assertRaises(ValueError): check(valid,**bad)
+                self.assertFalse(good(result({'workload':'probe','seed':42})|{'memory':m|bad}))
+            with self.assertRaises(ValueError): check(valid,inference_memory_samples=1)
     def test_full_orchestration_and_bundle(self):
         p,rs=self.fixtures(); sr=final_screen_report(p,rs); cp=confirm_plan(p,sr); rr=[result(c,100 if i==0 else 75) for i,c in enumerate(cp['cases'])]
         with tempfile.TemporaryDirectory() as d:

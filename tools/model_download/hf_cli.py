@@ -2,6 +2,7 @@
 """Run the huggingface_hub `hf` console entry point inside the project HF venv."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -21,6 +22,22 @@ for _temp_name in ("TEMP", "TMP", "TMPDIR"):
 tempfile.tempdir = str(PROJECT_TEMP)
 
 
+def _model_index(repo_id: str) -> dict:
+    # Базовый Python не видит пакетов HF. Их API доступно только здесь,
+    # в проектном окружении. Из служебных данных не выводим токены и URL.
+    from huggingface_hub import HfApi
+
+    info = HfApi().model_info(repo_id, files_metadata=True, timeout=30)
+    files = []
+    for item in info.siblings or []:
+        # blob_id LFS указывает на текстовый указатель, не на содержимое файла.
+        kind, digest = (("sha256", item.lfs.sha256) if item.lfs is not None
+                        else ("git-sha1", item.blob_id))
+        files.append({"name": item.rfilename, "size": item.size,
+                      "kind": kind, "digest": digest})
+    return {"revision": info.sha, "files": files}
+
+
 def main() -> int:
     if os.name == "nt":
         expected_python = (HF_VENV / "Scripts" / "python.exe").resolve()
@@ -33,6 +50,13 @@ def main() -> int:
         if not sys.flags.dont_write_bytecode or not sys.flags.isolated or not sys.flags.no_user_site:
             print("[ERROR] HF CLI requires -I -B, isolated mode and user-site disabled.", file=sys.stderr)
             return 2
+    if len(sys.argv) == 3 and sys.argv[1] == "--qwen-model-index":
+        try:
+            print(json.dumps(_model_index(sys.argv[2]), ensure_ascii=True, separators=(",", ":")))
+            return 0
+        except Exception as exc:
+            print(f"[ERROR] HF model index: {type(exc).__name__}", file=sys.stderr)
+            return 1
     try:
         dist = distribution("huggingface_hub")
     except Exception as exc:

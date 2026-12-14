@@ -404,6 +404,18 @@ def validate_category_coverage(test_dir: Path) -> list[str]:
     return errors
 
 
+
+def discovered_test_modules(suite):
+    if isinstance(suite, unittest.TestSuite):
+        return {module for child in suite for module in discovered_test_modules(child)}
+    module=type(suite).__module__.rsplit('.',1)[-1]
+    return {module} if module in CATEGORY_BY_MODULE else set()
+
+
+def missing_passed_categories(records):
+    passed={row['category'] for row in records if row.get('kind')!='fixture' and row['status']=='PASS'}
+    return sorted(set(CATEGORIES)-passed)
+
 def main() -> int:
     test_dir = ROOT / "testing" / "tests"
     coverage_errors = validate_category_coverage(test_dir)
@@ -417,6 +429,10 @@ def main() -> int:
     suite = loader.discover(str(test_dir), pattern="test_*.py")
     if suite.countTestCases() == 0:
         print("[FAIL] Test discovery collected no tests.", flush=True)
+        return 2
+    empty_modules=sorted(set(CATEGORY_BY_MODULE)-discovered_test_modules(suite))
+    if empty_modules:
+        print("[FAIL] Test modules collected no tests: " + ", ".join(empty_modules), flush=True)
         return 2
     started_at = datetime.now().astimezone().isoformat()
     started = perf_counter()
@@ -433,7 +449,13 @@ def main() -> int:
         print(f"[FAIL] Could not write test timing report: {type(exc).__name__}: {exc}", flush=True)
         return 2
 
-    return 0 if result.wasSuccessful() else 1
+    if not result.wasSuccessful():
+        return 1
+    empty_categories=missing_passed_categories(result.records)
+    if empty_categories:
+        print("[FAIL] No passing tests in required categories: " + ", ".join(empty_categories), flush=True)
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

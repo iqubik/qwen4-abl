@@ -506,9 +506,27 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
     & {
         Set-StrictMode -Version Latest
         $startup = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'management\server\start-qwen4-abliterated.ps1'),[ref]$null,[ref]$null)
-        $fn = $startup.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-            $n.Name -eq 'Confirm-QwenStartupSmoke'}, $false)
-        . ([scriptblock]::Create($fn.Extent.Text))
+        foreach ($name in 'Test-QwenStartupHealth','Assert-QwenStartupOwner','Confirm-QwenStartupSmoke') {
+            $fn = $startup.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -eq $name}, $false)
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        Assert-Equal (Test-QwenStartupHealth -Response @{status='ok'}) $true 'valid health'
+        foreach ($value in @(@{status=@('ok','down')},@{status='OK'},@{status=$true},@{status=$null})) {
+            Assert-Equal (Test-QwenStartupHealth -Response $value) $false 'malformed health'
+        }
+        . (Join-Path $root 'core\lifecycle.ps1')
+        function Get-QwenListenerOwner { param([int]$Port) return $ownerId }
+        $fake = [pscustomobject]@{Id=700; HasExited=$false; ExitCode=17}
+        $fake | Add-Member ScriptMethod Refresh { $this.HasExited=$exitAtRefresh }
+        $ownerId=700; $exitAtRefresh=$false
+        Assert-QwenStartupOwner -Process $fake -Port 18082
+        foreach ($ownerId in 0,800,700) {
+            $exitAtRefresh=($ownerId -eq 700)
+            $rejected=$false
+            try { Assert-QwenStartupOwner -Process $fake -Port 18082 } catch { $rejected=$true }
+            Assert-Equal $rejected $true 'missing or changed listener, or exit after smoke'
+        }
         $good = '{"model":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"QWEN4-STARTUP-OK"}}]}' | ConvertFrom-Json
         $results = @(Confirm-QwenStartupSmoke -Response $good -ExpectedModel 'fixture' -ElapsedSeconds 6.27 3>&1)
         Assert-Equal @($results | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count 1 'slow valid reply warns'

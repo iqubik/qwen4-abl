@@ -110,6 +110,9 @@ def create_source_zip(root: Path, output: Path, *, max_file_mib: int = DEFAULT_M
             "size_bytes": path.stat().st_size,
             "sha256": sha256_file(path),
         })
+    if not any(item["size_bytes"] and PurePosixPath(item["path"]).name.casefold()!=".gitkeep"
+               for item in manifest_files):
+        raise PackagingError("Не найдено ни одного непустого исходного файла")
     manifest = {
         "schema": "qwen4-source-export-v1",
         "created_local": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -159,6 +162,9 @@ def create_source_zip(root: Path, output: Path, *, max_file_mib: int = DEFAULT_M
                         digest.update(block)
                 if digest.hexdigest() != item["sha256"]:
                     raise PackagingError(f"Файл изменился во время упаковки: {item['path']}")
+        files_after, _ = collect_source_files(root, max_file_mib)
+        if files_after != files:
+            raise PackagingError("Состав исходников изменился во время упаковки; повторите экспорт")
         tree_after = "".join(tree_inventory_lines(root, included, label="Qwen4 source tree", max_entries=max_tree_entries))
         if tree_after != tree_before:
             raise PackagingError("Дерево проекта изменилось во время упаковки; повторите экспорт")

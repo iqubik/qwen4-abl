@@ -148,12 +148,17 @@ class Host:
         for port in sorted({18081,18082,self.guard_port}):
             if port_open(port): raise OwnershipError(f'protected server port {port} is active; stop it manually before v3')
         root=Path(self.v2_root)
-        pidfiles=(root/'data'/'state'/'matrix-runner.pid', root/'matrix-runner.pid')
+        pidfiles=(root/'data'/'state'/'server.pid', root/'data'/'state'/'matrix-runner.pid', root/'matrix-runner.pid')
         for pidfile in pidfiles:
-            if not pidfile.exists(): continue
-            try: pid=int(pidfile.read_text(encoding='utf-8-sig').strip())
-            except (ValueError,OSError) as exc: raise OwnershipError('cannot verify v2 PID file') from exc
-            if pid_alive(pid): raise OwnershipError(f'v2 PID {pid} is alive (possibly during a restart); refusing to compete')
+            if not os.path.lexists(pidfile): continue
+            try:
+                if pidfile.is_symlink() or pidfile.is_junction(): raise ValueError('PID file is a link')
+                raw_pid=pidfile.read_text(encoding='utf-8-sig').strip()
+                if not re.fullmatch(r'[0-9]{1,10}',raw_pid): raise ValueError('invalid process ID')
+                pid=int(raw_pid)
+                if not 1<=pid<=2147483647: raise ValueError('PID is out of range')
+            except (ValueError,OSError) as exc: raise OwnershipError(f'cannot verify PID file {pidfile.name}') from exc
+            if pid_alive(pid): raise OwnershipError(f'protected {pidfile.name} PID {pid} is alive; refusing to compete')
         if check_own_port and port_open(self.port): raise OwnershipError(f'lab port {self.port} already occupied; never adopting it')
 
 
@@ -181,7 +186,13 @@ def gpu_sample(host):
         if key in ('name','uuid','driver_version'): continue
         try: v=float(out[key]); out[key]=v if number(v) else None
         except ValueError: out[key]=None
-    if not number(out['memory.free']) or out['memory.free']<0 or not number(out['memory.total']): raise RuntimeError('GPU free/total memory unavailable')
+    if not number(out['index']) or out['index'] != host.gpu_index:
+        raise RuntimeError('nvidia-smi returned a different GPU index')
+    total, free, used = (out[k] for k in ('memory.total','memory.free','memory.used'))
+    if not number(total) or total <= 0 or not number(free) or not 0 <= free <= total:
+        raise RuntimeError('GPU free/total memory unavailable or outside physical bounds')
+    if number(used) and not 0 <= used <= total:
+        raise RuntimeError('GPU used memory outside physical bounds')
     if not number(out['temperature.gpu']) or not 0<=out['temperature.gpu']<=125: raise RuntimeError('GPU temperature unavailable or invalid')
     return out
 
@@ -210,6 +221,18 @@ def system_memory():
     limit=data.get('CommitLimit',0)/2**20; committed=data.get('Committed_AS',0)/2**20
     return {'total_ram_gib':data['MemTotal']/2**20,'free_ram_gib':data['MemAvailable']/2**20,
             'commit_limit_gib':limit,'committed_gib':committed,'commit_available_gib':max(0.,limit-committed)}
+
+
+def checked_system_memory():
+    row=system_memory()
+    for field,total in (('free_ram_gib','total_ram_gib'),('commit_available_gib','commit_limit_gib')):
+        value,limit=row.get(field),row.get(total)
+        if field=='commit_available_gib' and value is None:
+            continue  # Старые экземпляры фиксируют только физическую память.
+        if (not number(value) or value<0 or (limit is not None and
+                (not number(limit) or limit<=0 or value>limit))):
+            raise ValueError(f'impossible memory telemetry: {field}')
+    return row
 
 
 def proc_memory(proc):
@@ -246,6 +269,27 @@ class HostLock:
         if self.f:
             self.f.close()  # OS releases lock even on process crash
 
+
+
+@contextlib.contextmanager
+def windows_server_operation_guard(project_root):
+    if os.name!='nt':
+        yield
+        return
+    directory=Path(project_root)/'data'/'state'
+    directory.mkdir(parents=True,exist_ok=True)
+    # Windows проверяет совместимость ShareMode при открытии. Держим оба файла
+    # открытыми на чтение и запись, но не меняем токены PowerShell.
+    with contextlib.ExitStack() as locks:
+        try:
+            for name in ('server-operation-child.lock','server-operation.lock'):
+                path=directory/name
+                if path.is_symlink() or path.is_junction():
+                    raise OSError('server operation lock is a link')
+                locks.enter_context(path.open('a+b'))
+        except OSError as exc:
+            raise OwnershipError('another Qwen4 server operation is in progress or its lock cannot be verified') from exc
+        yield
 
 class Awake:
     def __enter__(self):
@@ -285,7 +329,7 @@ class WindowsJob:
 class Telemetry:
     def __init__(self,host,path,proc_getter,abort,interval=GPU_SAMPLE_INTERVAL_SECONDS,*,initial_gpu=None,clock=None):
         self.host=host; self.path=Path(path); self.proc_getter=proc_getter; self.abort=abort; self.interval=interval
-        self.clock=clock or time.monotonic; self.phase='startup'; self.rows=[]; self.lock=threading.Lock(); self.stop=threading.Event(); self.wake=threading.Event(); self.phase_sampled=threading.Event(); self.thread=None
+        self.clock=clock or time.monotonic; self.phase='startup'; self.inference_entered=False; self.rows=[]; self.lock=threading.Lock(); self.stop=threading.Event(); self.wake=threading.Event(); self.phase_sampled=threading.Event(); self.thread=None
         self.hard_error=None; self.stop_code=None
         self.low_ram_count=0; self.low_vram_count=0; self.exhausted_commit_count=0; self.memory_error_count=0; self.abort_confirmed=None
         self.max_active_gap_seconds=0.; self.max_gap_seconds=3*interval+10; self.last_active_sample=None
@@ -300,13 +344,14 @@ class Telemetry:
             self.hard_error=message; self.stop_code=code; self.telemetry_status='STOPPED'
         confirmed=self.abort(code,message)
         if isinstance(confirmed,bool): self.abort_confirmed=confirmed
-    def _age_limit(self):
+    def _age_limit(self,*,recovering=False):
         if self.last_temperature is None: return 0
-        if self.last_temperature>=90: return 0
+        if self.last_temperature>=90: return self.interval+GPU_SAMPLE_TIMEOUT_SECONDS if recovering else 0
         if self.last_temperature>=88: return 10
         return 30
     def set_phase(self,phase):
         with self.lock:
+            if phase == 'inference': self.inference_entered=True
             if self.phase!=phase:
                 self.phase=phase; self.phase_sampled.clear(); self.wake.set()
     def _record_gpu_error(self,row,exc,observed_at):
@@ -322,14 +367,21 @@ class Telemetry:
             self._fail('no valid initial GPU telemetry sample: '+row['gpu_error']['message'],'TELEMETRY_LOST')
             return
         age=max(0.,observed_at-self.last_gpu_at); limit=self._age_limit()
-        row['last_valid_gpu_age_seconds']=age; self.telemetry_status='DEGRADED'
+        row['last_valid_gpu_age_seconds']=age
+        with self.lock:
+            if self.hard_error is None: self.telemetry_status='DEGRADED'
         if age>=limit:
             self._fail(f'GPU telemetry stale for {age:.1f}s (limit {limit}s): {row["gpu_error"]["message"]}','TELEMETRY_LOST')
     def sample(self):
         return self._sample()
     def _sample(self):
-        phase=self.phase; row={'time':utc(),'phase':phase}; query_started=self.clock()
-        try: row.update(system_memory())
+        # Получаем фазу и поглощаем прежний сигнал как одну операцию.
+        # Иначе смена фазы между clear() и чтением phase создаёт лишний замер.
+        with self.lock:
+            self.wake.clear()
+            phase=self.phase
+        row={'time':utc(),'phase':phase}; query_started=self.clock()
+        try: row.update(checked_system_memory())
         except Exception as exc: row['memory_error']=f'{type(exc).__name__}: {exc}'
         try:
             gpu=gpu_sample(self.host); observed_at=self.clock()
@@ -341,8 +393,8 @@ class Telemetry:
         else:
             thermal_error=None
             previous_age=max(0.,observed_at-self.last_gpu_at) if self.last_gpu_at is not None else None
-            previous_limit=self._age_limit()
-            if self.last_gpu_at is not None and self.last_temperature<90 and previous_age>=previous_limit:
+            previous_limit=self._age_limit(recovering=True)
+            if self.last_gpu_at is not None and previous_age>=previous_limit:
                 self._fail(f'GPU telemetry gap {previous_age:.1f}s exceeds {previous_limit}s before recovery','TELEMETRY_LOST')
             with self.lock:
                 self.last_gpu=gpu; self.last_gpu_at=observed_at; self.last_temperature=gpu['temperature.gpu']
@@ -413,10 +465,14 @@ class Telemetry:
             try:
                 while not self.stop.is_set():
                     row=self.sample(); sampled_phase=row['phase']
-                    if self.hard_error: break
-                    if self.phase!=sampled_phase: due=self.clock(); continue
+                    if self.hard_error or self.stop.is_set(): break
+                    with self.lock:
+                        if self.phase!=sampled_phase:
+                            due=self.clock()
+                            continue
+                    if self.stop.is_set(): break
                     due+=self.interval
-                    self.wake.wait(max(0.,due-self.clock())); self.wake.clear()
+                    self.wake.wait(max(0.,due-self.clock()))
                     if self.phase!=sampled_phase: due=self.clock()
             except BaseException as exc:
                 self._fail(f'telemetry worker stopped: {type(exc).__name__}: {exc}','WATCHDOG_FAILURE')
@@ -451,10 +507,16 @@ class Telemetry:
         with self.lock:
             rows=[r for r in self.rows if r['phase']!='startup']; ram=[r['free_ram_gib'] for r in rows if number(r.get('free_ram_gib'))]; gpu=[r['gpu']['memory.free'] for r in rows if 'gpu' in r]
             age=max(0.,self.clock()-self.last_gpu_at) if self.last_gpu_at is not None else None
-            return {'samples':len(self.rows),'active_samples':len(rows),'min_ram_gib':min(ram) if ram else None,'min_vram_mib':min(gpu) if gpu else None,
+            inference=[r for r in rows if r['phase']=='inference']
+            # Ready не доказывает, что в фазе запроса измерялись и RAM, и VRAM.
+            paired=sum(1 for r in inference if number(r.get('free_ram_gib')) and
+                       isinstance(r.get('gpu'),dict) and number(r['gpu'].get('memory.free')))
+            phase_proven=paired>0 or not (self.inference_entered or self.phase=='inference' or inference)
+            return {'inference_samples':len(inference),'inference_memory_samples':paired,
+                    'inference_telemetry_complete':paired>0, 'samples':len(self.rows),'active_samples':len(rows),'min_ram_gib':min(ram) if ram else None,'min_vram_mib':min(gpu) if gpu else None,
                     'max_active_gap_seconds':self.max_active_gap_seconds,'max_allowed_gap_seconds':self.max_gap_seconds,
                     'max_temperature_c':self.max_temperature,'last_valid_gpu_age_seconds':age,'telemetry_status':self.telemetry_status,
-                    'memory_safe':bool(ram and gpu) and all(r['memory_safe'] for r in rows) and not self.hard_error,'hard_error':self.hard_error,
+                    'memory_safe':phase_proven and bool(ram and gpu) and all(r['memory_safe'] for r in rows) and not self.hard_error,'hard_error':self.hard_error,
                     'stop_code':self.stop_code,'abort_confirmed':self.abort_confirmed,'guard_config':self.host.memory_guard_config(),
                     'scope':'sampled, not proof of no transient spikes'}
 
@@ -520,37 +582,55 @@ class OwnedServer:
         return self.proc.poll() is not None
     def start(self):
         self.host.assert_exclusive()
-        initial=system_memory()
-        try: gpu=gpu_sample(self.host)
-        except Exception as exc: raise TelemetryLost(f'no valid pre-launch GPU telemetry sample: {type(exc).__name__}: {exc}') from exc
-        if gpu['temperature.gpu']>=91: raise ThermalLimit('GPU temperature reached 91 C before backend launch')
-        samples=[{'memory':initial,'gpu':gpu}]
-        def below_minimum(sample):
-            m=sample['memory']; g=sample['gpu']
-            return {'ram':m.get('free_ram_gib',0)*1024<self.host.min_free_ram_mib,
-                    'vram':g.get('memory.free',0)<self.host.min_free_vram_mib,
-                    'commit':m.get('commit_available_gib',1)*1024<=0}
-        first=below_minimum(samples[0])
-        # Confirm 90 C before starting GPU work, even if memory is healthy.
-        if any(first.values()) or 90<=gpu['temperature.gpu']<91:
-            time.sleep(GPU_SAMPLE_INTERVAL_SECONDS)
-            second_memory=system_memory()
-            try: second_gpu=gpu_sample(self.host)
-            except Exception as exc: raise TelemetryLost(f'no valid confirming pre-launch GPU sample: {type(exc).__name__}: {exc}') from exc
-            samples.append({'memory':second_memory,'gpu':second_gpu})
-            second_temp=second_gpu['temperature.gpu']
-            if second_temp>=91 or (90<=gpu['temperature.gpu']<91 and 90<=second_temp<91):
-                atomic_json(self.folder/'prelaunch.json',{'memory':second_memory,'gpu':second_gpu,'samples':samples,
-                            'guard_config':self.host.memory_guard_config(),'stop_code':'THERMAL_LIMIT'})
-                if second_temp>=91: raise ThermalLimit('GPU temperature reached 91 C before backend launch')
-                raise ThermalLimit('GPU temperature was 90 C in two consecutive pre-launch samples')
-            second=below_minimum(samples[1])
-            confirmed=[name for name in first if first[name] and second[name]]
-            if confirmed:
-                atomic_json(self.folder/'prelaunch.json',{'memory':second_memory,'gpu':second_gpu,'samples':samples,
-                            'guard_config':self.host.memory_guard_config(),'memory_state':'CRITICAL','critical_reasons':confirmed})
-                raise UnsafeMemory('critical pre-launch memory condition confirmed: '+', '.join(confirmed))
-            initial,gpu=second_memory,second_gpu
+        samples=[]
+        streak={'ram':0,'vram':0,'commit':0}
+        hot_streak=0
+        # Ждём спокойный снимок, а не только отсутствие двух одинаковых проблем.
+        # Нагрев или другой провал могут впервые появиться в подтверждающей пробе.
+        max_probes=min(12,max(4,self.host.memory_critical_samples+2))
+        def save_stop(code, **details):
+            atomic_json(self.folder/'prelaunch.json',{'memory':initial,'gpu':gpu,'samples':samples,
+                        'guard_config':self.host.memory_guard_config(),'stop_code':code,**details})
+        for attempt in range(max_probes):
+            initial=gpu=None
+            try: initial=checked_system_memory()
+            except Exception as exc:
+                save_stop('TELEMETRY_LOST')
+                raise TelemetryLost(f'no valid pre-launch memory sample: {type(exc).__name__}: {exc}') from exc
+            try: gpu=gpu_sample(self.host)
+            except Exception as exc:
+                save_stop('TELEMETRY_LOST')
+                raise TelemetryLost(f'no valid pre-launch GPU telemetry sample: {type(exc).__name__}: {exc}') from exc
+            samples.append({'memory':initial,'gpu':gpu})
+            temp=gpu['temperature.gpu']
+            if temp>=91:
+                save_stop('THERMAL_LIMIT')
+                raise ThermalLimit('GPU temperature reached 91 C before backend launch')
+            hot_streak=hot_streak+1 if temp>=90 else 0
+            if hot_streak>=2:
+                save_stop('THERMAL_LIMIT')
+                raise ThermalLimit('GPU temperature reached 90 C in two consecutive pre-launch samples')
+            available=initial.get('free_ram_gib')
+            if not number(available) or available<0:
+                save_stop('TELEMETRY_LOST')
+                raise TelemetryLost('pre-launch free RAM is unknown or invalid')
+            commit=initial.get('commit_available_gib')
+            low={'ram':available*1024<self.host.min_free_ram_mib,
+                 'vram':gpu['memory.free']<self.host.min_free_vram_mib,
+                 'commit':number(commit) and commit<=0}
+            for name in streak:
+                streak[name]=streak[name]+1 if low[name] else 0
+            critical=[name for name,count in streak.items() if count>=self.host.memory_critical_samples]
+            if critical:
+                save_stop('MEMORY_GUARD',memory_state='CRITICAL',critical_reasons=critical)
+                raise UnsafeMemory('critical pre-launch memory condition confirmed: '+', '.join(critical))
+            if not hot_streak and not any(low.values()):
+                break
+            if attempt+1<max_probes:
+                time.sleep(GPU_SAMPLE_INTERVAL_SECONDS)
+        else:
+            save_stop('TELEMETRY_LOST',memory_state='UNCONFIRMED')
+            raise TelemetryLost('pre-launch temperature or memory did not settle to a safe state')
         prelaunch_pressure=[]
         if initial['free_ram_gib']*1024<self.host.pressure_free_ram_mib: prelaunch_pressure.append('low_available_ram')
         if gpu['memory.free']<self.host.pressure_free_vram_mib: prelaunch_pressure.append('low_dedicated_vram')
@@ -589,25 +669,56 @@ class OwnedServer:
             # the same 240 s startup deadline and fail-closed checks.
             time.sleep(.1)
         raise TimeoutError('server did not become ready: '+str(last))
-    def close(self):
-        owned=self.proc is not None
-        if self.telemetry: self.telemetry.close()
+    def _stop_and_wait(self):
         self.abort()
-        if self.proc:
-            try: self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired: self.proc.kill(); self.proc.wait(timeout=10)
-        if self.job: self.job.close()
-        for f in (self.stdout,self.stderr):
-            if f: f.close()
-        if self.keydir: self.keydir.cleanup()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+
+    def close(self,*,expect_running=False):
+        owned=self.proc is not None
+        premature=None
+        # Освобождаем собственные дескрипторы и ключ даже если один этап очистки упал.
+        with contextlib.ExitStack() as cleanup:
+            if self.keydir: cleanup.callback(self.keydir.cleanup)
+            for stream in (self.stdout,self.stderr):
+                if stream: cleanup.callback(stream.close)
+            if self.job: cleanup.callback(self.job.close)
+            if owned: cleanup.callback(self._stop_and_wait)
+            if self.telemetry: self.telemetry.close()
+            if owned and expect_running: premature=self.proc.poll()
         if not owned: return
         deadline=time.monotonic()+10
         while port_open(self.host.port) and time.monotonic()<deadline: time.sleep(.2)
         if port_open(self.host.port): raise OwnershipError('lab port remains occupied after own process stopped; refusing next case')
+        if premature is not None:
+            raise RuntimeError(f'owned server exited unexpectedly before shutdown (exit {premature})')
+
     def __enter__(self):
-        try: return self.start()
-        except BaseException: self.close(); raise
-    def __exit__(self,*args): self.close()
+        try:
+            return self.start()
+        except BaseException as exc:
+            try: self.close()
+            except BaseException as cleanup:
+                if isinstance(exc,KeyboardInterrupt):
+                    exc.add_note(f'Owned-server cleanup failed: {cleanup!r}')
+                else:
+                    raise OwnershipError(f'{type(exc).__name__}: {exc}; owned-server cleanup failed: {cleanup!r}') from exc
+            raise
+
+    def __exit__(self,exc_type,exc,_traceback):
+        # poll до собственной команды остановки отличает падение процесса от cleanup.
+        try:
+            self.close(expect_running=exc is None)
+        except BaseException as cleanup:
+            if exc is None: raise
+            if isinstance(exc,KeyboardInterrupt):
+                exc.add_note(f'Owned-server cleanup failed: {cleanup!r}')
+            else:
+                raise OwnershipError(f'{type(exc).__name__}: {exc}; owned-server cleanup failed: {cleanup!r}') from exc
+        return False
 
 
 def log_evidence(path):

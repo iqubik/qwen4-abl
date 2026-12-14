@@ -254,11 +254,8 @@ class HFModelDownloadTests(unittest.TestCase):
         with patch.object(hf_model, "RUNTIME_DIR", self.actual_runtime), \
              patch.object(hf_model, "BASE_PYTHON", self.actual_base_python):
             status = hf_model.runtime_status()
-            if not status["valid"]:
-                self.skipTest(
-                    "real embedded Python runtime is unavailable or invalid: "
-                    + "; ".join([*status.get("missing", []), *status.get("invalid", [])])
-                )
+            self.assertTrue(status["valid"], "real embedded Python runtime is unavailable or invalid: "
+                            + "; ".join([*status.get("missing", []), *status.get("invalid", [])]))
             with tempfile.TemporaryDirectory(dir=ROOT / "tmp", prefix="hf-embedded-venv-") as directory:
                 self.assertFalse(str(directory).startswith("\\\\?\\"))
                 venv = Path(directory) / ".venv" / "hf"
@@ -523,6 +520,20 @@ class HFModelDownloadTests(unittest.TestCase):
         self.assertTrue((archived / "interrupted").is_dir())
         self.assertFalse(pending.exists())
 
+    def test_verified_files_are_not_installed_while_publication_is_pending(self):
+        import hashlib
+        self.target.mkdir(parents=True)
+        content=b'tiny fixture payload'
+        file=self.target/'fixture.gguf'; file.write_bytes(content)
+        spec=hf_model.ModelFile('Fixture','owner/model','fixture.gguf',file,len(content),hashlib.sha256(content).hexdigest())
+        stage=self.target/'.hf-qwen4-download'; stage.mkdir()
+        (stage/'publication.json').write_text('{}',encoding='utf-8')
+        with patch.object(hf_model,'current_files',return_value=(self.target,[spec])):
+            status=hf_model.inspect_installation(verify_hashes=True)['model']
+        self.assertEqual(status['state'],'publication_pending')
+        self.assertEqual(status['publication_pending'],'publication')
+        self.assertTrue(all(f['valid'] for f in status['files']))
+
     def test_hf_publication_recovers_a_pinned_optional_file_after_disabling_it(self):
         target = self.target
         name = "fixture-adapter.gguf"
@@ -540,6 +551,19 @@ class HFModelDownloadTests(unittest.TestCase):
         self.assertEqual(dst.read_bytes(), b"old")
         self.assertEqual((stage/name).read_bytes(), b"new")
         self.assertFalse((stage/"publication.json").exists())
+
+    def test_ctrl_c_leaves_fetch_guard_only_if_hf_may_still_be_running(self):
+        def cancelled(*args,**kwargs): raise KeyboardInterrupt
+        marker=self.target/'.hf-qwen4-download'/'fetching.json'
+        with patch.object(hf_model,'_run_hf') as run:
+            with self.assertRaises(KeyboardInterrupt):
+                hf_model.download_current(execute=True,ensure_network=cancelled)
+            run.assert_not_called()
+        self.assertFalse(marker.exists())
+        with patch.object(hf_model,'_run_hf',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                hf_model.download_current(execute=True)
+        self.assertTrue(marker.is_file())
 
     def test_failed_download_keeps_staging_directory_for_resume(self):
         self.make_managed_venv()
@@ -673,6 +697,140 @@ h.download_current(execute=True,overwrite=True,verify_hashes=True)
              "--max-workers", "2", "--dry-run"],
         )
 
+    def _custom_item(self, name, data=b"ok", *, lfs=False):
+        digest = hashlib.sha256(data) if lfs else hashlib.sha1(
+            f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False)
+        return {"name": name, "size": len(data), "kind": "sha256" if lfs else "git-sha1",
+                "digest": digest.hexdigest()}
+
+    def _custom_runner(self, rows, received, revision="a" * 40, output=None):
+        def fake(args, **kwargs):
+            self.assertEqual(Path(args[0]), hf_model.venv_python(self.venv))
+            self.assertEqual(args[1:4], ["-I", "-B", str(self.cli_script)])
+            if "--qwen-model-index" in args:
+                self.assertEqual(args[-1], "owner/model")
+                body = json.dumps({"revision": revision, "files": rows}) if output is None else output
+                return subprocess.CompletedProcess(args, 0, stdout=body)
+            self.assertIn("download", args)
+            self.assertEqual(args[args.index("--revision") + 1], revision)
+            folder = Path(args[args.index("--local-dir") + 1])
+            self.assertTrue(folder.is_relative_to(self.root))
+            self.downloads.append(args)
+            for name, data in received.items():
+                dest = folder / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+            return subprocess.CompletedProcess(args, 0)
+        self.downloads = []
+        return fake
+
+    def test_machine_status_uses_ascii_json_on_a_legacy_windows_terminal(self):
+        import contextlib
+        import io
+        model={'target':'C:/тест/模型','state':'installed'}
+        raw=io.BytesIO()
+        stdout=io.TextIOWrapper(raw,encoding='cp1252')
+        with patch.object(hf_model,'_require_embedded_main'), \
+             patch.object(hf_model,'inspect_installation',return_value={'model':model}), \
+             contextlib.redirect_stdout(stdout):
+            self.assertEqual(hf_model.main(['status','--verify-hashes']),0)
+        stdout.flush()
+        self.assertEqual(json.loads(raw.getvalue().decode('ascii'))['model'],model)
+
+    def test_custom_venv_index_distinguishes_git_blob_from_lfs_payload(self):
+        import hf_cli
+        from types import SimpleNamespace
+        api = unittest.mock.Mock()
+        api.model_info.return_value = SimpleNamespace(sha="a" * 40, siblings=[
+            SimpleNamespace(rfilename="a", size=2, blob_id="b" * 40, lfs=None),
+            SimpleNamespace(rfilename="b", size=7, blob_id="c" * 40, lfs=SimpleNamespace(sha256="d" * 64))])
+        with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(HfApi=lambda: api)}):
+            result = hf_cli._model_index("owner/model")
+        api.model_info.assert_called_once_with("owner/model", files_metadata=True, timeout=30)
+        self.assertEqual([(i["kind"], i["digest"]) for i in result["files"]],
+                         [("git-sha1", "b" * 40), ("sha256", "d" * 64)])
+
+    def test_custom_rejects_empty_partial_or_invalid_index_before_writing(self):
+        one = self._custom_item("config.json")
+        two = self._custom_item("tokenizer.json")
+        destination = self.root / "custom"
+        for rows in ([], [one], [two], [one, {**two, "digest": None}], [one, {**two, "size": -1}],
+                     [one, {**two, "name": "nested/tokenizer.json"}], [one, two, one]):
+            for execute in (False, True):
+                with self.subTest(rows=rows, execute=execute), self.assertRaises(hf_model.DownloadError):
+                    hf_model.download_custom("owner/model", ["config.json", "tokenizer.json"], destination,
+                                             execute=execute, runner=self._custom_runner(rows, {}))
+                self.assertFalse(self.downloads)
+                self.assertFalse(destination.exists())
+
+    def test_custom_glob_preview_pins_revision_and_verifies_both_hash_kinds(self):
+        expected = {"config.json": b"{}", "nested/one.gguf": b"test", "nested/two.gguf": b""}
+        rows = [self._custom_item(name, value, lfs=name.endswith(".gguf")) for name, value in expected.items()]
+        destination = self.root / "custom"
+        def run(execute, index, received, **options):
+            return hf_model.download_custom("owner/model", ["*.json", "nested/", "*.gguf"], destination,
+                                            execute=execute, runner=self._custom_runner(index, received), **options)
+        plan = run(False, rows, {})
+        self.assertEqual([i["name"] for i in plan["files"]], sorted(expected))
+        self.assertFalse(destination.exists())
+        fingerprint = plan["plan_fingerprint"]
+        with self.assertRaises(hf_model.DownloadError):
+            run(True, rows + [self._custom_item("other.json")], {}, planned_fingerprint=fingerprint)
+        with self.assertRaises(hf_model.DownloadError):
+            hf_model.download_custom("owner/model", ["*.json", "nested/", "*.gguf"], destination,
+                                     execute=True, planned_fingerprint=fingerprint,
+                                     runner=self._custom_runner(rows, {}, revision="b" * 40))
+        self.assertFalse(destination.exists())
+        result = run(True, list(reversed(rows)), expected, planned_fingerprint=fingerprint)
+        self.assertEqual(result["status"], "downloaded")
+        self.assertEqual(len(self.downloads), 1)
+        self.assertEqual(run(True, rows, {})["status"], "already_present")
+        self.assertFalse(self.downloads)
+
+    def test_custom_repeat_fetches_only_missing_or_bad_bytes(self):
+        target=self.root/"custom"
+        target.mkdir()
+        (target/"kept.gguf").write_bytes(b"already valid")
+        pending_name="extra[1].gguf"
+        rows=[self._custom_item("kept.gguf",b"already valid",lfs=True),
+              self._custom_item(pending_name,b"desired",lfs=True)]
+        plan=hf_model.download_custom("owner/model",["*.gguf"],target,execute=False,
+                                     runner=self._custom_runner(rows,{}))
+        stage=target/(".hf-qwen4-custom-"+plan["plan_fingerprint"])
+        stage.mkdir()
+        (stage/pending_name).write_bytes(b"bad")
+        result=hf_model.download_custom("owner/model",["*.gguf"],target,execute=True,
+                                       runner=self._custom_runner(rows,{pending_name:b"desired"}))
+        self.assertEqual(result["status"],"downloaded")
+        self.assertEqual((target/pending_name).read_bytes(),b"desired")
+        self.assertEqual((target/"kept.gguf").read_bytes(),b"already valid")
+        self.assertEqual(len(self.downloads),1)
+        args=self.downloads[0]
+        self.assertIn("--force-download",args)
+        self.assertEqual([args[i+1] for i,x in enumerate(args) if x=="--include"],["extra[[]1].gguf"])
+
+    def test_custom_exit_zero_does_not_prove_delivery_or_overwrite_stale_files(self):
+        row = self._custom_item("out.gguf", b"good", lfs=True)
+        for i, contents in enumerate(({}, {"other.gguf": b"good"}, {"out.gguf": b"bad!"}, {"out.gguf": b""})):
+            with self.subTest(contents=contents), self.assertRaises(hf_model.DownloadError):
+                hf_model.download_custom("owner/model", ["*.gguf"], self.root / str(i), execute=True,
+                                         runner=self._custom_runner([row], contents))
+        stale = self.root / "stale"
+        stale.mkdir()
+        (stale / "out.gguf").write_bytes(b"old!")
+        with self.assertRaises(hf_model.DownloadError):
+            hf_model.download_custom("owner/model", ["*.gguf"], stale, execute=True,
+                                     runner=self._custom_runner([row], {"out.gguf": b"good"}))
+        self.assertFalse(self.downloads)
+        self.assertEqual((stale / "out.gguf").read_bytes(), b"old!")
+
+    def test_custom_requires_unambiguous_windows_paths_and_case_sensitive_patterns(self):
+        for names in (["a.json", "A.json"], ["a.json", "A.json/x.json"], ["UPPER.JSON"]):
+            rows = [self._custom_item(n) for n in names]
+            with self.subTest(names=names), self.assertRaises(hf_model.DownloadError):
+                hf_model.download_custom("owner/model", ["*.json"], self.root / "custom",
+                                         execute=False, runner=self._custom_runner(rows, {}))
+
     def test_custom_download_requires_safe_relative_patterns(self):
         with self.assertRaises(hf_model.DownloadError):
             hf_model._run_hf("owner/repo", ["../secret.gguf"], local_dir=None, dry_run=True,
@@ -753,6 +911,44 @@ h.download_current(execute=True,overwrite=True,verify_hashes=True)
         with self.assertRaises(hf_model.DownloadError):
             hf_model.uninstall_venv()
         self.assertTrue(self.venv.exists())
+
+    def test_reinstall_refuses_backup_that_rollback_cannot_restore(self):
+        self.make_managed_venv()
+        (self.venv/"Scripts/python313.dll").write_bytes(b"")
+        with patch.object(hf_model, "setup_venv") as setup:
+            with self.assertRaisesRegex(hf_model.DownloadError,"для отката"):
+                hf_model.reinstall_venv()
+            setup.assert_not_called()
+        self.assertTrue(self.venv.is_dir())
+        self.assertFalse(hf_model.pending_venv_repair(hf_model.ROOT).exists())
+
+    def test_only_bad_completed_stage_component_uses_force_download(self):
+        target, items = hf_model.current_files()
+        stage = target/".hf-qwen4-download"
+        stage.mkdir(parents=True)
+        invalid = items[0]
+        bad = stage/invalid.remote
+        bad.parent.mkdir(parents=True,exist_ok=True)
+        bad.write_bytes(b"unverified staged file")
+        calls=[]
+        def fetch(repo, patterns, *, force, **kwargs):
+            calls.append((tuple(patterns),force))
+            return subprocess.CompletedProcess("fixture",0,stdout="ok")
+        with patch.object(hf_model,"_run_hf",side_effect=fetch):
+            with self.assertRaises(hf_model.DownloadError):
+                hf_model.download_current(execute=True,overwrite=True)
+        self.assertIn(((invalid.remote,),True),calls)
+        self.assertTrue(any(not force for _, force in calls))
+        self.assertEqual(sum(force for _,force in calls),1)
+
+    def test_interrupt_keeps_fetch_marker_until_child_state_checked(self):
+        target, _ = hf_model.current_files()
+        with patch.object(hf_model,"_run_hf",side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                hf_model.download_current(execute=True,overwrite=True)
+        self.assertTrue((target/".hf-qwen4-download/fetching.json").is_file())
+        with self.assertRaisesRegex(hf_model.DownloadError,"незавершённое скачивание"):
+            hf_model.recover_current_publication()
 
     def test_reinstall_restores_previous_venv_if_install_fails(self):
         self.make_managed_venv()

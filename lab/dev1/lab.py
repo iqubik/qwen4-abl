@@ -2,7 +2,7 @@
 """Qwen4 fixed 128K Dev1 / adaptive v4 CLI. Offline planning by default; live requires --execute."""
 from __future__ import annotations
 from core.qwen_console import print_console
-import argparse, dataclasses, json, os, sys, tempfile, zipfile
+import argparse, dataclasses, json, os, sys, tempfile
 from pathlib import Path
 from v3_core import *
 from v3_planner import import_v2, screen_plan, pilot_plan, probe_plan, validate_stage, mtp_plan
@@ -17,7 +17,7 @@ from v4_matrix import (probe_capabilities, build_screen_plan, build_combination_
 PROJECT_ROOT=Path(__file__).resolve().parents[2]
 ROOT=PROJECT_ROOT/'data'/'dev1'
 sys.path.insert(0,str(PROJECT_ROOT/'tools'/'project_transfer'))
-from transfer_common import is_secret_path, known_secret_values, verify_zip
+from transfer_common import package_lab_run, publish_new_file
 
 
 def profile_arg(path):
@@ -27,37 +27,54 @@ def profile_arg(path):
     return Profile(**obj)
 
 
+def write_new_report(path, text):
+    p=Path(path); p.parent.mkdir(parents=True,exist_ok=True)
+    fd,name=tempfile.mkstemp(prefix='.'+p.name+'.',dir=p.parent)
+    staged=Path(name)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8',newline='\n') as stream:
+            stream.write(text); stream.flush(); os.fsync(stream.fileno())
+        publish_new_file(staged,p)
+    finally:
+        staged.unlink(missing_ok=True)
+    return p
+
+
 def save(path,obj):
-    p=Path(path)
-    if p.exists(): raise FileExistsError(f'not overwriting {p}; choose a new output')
-    atomic_json(p,obj); print(p.resolve())
+    print(write_new_report(path,json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False)+'\n').resolve())
 
 
 def bundle_run(run_dir,out):
-    root=Path(run_dir).resolve(); out=Path(out).resolve()
-    if out.is_relative_to(root): raise ValueError('bundle output must be outside run directory')
-    if out.exists(): raise FileExistsError(out)
+    root=Path(run_dir); out=Path(out)
     state=read_json(root/'state.json')
     if state.get('status') not in ('FINISHED','STOPPED'): raise ValueError('only finished/stopped runs may be bundled')
-    read_run(root)
-    out.parent.mkdir(parents=True,exist_ok=True)
-    fd,temp=tempfile.mkstemp(prefix='.bundle-',suffix='.zip',dir=out.parent); os.close(fd)
-    expected=[]
-    try:
-        with zipfile.ZipFile(temp,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-            for p in sorted(root.rglob('*')):
-                if p.is_symlink(): raise ValueError('symlink in run output')
-                if p.is_file():
-                    relative=p.relative_to(root).as_posix()
-                    if is_secret_path(relative): continue
-                    name=root.name+'/'+relative
-                    z.write(p,arcname=name); expected.append(name)
-        verify_zip(Path(temp),expected,allow_run_files=True,
-                   forbidden_values=known_secret_values(PROJECT_ROOT))
-        os.replace(temp,out)
-    finally:
-        if os.path.exists(temp): os.unlink(temp)
-    print(out); return out
+    plan_obj,_,_,results=read_run(root)
+    if state.get('status')=='FINISHED':
+        _require_full_stage(plan_obj,results)
+    exported=package_lab_run(root,out,PROJECT_ROOT)
+    print(exported); return exported
+
+
+def _require_full_stage(plan_obj,results):
+    from v3_runner import TERMINAL
+    expected={case['id'] for case in plan_obj['cases']}
+    complete={result['case']['id'] for result in results if result['status'] in TERMINAL}
+    if not expected or complete!=expected or len(results)!=len(expected):
+        raise ValueError('Finished run has incomplete evidence')
+
+
+def verify_final_bundle_evidence(folder,state):
+    if state['status']=='FINISHED':
+        # Не доверяем сохранённому флагу: аудит заново восстанавливает решение
+        # и проверяет обязательные стадии и хеши их артефактов.
+        audit_final(folder)
+        return
+    for stage in ('screen','confirm'):
+        path=folder/stage/'run.json'
+        if path.exists() or (stage=='screen' and state.get('phase')=='confirm'):
+            plan_obj,_,_,results=read_run(folder/stage)
+            if stage=='screen' and state.get('phase')=='confirm':
+                _require_full_stage(plan_obj,results)
 
 
 def load_project_host(path):
@@ -141,7 +158,7 @@ def cli(argv=None):
         obj=build_screen_report(plan_obj,results,run_provenance_sha256=provenance['provenance_sha256'])
         md=report_paths(a.run_dir,a.out)
         save(a.out,obj)
-        md.write_text(v4_report_markdown(obj),encoding='utf-8')
+        write_new_report(md,v4_report_markdown(obj))
         print(md.resolve())
     elif a.cmd in ('final-run','final-status','final-bundle'):
         if not valid_id(a.run_name): raise ValueError('invalid final run name')
@@ -150,8 +167,7 @@ def cli(argv=None):
         elif a.cmd=='final-bundle':
             state=final_status(folder)
             if state['status'] not in ('FINISHED','STOPPED') or state['runner_pid_alive']: raise ValueError('stop the final runner before bundling')
-            for stage in ('screen','confirm'):
-                if (folder/stage/'run.json').exists(): read_run(folder/stage)
+            verify_final_bundle_evidence(folder,state)
             print(bundle_final(folder,a.out))
         else:
             obj=final_plan(import_v2(a.source),a.mtp_depth)
@@ -187,7 +203,7 @@ def cli(argv=None):
         md=report_paths(a.run_dir,a.out)
         obj,_,prov,results=read_run(a.run_dir); is_v4=obj.get('stage') in ('v4-screen','v4-combination-screen')
         r=build_screen_report(obj,results,run_provenance_sha256=prov['provenance_sha256']) if is_v4 else report(obj,results); save(a.out,r)
-        md.write_text(v4_report_markdown(r) if is_v4 else markdown(r),encoding='utf-8'); print(md.resolve())
+        write_new_report(md,v4_report_markdown(r) if is_v4 else markdown(r)); print(md.resolve())
     return 0
 
 if __name__=='__main__':

@@ -15,6 +15,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 import hashlib
+from fnmatch import fnmatchcase
 from dataclasses import dataclass
 import json
 import os
@@ -228,6 +229,7 @@ def runtime_status() -> dict:
     if not site_packages.is_dir():
         missing.append("Lib/site-packages")
     invalid = _runtime_pe_problems(RUNTIME_DIR)
+    invalid.extend(name for name in RUNTIME_REQUIRED if name not in missing and (RUNTIME_DIR/name).stat().st_size == 0)
     pth = RUNTIME_DIR / "python313._pth"
     pth_text = pth.read_text(encoding="utf-8-sig") if pth.is_file() else ""
     normalized_pth = pth_text.replace("\\", "/").casefold()
@@ -582,7 +584,7 @@ def inspect_installation(*, runner=subprocess.run, verify_hashes: bool = False) 
             try:
                 _assert_managed_venv(venv)
                 _validate_venv_runtime(venv, runner)
-            except DownloadError as exc:
+            except (DownloadError,OSError,UnicodeError) as exc:
                 project["state"] = "invalid_runtime"
                 project["error"] = str(exc)
             else:
@@ -614,6 +616,8 @@ def inspect_installation(*, runner=subprocess.run, verify_hashes: bool = False) 
             raise DownloadError("Файлы модели изменились во время сверки SHA-256. Повторите проверку.")
         model_state = "installed" if all(f["valid"] for f in files) else (
             "partial_or_invalid" if any(f["exists"] for f in files) else "missing")
+        if pending == "publication":
+            model_state = "publication_pending"
         model = {"target": str(target), "publication_pending": pending, "plan_fingerprint": first_plan, "state": model_state, "files": files,
                  "total_expected_bytes": sum(item.size for item in components)}
     except (OSError, DownloadError) as exc:
@@ -684,8 +688,14 @@ def reinstall_venv(*, runner=subprocess.run) -> dict:
     if not os.path.lexists(venv):
         hf = setup_venv(runner=runner)
         return {"status": "reinstalled", "path": str(venv), "hf": str(hf)}
-    from core.startup_check import backup_dir, plain, _recover_hf_locked, _finish_hf_transaction
+    from core.startup_check import backup_dir, plain, _inspect_moved_hf, _recover_hf_locked, _finish_hf_transaction
     _assert_managed_venv(venv)
+    try:
+        # Не убирать активный venv, если исходник не сможет пройти тот же
+        # контракт, которым пользуется rollback.
+        _inspect_moved_hf(venv)
+    except (OSError,ValueError) as exc:
+        raise DownloadError(f"Действующее окружение нельзя безопасно перенести для отката: {exc}") from exc
     pending = pending_venv_repair(ROOT)
     if not plain(pending) or os.path.lexists(pending):
         raise DownloadError("Сначала завершите восстановление HF через R в главном меню.")
@@ -701,15 +711,19 @@ def reinstall_venv(*, runner=subprocess.run) -> dict:
     return {"status": "reinstalled", "path": str(venv), "hf": str(hf), "backup": str(saved)}
 
 
-def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
-            dry_run: bool, max_workers: int, venv: Path | None = None,
-            revision: str | None = None, runner=subprocess.run) -> subprocess.CompletedProcess:
+def _validate_hf_request(repo_id: str, patterns: list[str], max_workers: int):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*", repo_id):
         raise DownloadError("repo-id должен иметь формат owner/repository")
     if not patterns or any(not p or p.startswith(("/", "\\")) or "\\" in p or ":" in p or ".." in Path(p).parts for p in patterns):
         raise DownloadError("Нужны безопасные относительные --include patterns")
     if not 1 <= max_workers <= 8:
         raise DownloadError("max-workers должен быть от 1 до 8")
+
+
+def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
+            dry_run: bool, max_workers: int, venv: Path | None = None,
+            revision: str | None = None, force: bool = False, runner=subprocess.run) -> subprocess.CompletedProcess:
+    _validate_hf_request(repo_id, patterns, max_workers)
     venv = venv or hf_venv()
     # huggingface_hub's `hf download --include` accepts one pattern per
     # option occurrence. Passing `--include pattern1 pattern2` makes the
@@ -723,6 +737,8 @@ def _run_hf(repo_id: str, patterns: list[str], *, local_dir: Path | None,
     for pattern in patterns:
         command.extend(["--include", pattern])
     command.extend(["--max-workers", str(max_workers)])
+    if force:
+        command.append("--force-download")
     if dry_run:
         command.append("--dry-run")
     elif local_dir is not None:
@@ -909,11 +925,32 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
     def fetch(directory):
         if ensure_network is not None: ensure_network()
         outputs = []
-        for repo in dict.fromkeys(f.repo for f in needed):
-            patterns = [f.remote for f in needed if f.repo == repo]
-            result = _run_hf(repo, patterns, local_dir=directory, dry_run=directory is None,
-                             max_workers=max_workers, venv=venv,
-                             revision=MODEL_REVISION if repo == REPO_ID else None, runner=runner)
+        groups = {}
+        for file in needed:
+            force = False
+            if directory is not None:
+                staged,_,_ = _publication_paths(directory,target,file)
+                if _identity(staged) is not None:
+                    # Оставляем .incomplete и исправные шарды; force только для
+                    # завершённого staged-файла, который уже не прошёл контроль.
+                    force = not file.valid(staged)
+            groups.setdefault((file.repo,force),[]).append(file.remote)
+        for (repo,force),patterns in groups.items():
+            marker=directory/"fetching.json" if directory is not None else None
+            if marker is not None:
+                _save_publication(marker,{"pid":os.getpid()})
+            interrupted=False
+            try:
+                result = _run_hf(repo,patterns,local_dir=directory,dry_run=directory is None,
+                                 max_workers=max_workers,venv=venv,force=force,
+                                 revision=MODEL_REVISION if repo==REPO_ID else None,runner=runner)
+            except KeyboardInterrupt:
+                # Только живой запуск HF может ещё записывать в staging после Ctrl+C.
+                interrupted=True
+                raise
+            finally:
+                if marker is not None and not interrupted:
+                    marker.unlink(missing_ok=True)
             if result.returncode:
                 raise DownloadError(f"hf download {repo}: exit {result.returncode}: {_stdout(result)[-2000:]}")
             outputs.append(_stdout(result))
@@ -958,13 +995,7 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         if not overwrite and any(original[f.key] is not None for f in needed):
             raise DownloadError("Неверный файл GGUF уже существует. Проверьте файлы; для замены используйте --overwrite.")
         stage.mkdir(exist_ok=True)
-        _save_publication(fetching, {"pid": os.getpid()})
-        try:
-            output = fetch(stage)
-        finally:
-            # subprocess.run has returned or reaped its direct child on a
-            # normal exception; an abrupt process death leaves this marker.
-            fetching.unlink()
+        output = fetch(stage)
         verify_original()
         backup_dir = stage / "previous"
         backup_dir.mkdir(exist_ok=True)
@@ -1009,27 +1040,151 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
                 **({"publication_recovered": recovered} if recovered else {})}
 
 
+def _custom_plan(repo_id: str, patterns: list[str], target: Path, venv: Path, runner) -> dict:
+    """Фиксируем ответ API, а не человекочитаемую таблицу CLI и не число скачиваний."""
+    command = [str(venv_python(venv)), "-I", "-B", str(HF_CLI_SCRIPT), "--qwen-model-index", repo_id]
+    result = runner(command, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=75)
+    if result.returncode:
+        raise DownloadError(f"Не удалось получить список файлов {repo_id}. Проверьте сеть и доступ к репозиторию.")
+    try:
+        index = json.loads(_stdout(result))
+        revision, rows = index["revision"], index["files"]
+        if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision) or not isinstance(rows, list):
+            raise ValueError
+        if not all(isinstance(row, dict) and isinstance(row.get("name"), str) for row in rows):
+            raise ValueError
+    except (ValueError, KeyError, TypeError) as exc:
+        raise DownloadError("HF не вернул корректный список файлов и ревизию.") from exc
+
+    # Как в huggingface_hub: чувствительно к регистру даже на Windows; папка/ означает папка/*.
+    selected = set()
+    for pattern in patterns:
+        glob = pattern + "*" if pattern.endswith("/") else pattern
+        matches = {i for i, row in enumerate(rows) if fnmatchcase(row["name"], glob)}
+        if not matches:
+            raise DownloadError(f"В {repo_id} нет совпадений для маски: {pattern}")
+        selected.update(matches)
+
+    paths = {rows[i]["name"].casefold() for i in selected}
+    files = []
+    for i in sorted(selected, key=lambda n: rows[n]["name"]):
+        row = rows[i]
+        name = row["name"]
+        size, kind, digest = row.get("size"), row.get("kind"), row.get("digest")
+        parts = name.split("/")
+        if ("\\" in name or any(part in ("", ".", "..") or os.path.isreserved(part) for part in parts)
+                or parts[0].casefold() in {".cache", ".git"} or parts[0].casefold().startswith(".hf-qwen4-")
+                or len(paths) != len(selected)
+                or any("/".join(parts[:k]).casefold() in paths for k in range(1, len(parts)))):
+            raise DownloadError("Выбранные пути HF неоднозначны или не поддерживаются в Windows.")
+        if (type(size) is not int or size < 0 or kind not in ("sha256", "git-sha1")
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}" if kind == "sha256" else r"[a-f0-9]{40}", digest)):
+            raise DownloadError(f"Нет точного размера или хеша: {name}")
+        files.append({"name": name, "size": size, "kind": kind, "digest": digest})
+
+    plan = {"target": str(target), "repo": repo_id, "patterns": patterns, "revision": revision, "files": files}
+    data = json.dumps(plan, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return {**plan, "plan_fingerprint": hashlib.sha256(data.encode("ascii")).hexdigest()}
+
+
+class CustomFileMismatch(DownloadError):
+    pass
+
+
+def _custom_file_ok(target: Path, row: dict) -> bool:
+    path = target / row["name"]
+    for parent in path.parents:
+        if parent == target:
+            break
+        _check_plain(parent, directory=True)
+    identity = _identity(path)
+    if identity is None:
+        return False
+    if identity[2] == row["size"]:
+        with path.open("rb") as stream:
+            if row["kind"] == "git-sha1":
+                # Git считает SHA-1 объекта с заголовком, а не сырого файла.
+                prefix = f"blob {row['size']}\0".encode("ascii")
+                digest = hashlib.file_digest(stream, lambda: hashlib.sha1(prefix, usedforsecurity=False))
+            else:
+                digest = hashlib.file_digest(stream, "sha256")
+        if digest.hexdigest() == row["digest"] and _identity(path) == identity:
+            return True
+    raise CustomFileMismatch(f"Данные не совпадают с ревизией HF: {path}. Выберите отдельную папку.")
+
+
 def download_custom(repo_id: str, patterns: list[str], target: Path, *, execute: bool,
                     max_workers: int = 2, venv: Path | None = None, ensure_network=None,
-                    runner=subprocess.run) -> dict:
+                    planned_fingerprint: str | None = None, runner=subprocess.run) -> dict:
     target = target.expanduser().resolve()
+    managed = model_paths()[0].resolve()
+    if target.is_relative_to(managed) or managed.is_relative_to(target):
+        raise DownloadError("Целевой каталог пересекается с управляемым комплектом GGUF; выберите отдельную папку.")
+    _validate_hf_request(repo_id, patterns, max_workers)
+    _check_plain(target, directory=True)
     if ensure_network is not None:
-        managed = model_paths()[0].resolve()
-        if target.is_relative_to(managed) or managed.is_relative_to(target):
-            raise DownloadError("Целевой каталог пересекается с управляемым комплектом GGUF; выберите отдельную папку.")
         ensure_network()
+    plan = _custom_plan(repo_id, patterns, target, venv or hf_venv(), runner)
+    if planned_fingerprint is not None and planned_fingerprint != plan["plan_fingerprint"]:
+        raise DownloadError("Ревизия или план HF изменились. Повторите предпросмотр.")
     if not execute:
-        result = _run_hf(repo_id, patterns, local_dir=None, dry_run=True,
-                         max_workers=max_workers, venv=venv, runner=runner)
-        if result.returncode != 0:
-            raise DownloadError(f"hf download --dry-run завершился с кодом {result.returncode}")
-        return {"status": "dry_run", "target": str(target), "patterns": patterns, "stdout": _stdout(result)}
+        return {"status": "dry_run", **plan}
+
+    # Скачиваем отдельно: ошибочный или неполный ответ не трогает комплект пользователя.
     target.mkdir(parents=True, exist_ok=True)
-    result = _run_hf(repo_id, patterns, local_dir=target, dry_run=False,
-                     max_workers=max_workers, venv=venv, runner=runner)
-    if result.returncode != 0:
-        raise DownloadError(f"hf download завершился с кодом {result.returncode}: {_stdout(result)[-2000:]}")
-    return {"status": "downloaded", "target": str(target), "patterns": patterns, "stdout": _stdout(result)}
+    with _publication_guard(target):
+        pending = [row for row in plan["files"] if not _custom_file_ok(target,row)]
+        if not pending:
+            return {"status": "already_present", **plan}
+        staging = target / (".hf-qwen4-custom-" + plan["plan_fingerprint"])
+        _check_plain(staging,directory=True)
+        staging.mkdir(exist_ok=True)
+        def fetch(group,*,force=False):
+            # HF CLI интерпретирует --include как glob. Экранируем '[' и
+            # скачиваем только недостающие пути, не весь исходный шаблон.
+            batch=[]
+            budget=0
+            for row in group:
+                literal=row["name"].replace("[","[[]")
+                unit=len(literal.encode("utf-16-le"))//2+64
+                if unit>12000:
+                    raise DownloadError("Имя файла превышает безопасный предел запуска Windows.")
+                if batch and budget+unit>12000:
+                    yield _run_hf(repo_id,batch,local_dir=staging,dry_run=False,revision=plan["revision"],
+                                  max_workers=max_workers,venv=venv,force=force,runner=runner)
+                    batch=[]; budget=0
+                batch.append(literal); budget+=unit
+            if batch:
+                yield _run_hf(repo_id,batch,local_dir=staging,dry_run=False,revision=plan["revision"],
+                              max_workers=max_workers,venv=venv,force=force,runner=runner)
+
+        missing=[]; damaged=[]
+        for row in pending:
+            try:
+                if not _custom_file_ok(staging,row): missing.append(row)
+            except CustomFileMismatch:
+                damaged.append(row)
+        for group,force in ((missing,False),(damaged,True)):
+            for result in fetch(group,force=force):
+                if result.returncode:
+                    raise DownloadError(f"hf download завершился с кодом {result.returncode}: {_stdout(result)[-2000:]}")
+        for row in pending:
+            if not _custom_file_ok(staging,row):
+                raise DownloadError(f"HF завершился без файла: {row['name']}")
+        for row in pending:
+            if _custom_file_ok(target,row):
+                continue
+            dst=target/row["name"]; dst.parent.mkdir(parents=True,exist_ok=True)
+            src=staging/row["name"]
+            if os.name=="nt":
+                src.rename(dst)  # Не замещаем файл, появившийся во время скачивания.
+            else:
+                os.link(src,dst); src.unlink()
+        for row in plan["files"]:
+            if not _custom_file_ok(target,row):
+                raise DownloadError(f"Не удалось подтвердить опубликованный файл: {row['name']}")
+    return {"status": "downloaded", **plan}
 
 
 def _require_embedded_main() -> None:
@@ -1080,12 +1235,17 @@ def main(argv: list[str] | None = None) -> int:
     mode2.add_argument("--dry-run", action="store_true")
     mode2.add_argument("--execute", action="store_true")
     custom.add_argument("--max-workers", type=int, default=2)
+    custom.add_argument("--planned-fingerprint", help="отказ при изменении подтверждённого плана")
+    custom.add_argument("--plan-json", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.command=="download-custom" and args.plan_json and not args.dry_run:
+        custom.error("--plan-json requires --dry-run")
     try:
         _require_embedded_main()
         if args.command == "status":
             result = inspect_installation(verify_hashes=args.verify_hashes)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            # JSON читает PowerShell как UTF-8 даже на Windows с локальной кодовой страницей.
+            print(json.dumps(result, ensure_ascii=True, indent=2))
             return 3 if args.verify_hashes and result["model"]["state"] != "installed" else 0
         with hf_venv_guard(ROOT):
             if args.command == 'recover-current':
@@ -1124,16 +1284,26 @@ def main(argv: list[str] | None = None) -> int:
                     print(result["stdout"])
             else:
                 result = download_custom(args.repo_id, args.include, args.target, execute=args.execute,
-                                         max_workers=args.max_workers, ensure_network=validate_hf_for_network)
-                print_console(f"[{result['status'].upper()}] Target: {result['target']}")
-                if result.get("stdout"):
-                    print(result["stdout"])
+                                         max_workers=args.max_workers, ensure_network=validate_hf_for_network,
+                                         planned_fingerprint=args.planned_fingerprint)
+                if args.plan_json:
+                    print(json.dumps(result, ensure_ascii=True))
+                    return 0
+                print_console(f"[{result['status'].upper()}] {result['repo']} @ {result['revision']}")
+                print(f"Target: {result['target']}")
+                for item in result["files"]:
+                    print(f"  {item['size']} B  {item['name']}")
+                if not args.execute:
+                    print(f"--planned-fingerprint {result['plan_fingerprint']}")
         return 0
     except (OSError, ValueError, DownloadError, HfEnvironmentBusy, subprocess.SubprocessError) as exc:
-        print_console(f"[ERROR] {exc}", file=sys.stderr)
+        if args.command == "download-custom" and args.plan_json:
+            print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=True))
+        else:
+            print_console(f"[ERROR] {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print_console("Interrupted. HF downloads can be resumed by running the same command again.", file=sys.stderr)
+        print_console("Прервано. Перед повтором проверьте, что процесс HF завершён, и заново откройте план загрузки.", file=sys.stderr)
         return 130
 
 

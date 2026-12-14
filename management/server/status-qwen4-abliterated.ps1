@@ -85,13 +85,8 @@ try {
 } catch {}
 
 $gpuUsed = $null; $gpuFree = $null
-try {
-    $gpu = & nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader,nounits 2>$null
-    if ($LASTEXITCODE -eq 0 -and $gpu) {
-        $parts = ([string]($gpu | Select-Object -First 1)).Split(",")
-        if ($parts.Count -ge 2) { $gpuUsed = $parts[0].Trim(); $gpuFree = $parts[1].Trim() }
-    }
-} catch {}
+$gpu = Get-QwenGpuTelemetry
+if ($null -ne $gpu) { $gpuUsed = $gpu.UsedMiB; $gpuFree = $gpu.FreeMiB }
 
 $procWs = $null; $procPrivate = $null
 if ($managed) {

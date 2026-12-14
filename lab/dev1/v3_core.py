@@ -143,7 +143,7 @@ def performance_prompt():
 def case(profile, workload, label, *, seed=137, target=110000, repeat=0, reason=''):
     if workload not in ('cold','warm','quality','tools','probe','final-warm'): raise ValueError('unknown workload')
     if not valid_id(label): raise ValueError('unsafe case ID')
-    if not integer(seed) or not integer(target) or not 100000 <= target <= 125000 or not integer(repeat) or repeat < 0: raise ValueError('bad workload parameters')
+    if not integer(seed) or not 0 <= seed <= 2**32-1 or not integer(target) or not 100000 <= target <= 125000 or not integer(repeat) or repeat < 0: raise ValueError('bad workload parameters')
     c = dict(id=label, profile=profile.as_dict(), workload=workload, seed=seed, target=target, repeat=repeat, reason=reason)
     c['key'] = digest({k:v for k,v in c.items() if k not in ('id','reason')})
     return c

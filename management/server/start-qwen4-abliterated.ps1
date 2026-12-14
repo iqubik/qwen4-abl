@@ -27,6 +27,20 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
 
+function Test-QwenStartupHealth {
+    param($Response)
+    return ($null -ne $Response -and $Response -isnot [array] -and
+        $Response.status -is [string] -and $Response.status -ceq 'ok')
+}
+
+function Assert-QwenStartupOwner {
+    param($Process, [int]$Port)
+    # Успешный ответ на smoke мог прийти уже перед завершением процесса.
+    Assert-QwenListenerOwner -Port $Port -ExpectedId $Process.Id
+    $Process.Refresh()
+    if ($Process.HasExited) { throw "llama-server exited during startup (exit $($Process.ExitCode))." }
+}
+
 function Confirm-QwenStartupSmoke {
     param($Response, [string]$ExpectedModel, [double]$ElapsedSeconds)
     # Сравнение PowerShell с массивом работает как фильтр. Сначала проверяем типы.
@@ -63,11 +77,7 @@ if ($Port -eq 0) { $Port = [int]$config.Port }
 $hostAddress = [string]$config.Host
 Assert-QwenLocalLaunchEndpoint -Address $hostAddress -Port $Port
 # Невалидная конфигурация не должна останавливать уже работающий сервер.
-foreach ($name in @('ModelAlias','FitMode','LoadMode','LazyMode')) {
-    if ($config[$name] -isnot [string] -or [string]::IsNullOrWhiteSpace($config[$name])) {
-        throw "Missing or invalid server option: $name."
-    }
-}
+Assert-QwenLaunchTokens -Config $config
 $startupTimeout = $config['StartupTimeoutSeconds']
 if ($config['VerboseLogging'] -isnot [bool] -or $startupTimeout -isnot [int] -or
     $startupTimeout -lt 1 -or $startupTimeout -gt 3600 -or $ContextSize -lt 4096 -or $ContextSize -gt 1048576) {
@@ -92,7 +102,7 @@ $effectiveUBatchSize = if ($UBatchSize -gt 0) { $UBatchSize } else { [int]$confi
 $effectiveThreads = if ($Threads -gt 0) { $Threads } else { [int]$config.Threads }
 $effectiveThreadsBatch = $ThreadsBatch
 $effectiveFitTarget = Get-QwenEffectiveFitTarget -FitTarget $FitTarget
-$effectiveMtpDraftNMax = if ($MtpDraftNMax -gt 0) { $MtpDraftNMax } else { [int]$config.MtpDraftNMax }
+$effectiveMtpDraftNMax = if (-not $EnableMtp) { 0 } elseif ($MtpDraftNMax -gt 0) { $MtpDraftNMax } else { [int]$config.MtpDraftNMax }
 if ($effectiveBatchSize -lt 1 -or $effectiveUBatchSize -lt 1 -or $effectiveThreads -lt 1) {
     throw "Effective batch, ubatch and thread values must all be positive."
 }
@@ -307,7 +317,7 @@ while ((Get-Date) -lt $deadline) {
     try {
         Assert-QwenListenerOwner -Port $Port -ExpectedId $process.Id
         $health = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/health" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
-        if ($health.status -eq "ok" -and (Get-QwenListenerOwner -Port $Port) -eq $process.Id) {
+        if ((Test-QwenStartupHealth -Response $health) -and (Get-QwenListenerOwner -Port $Port) -eq $process.Id) {
             $inventory = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/models" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
             Assert-QwenListenerOwner -Port $Port -ExpectedId $process.Id
             $slotResponse = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/slots" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
@@ -349,6 +359,7 @@ try {
         -ApiKey $apiKey -Method POST -Body $startupBody -TimeoutSec $script:QwenStartupInferenceTimeoutSeconds
     $startupSmokeClock.Stop()
     $smokeTiming = Confirm-QwenStartupSmoke -Response $startupResult -ExpectedModel $config.ModelAlias -ElapsedSeconds $startupSmokeClock.Elapsed.TotalSeconds
+    Assert-QwenStartupOwner -Process $process -Port $Port
     Write-QwenConsoleLine "Inference smoke PASS: QWEN4-STARTUP-OK ($smokeTiming)"
 } catch {
     Write-QwenConsoleLine "Server started and API readiness passed, but inference smoke failed: $($_.Exception.Message)"

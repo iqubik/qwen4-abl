@@ -18,7 +18,7 @@ class TelemetryAuditTest(unittest.TestCase):
         self.clock=FakeClock(); self.abort=Mock(); self.host=Mock(spec=Host)
         self.host.min_free_ram_mib=512; self.host.min_free_vram_mib=28
         self.host.pressure_free_ram_mib=3072; self.host.pressure_free_vram_mib=192
-        self.host.pressure_commit_available_mib=2048; self.host.memory_critical_samples=2
+        self.host.pressure_commit_available_mib=2048; self.host.memory_critical_samples=2; self.host.gpu_index=0
         self.host.memory_guard_config=Mock(return_value={'min_free_ram_mib':512,'min_free_vram_mib':28})
         self.gpu={'index':0,'name':'mock','uuid':'GPU-MOCK','memory.total':11264,
                   'memory.used':1264,'memory.free':10000,'utilization.gpu':0,
@@ -95,6 +95,44 @@ class TelemetryAuditTest(unittest.TestCase):
         with self.sequence(self.gpu|{'temperature.gpu':90},self.gpu|{'temperature.gpu':89}):
             self.telemetry.sample(); self.telemetry.sample()
         self.assertIsNone(self.telemetry.hard_error)
+
+    def test_ready_transition_during_sample_entry_does_not_consume_two_ticks(self):
+        t=self.telemetry
+        t.phase='startup'
+        starts=[]
+        real_sample=t.sample
+        def enter():
+            if not starts: t.set_phase('ready')
+            return real_sample()
+        def gpu(_):
+            starts.append(self.clock())
+            self.clock.advance((.1,.1,.25,.1)[len(starts)-1])
+            if len(starts)==4: t.stop.set()
+            return self.gpu|{'temperature.gpu':89}
+        def wait(delay):
+            if t.wake.is_set(): return True
+            self.clock.advance(delay)
+            return False
+        def immediate_thread(*,target,daemon):
+            return Mock(start=target)
+        with patch.object(t,'sample',side_effect=enter), patch.object(t.wake,'wait',side_effect=wait), \
+             patch('v3_host.gpu_sample',side_effect=gpu), patch('v3_host.threading.Thread',side_effect=immediate_thread):
+            t.start()
+        self.assertEqual(starts,[0,5,10,15])
+        self.assertIsNone(t.stop_code)
+
+    def test_hot_gap_cannot_be_cleared_by_late_cool_sample(self):
+        with self.sequence(self.gpu|{'temperature.gpu':90},self.gpu):
+            self.telemetry.sample(); self.clock.advance(12); self.telemetry.sample()
+        self.assertEqual(self.telemetry.stop_code,'TELEMETRY_LOST')
+        self.assertEqual(self.telemetry.summary()['telemetry_status'],'STOPPED')
+
+    def test_gpu_error_cannot_undo_a_terminal_stop(self):
+        self.telemetry._fail('already stopped','THERMAL_LIMIT')
+        with self.sequence(RuntimeError('mock sensor error')):
+            row=self.telemetry.sample()
+        self.assertEqual(row['telemetry_status'],'STOPPED')
+        self.assertEqual(self.telemetry.stop_code,'THERMAL_LIMIT')
 
     def test_two_consecutive_valid_90_samples_stop(self):
         t=Telemetry(self.host,Path(self.tmp.name)/'hot.jsonl',lambda:None,self.abort,
@@ -268,7 +306,7 @@ class TelemetryAuditTest(unittest.TestCase):
                 gpu_sample(self.host)
 
     def test_prelaunch_91_celsius_refuses_to_spawn_backend(self):
-        host=Mock(spec=Host); host.assert_exclusive.return_value=None
+        host=self.host; host.assert_exclusive.return_value=None
         t=Path(self.tmp.name)/'prelaunch'
         server=OwnedServer(host,Profile(),'',t)
         with patch('v3_host.system_memory',return_value={'free_ram_gib':16}), \
@@ -311,8 +349,77 @@ class TelemetryAuditTest(unittest.TestCase):
         evidence = json.loads((folder / 'prelaunch.json').read_text(encoding='utf-8'))
         self.assertEqual([x['gpu']['temperature.gpu'] for x in evidence['samples']], [90, 89])
 
+    def test_late_prelaunch_heat_requires_confirmation_before_spawn(self):
+        folder=Path(self.tmp.name)/'late-heat'
+        folder.mkdir()
+        server=OwnedServer(self.host,Profile(),'',folder)
+        hot=self.gpu|{'temperature.gpu':90.5}
+        with patch('v3_host.system_memory',side_effect=[{'free_ram_gib':0.4},{'free_ram_gib':8},{'free_ram_gib':8}]), \
+             patch('v3_host.time.sleep'), self.sequence(self.gpu,hot,hot), patch('v3_host.subprocess.Popen') as popen:
+            with self.assertRaises(ThermalLimit):
+                server.start()
+        popen.assert_not_called()
+        evidence=json.loads((folder/'prelaunch.json').read_text(encoding='utf-8'))
+        self.assertEqual(len(evidence['samples']),3)
+
+    def test_ready_sample_cannot_prove_memory_during_inference(self):
+        self.telemetry.set_phase('ready')
+        with self.sequence(self.gpu, RuntimeError('missing GPU sample'),self.gpu):
+            self.telemetry.sample()
+            self.telemetry.set_phase('inference')
+            self.telemetry.sample()
+            lost=self.telemetry.summary()
+            self.assertFalse(lost['memory_safe'])
+            self.assertEqual(lost['inference_memory_samples'],0)
+            self.telemetry.sample()
+            self.assertTrue(self.telemetry.summary()['memory_safe'])
+
+    def test_gpu_rejects_wrong_index_and_free_above_total(self):
+        for index,total,free in ((1,11264,10000),(0,200,800),(0,0,0)):
+            with self.subTest(index=index,total=total,free=free):
+                row=(f'{index}, GPU, UUID, {total}, 0, {free}, 0, 83, 100, 1500, 5000, mock','')
+                with patch('v3_host.run_capture',return_value=row), self.assertRaises(RuntimeError):
+                    gpu_sample(self.host)
+
+    def test_cleanup_releases_resources_even_when_telemetry_and_wait_fail(self):
+        server=OwnedServer(self.host,Profile(),'',Path(self.tmp.name))
+        server.telemetry=Mock(); server.telemetry.close.side_effect=RuntimeError('telemetry failure')
+        server.proc=Mock(); server.proc.wait.side_effect=subprocess.TimeoutExpired('fixture',10)
+        server.job=Mock(); server.stdout=Mock(); server.stderr=Mock(); server.keydir=Mock()
+        with patch.object(server,'abort',return_value=True), self.assertRaises(subprocess.TimeoutExpired):
+            server.close()
+        server.proc.kill.assert_called_once()
+        server.job.close.assert_called_once()
+        server.stdout.close.assert_called_once()
+        server.stderr.close.assert_called_once()
+        server.keydir.cleanup.assert_called_once()
+
+    def test_owned_exit_detects_self_exit_even_with_zero_return_code(self):
+        for code in (0,17):
+            with self.subTest(code=code):
+                server=OwnedServer(self.host,Profile(),'',Path(self.tmp.name))
+                server.proc=Mock(); server.proc.poll.return_value=None
+                server.telemetry=Mock(); server.job=Mock()
+                server.telemetry.close.side_effect=lambda: setattr(server.proc.poll,'return_value',code)
+                with patch('v3_host.port_open',return_value=False), self.assertRaisesRegex(RuntimeError,'before shutdown'):
+                    server.__exit__(None,None,None)
+                server.proc.wait.assert_called_once_with(timeout=10)
+                server.job.close.assert_called_once()
+
+    def test_invalid_memory_is_uncertainty_not_safe_or_low(self):
+        bad=[{'free_ram_gib':10,'total_ram_gib':9},
+             {'free_ram_gib':8,'commit_available_gib':2,'commit_limit_gib':1}]
+        for i,row in enumerate(bad):
+            folder=Path(self.tmp.name)/('invalid-memory-'+str(i)); folder.mkdir()
+            server=OwnedServer(self.host,Profile(),'',folder)
+            with self.subTest(row=row), patch('v3_host.system_memory',return_value=row), \
+                 patch('v3_host.subprocess.Popen') as popen:
+                with self.assertRaises(TelemetryLost): server.start()
+                popen.assert_not_called()
+            self.assertEqual(json.loads((folder/'prelaunch.json').read_text())['stop_code'],'TELEMETRY_LOST')
+
     def test_missing_initial_gpu_sample_refuses_to_spawn_backend(self):
-        host=Mock(spec=Host); host.assert_exclusive.return_value=None
+        host=self.host; host.assert_exclusive.return_value=None
         server=OwnedServer(host,Profile(),'',Path(self.tmp.name)/'no-initial')
         with patch('v3_host.system_memory',return_value={'free_ram_gib':16}), \
              patch('v3_host.gpu_sample',side_effect=subprocess.TimeoutExpired('nvidia-smi',5)), \

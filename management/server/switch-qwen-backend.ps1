@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId,
-    [switch]$ConfirmRunningRestart
+    [switch]$ConfirmRunningRestart,
+    [string]$MenuSwitchTicket = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,12 +11,53 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\..\core\server_profile.ps1')
 . (Join-Path $PSScriptRoot '..\..\core\backend_preflight.ps1')
 
+function Assert-QwenSwitchLaunchSettings {
+    param([System.Collections.IDictionary]$Config, [System.Collections.IDictionary]$Overrides)
+    Assert-QwenLaunchTokens -Config $Config
+    if ($Config['UseApiKey'] -isnot [bool] -or ($Config['UseApiKey'] -and
+            ([string]::IsNullOrWhiteSpace($Config['ApiKeyFile']) -or
+             [string]::IsNullOrWhiteSpace($Config['ApiKeyEnvironmentVariable'])))) {
+        throw 'Missing or invalid API key configuration.'
+    }
+    $timeout = $Config['StartupTimeoutSeconds']
+    if ($Config['VerboseLogging'] -isnot [bool] -or $timeout -isnot [int] -or $timeout -lt 1 -or $timeout -gt 3600) {
+        throw 'Invalid verbosity or startup timeout in server configuration.'
+    }
+    # Проверяем те же пределы и условные значения, которые применяет лаунчер.
+    $ranges = [ordered]@{
+        ContextSize = @(4096,1048576); Port = @(1,65535); BatchSize = @(1,2048)
+        UBatchSize = @(1,2048); Threads = @(1,128); ThreadsBatch = @(0,128)
+        FitTarget = @(0,8192); MtpDraftNMax = @(1,16)
+    }
+    $effective = @{}
+    foreach ($name in $ranges.Keys) {
+        if ($name -eq 'MtpDraftNMax' -and -not $Overrides['EnableMtp']) { continue }
+        $value = if ($Overrides.Contains($name)) { $Overrides[$name] }
+                 elseif ($name -in @('ThreadsBatch','FitTarget')) { 0 }
+                 else { $Config[$name] }
+        if ($value -isnot [int] -or $value -lt $ranges[$name][0] -or $value -gt $ranges[$name][1]) {
+            throw "Invalid effective launch parameter: $name."
+        }
+        $effective[$name] = $value
+    }
+    Assert-QwenLocalLaunchEndpoint -Address $Config.Host -Port $effective.Port
+    if ($effective.UBatchSize -gt $effective.BatchSize) { throw 'UBatchSize cannot exceed BatchSize.' }
+    foreach ($name in 'CacheTypeK','CacheTypeV') {
+        $value = if ($Overrides.Contains($name)) { $Overrides[$name] } else { $Config[$name] }
+        if ($value -notin @('q4_0','q5_0','q8_0')) { throw "Invalid effective launch parameter: $name." }
+    }
+}
+
 function Invoke-QwenSwitchPreflight {
-    param([string]$TargetBackend, [bool]$EnableMtp)
-    $null = Get-QwenLoraArguments -Config (Get-QwenConfig -BackendId $TargetBackend)
+    param([string]$TargetBackend, [bool]$EnableMtp, [int]$ThreadsBatch=0)
+    $config = Get-QwenConfig -BackendId $TargetBackend
+    $null = Get-QwenLoraArguments -Config $config
     $args = @{ BackendId = $TargetBackend; Quiet = $true }
     if ($EnableMtp) { $args.EnableMtp = $true }
-    $null = & (Join-Path $PSScriptRoot '..\..\testing\smoke\test-backend.ps1') @args
+    $checked = & (Join-Path $PSScriptRoot '..\..\testing\smoke\test-backend.ps1') @args
+    if ($ThreadsBatch -gt 0 -and -not (Test-QwenBackendOption -HelpText $checked.HelpText -Option '--threads-batch')) {
+        throw "Backend '$TargetBackend' cannot preserve --threads-batch."
+    }
 }
 
 function Get-QwenSwitchStartParameters {
@@ -183,11 +225,14 @@ function Confirm-QwenSwitchServerReady {
 function Invoke-QwenBackendSwitch {
     param(
         [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$TargetBackendId,
-        [switch]$ConfirmRunningRestart
+        [switch]$ConfirmRunningRestart,
+        [string]$MenuSwitchTicket = ''
     )
 
     $backendSwitchLease = Open-QwenLifecycleLease
     try {
+    $configPath = Get-QwenConfigPath
+    $configSnapshot = [IO.File]::ReadAllBytes($configPath)
     $previous = Get-QwenConfig
     if ($TargetBackendId -eq $previous.BackendId) {
         Write-Host "$($previous.BackendName) уже выбран. Перезапуск не требуется."
@@ -196,28 +241,37 @@ function Invoke-QwenBackendSwitch {
     $previousPaths = Get-QwenPaths -Config $previous
     $targetConfig = Get-QwenConfig -BackendId $TargetBackendId
     $targetPaths = Get-QwenPaths -Config $targetConfig
+    $expectedSelection = Get-QwenBackendSelectorBytes -Bytes $configSnapshot -BackendId $TargetBackendId
+
     $null = Get-QwenVisionPath -Config $targetConfig
     foreach ($required in @($targetPaths.Server,$targetPaths.Shard1,$targetPaths.Shard2)) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Backend file is missing: $required" }
     }
 
-    $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port ([int]$previous.Port) -RecoverListener
-    $wasRunning = $null -ne $oldTarget.Process -and -not $oldTarget.Process.HasExited
     $startParameters = @{}
     $mtpEnabled = $false
-    $oldTicket = Get-QwenStartTargetIdentity -Target $oldTarget -RequestedPort $oldTarget.Port
     $oldContext = [int]$previous.ContextSize
     $oldPort = [int]$previous.Port
+    $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort
+    try {
+        $oldTicket = Get-QwenStartTargetIdentity -Target $oldTarget -RequestedPort $oldTarget.Port
+        # Между подтверждением меню и захватом блокировки процесс мог смениться.
+        if ($MenuSwitchTicket -and $MenuSwitchTicket -cne $oldTicket) {
+            throw 'The server state changed after menu confirmation. Reopen the switch action.'
+        }
+        $wasRunning = $oldTicket -cne 'stopped'
+        if ($wasRunning) {
+            $oldInfo = Get-QwenProcessById -ProcessId $oldTarget.ProcessId
+            if (-not $oldInfo) { throw 'Cannot verify the running server command line; switch was not started.' }
+            $oldProfile = Get-QwenLaunchProfile -CommandLine ([string]$oldInfo.CommandLine)
+            $startParameters = Get-QwenSwitchStartParameters -Profile $oldProfile
+            $mtpEnabled = [bool]$startParameters['EnableMtp']
+            if ($startParameters.Contains('ContextSize')) { $oldContext = [int]$startParameters.ContextSize }
+            $oldPort = $oldTarget.Port
+            $startParameters['Port'] = $oldPort
+        }
+    } finally { if ($oldTarget.Process) { $oldTarget.Process.Dispose() } }
     if ($wasRunning) {
-        $oldInfo = Get-QwenProcessById -ProcessId $oldTarget.ProcessId
-        if (-not $oldInfo) { $oldTarget.Process.Dispose(); throw 'Cannot verify the running server command line; switch was not started.' }
-        $oldProfile = Get-QwenLaunchProfile -CommandLine ([string]$oldInfo.CommandLine)
-        $startParameters = Get-QwenSwitchStartParameters -Profile $oldProfile
-        $mtpEnabled = [bool]$startParameters['EnableMtp']
-        if ($startParameters.Contains('ContextSize')) { $oldContext = [int]$startParameters.ContextSize }
-        $oldPort = $oldTarget.Port
-        $startParameters['Port'] = $oldPort
-        $oldTarget.Process.Dispose()
         Write-QwenConsoleLine "Текущий сервер будет перезапущен; активный KV-кэш сбросится. История OpenCode сохранится. MTP: $(if($mtpEnabled){'ON'}else{'OFF'})."
         if (-not $ConfirmRunningRestart) {
             $answer = Read-Host 'Продолжить переключение? (y/N)'
@@ -225,7 +279,13 @@ function Invoke-QwenBackendSwitch {
         }
     }
 
-    Invoke-QwenSwitchPreflight -TargetBackend $TargetBackendId -EnableMtp $mtpEnabled
+    Assert-QwenSwitchLaunchSettings -Config $targetConfig -Overrides $startParameters
+    if ($wasRunning) {
+        Assert-QwenSwitchLaunchSettings -Config $previous -Overrides $startParameters
+        $null = Get-QwenVisionPath -Config $previous
+        Invoke-QwenSwitchPreflight -TargetBackend $previous.BackendId -EnableMtp $mtpEnabled -ThreadsBatch ([int]$startParameters['ThreadsBatch'])
+    }
+    Invoke-QwenSwitchPreflight -TargetBackend $TargetBackendId -EnableMtp $mtpEnabled -ThreadsBatch ([int]$startParameters['ThreadsBatch'])
     $modelJournal = Join-Path (Split-Path -Parent $targetPaths.Shard1) '.hf-qwen4-download\publication.json'
     if (Test-Path -LiteralPath $modelJournal) {
         throw 'Model publication is incomplete. Recover it in the Hugging Face model manager before switching backends.'
@@ -235,9 +295,12 @@ function Invoke-QwenBackendSwitch {
     # Отказ до начала изменения не является откатом: иначе сервер,
     # вышедший сам во время preflight, был бы запущен без нового подтверждения.
     $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort
-    try { Assert-QwenMenuStartTicket -Target $oldTarget -RequestedPort $oldPort -Ticket $oldTicket -Restart $wasRunning }
-    catch { if ($oldTarget.Process) { $oldTarget.Process.Dispose() }; throw }
-    $configSnapshot = [IO.File]::ReadAllBytes($previousPaths.ConfigFile)
+    try {
+        Assert-QwenMenuStartTicket -Target $oldTarget -RequestedPort $oldPort -Ticket $oldTicket -Restart $wasRunning
+        if (-not (Test-QwenSameConfigBytes ([IO.File]::ReadAllBytes($previousPaths.ConfigFile)) $configSnapshot)) {
+            throw 'Config changed after backend switch preflight. No process was stopped.'
+        }
+    } catch { if ($oldTarget.Process) { $oldTarget.Process.Dispose() }; throw }
     $targetLaunchAttempted = $false
     try {
         if ($wasRunning) {
@@ -245,7 +308,7 @@ function Invoke-QwenBackendSwitch {
             if (Test-QwenPortListening -Port $oldPort) { throw "Old server port $oldPort was not released." }
         }
 
-        Set-QwenActiveBackend -BackendId $TargetBackendId
+        Set-QwenActiveBackendInFile -Path $previousPaths.ConfigFile -BackendId $TargetBackendId -ExpectedBytes $configSnapshot
         $selected = Get-QwenConfig
         if ($selected.BackendId -ne $TargetBackendId) { throw 'Config verification failed: target backend was not selected.' }
 
@@ -255,8 +318,13 @@ function Invoke-QwenBackendSwitch {
             if (-not (Confirm-QwenSwitchServerReady -Config $selected -Paths $targetPaths -Port $oldPort -Context $oldContext)) {
                 throw 'Target backend did not pass the post-start readiness and ownership check.'
             }
-            Write-Host $started
         }
+        # Загрузка модели может идти долго. Проверка при записи не доказывает,
+        # что пользователь не изменил конфигурацию до завершения запуска.
+        if (-not (Test-QwenSameConfigBytes ([IO.File]::ReadAllBytes($previousPaths.ConfigFile)) $expectedSelection)) {
+            throw 'Configuration changed before backend switch completion.'
+        }
+        if ($wasRunning) { Write-Host $started }
         Write-QwenConsoleLine "Выбран backend: $($targetConfig.BackendName); $(if($wasRunning){'сервер READY'}else{'сервер оставлен остановленным'})."
     } catch {
         if ($_.Exception.Data['QwenChildExitUnconfirmed']) {
@@ -280,21 +348,20 @@ function Invoke-QwenBackendSwitch {
 
         $configRestored = $false
         try {
-            $current = Get-QwenConfig
-            if ($current.BackendId -ne $previous.BackendId) {
-                Restore-QwenConfigSnapshot -Path $previousPaths.ConfigFile -Bytes $configSnapshot
+            $actualBytes = [IO.File]::ReadAllBytes($previousPaths.ConfigFile)
+            if (-not (Test-QwenSameConfigBytes $actualBytes $configSnapshot)) {
+                if (-not (Test-QwenSameConfigBytes $actualBytes $expectedSelection)) {
+                    throw 'Configuration was edited outside this switch; the external version was preserved.'
+                }
+                Restore-QwenConfigSnapshot -Path $previousPaths.ConfigFile -Bytes $configSnapshot -ExpectedBytes $expectedSelection
+            }
+            if (-not (Test-QwenSameConfigBytes ([IO.File]::ReadAllBytes($previousPaths.ConfigFile)) $configSnapshot)) {
+                throw 'Rollback configuration no longer matches the original bytes.'
             }
             $verified = Get-QwenConfig
             if ($verified.BackendId -ne $previous.BackendId) { throw 'active selector does not match the previous backend' }
             $configRestored = $true
-        } catch {
-            try {
-                Restore-QwenConfigSnapshot -Path $previousPaths.ConfigFile -Bytes $configSnapshot
-                $verified = Get-QwenConfig
-                if ($verified.BackendId -ne $previous.BackendId) { throw 'active selector does not match the previous backend' }
-                $configRestored = $true
-            } catch { $rollback.Add("previous config restore failed: $($_.Exception.Message)") }
-        }
+        } catch { $rollback.Add("previous config restore failed: $($_.Exception.Message)") }
 
         $previousServerReady = $false
         $previousServerDetail = 'the server was stopped before this operation'
@@ -338,5 +405,5 @@ function Invoke-QwenBackendSwitch {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-QwenBackendSwitch -TargetBackendId $BackendId -ConfirmRunningRestart:$ConfirmRunningRestart
+    Invoke-QwenBackendSwitch -TargetBackendId $BackendId -ConfirmRunningRestart:$ConfirmRunningRestart -MenuSwitchTicket $MenuSwitchTicket
 }
