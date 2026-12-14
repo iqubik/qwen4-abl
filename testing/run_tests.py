@@ -70,6 +70,7 @@ CATEGORY_BY_MODULE = {
     "test_powershell_contracts": "integration",
     "test_quality_lab": "unit",
     "test_repository_layout": "integration",
+    "test_startup_check": "integration",
     "test_testgate": "integration",
     "test_test_timing": "unit",
     "test_v3_api": "unit",

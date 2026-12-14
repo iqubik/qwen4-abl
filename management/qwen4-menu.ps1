@@ -15,23 +15,69 @@ $env:TEMP = $script:ProjectTemp
 $env:TMP = $script:ProjectTemp
 $env:TMPDIR = $script:ProjectTemp
 $script:Version = '1.2.6'
+$script:InstallationReport = $null
+# Canonical public URL; also available from source ZIPs without a Git remote.
+$script:RepositoryUrl = 'https://github.com/iqubik/qwen4-abl'
 . (Join-Path $PSScriptRoot '..\core\child_process.ps1')
 . (Join-Path $PSScriptRoot '..\core\server_profile.ps1')
 . (Join-Path $PSScriptRoot '..\core\common.ps1')
+. (Join-Path $PSScriptRoot '..\core\lifecycle.ps1')
 
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
     $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 } catch {}
 
-function Write-Header {
+function Get-QwenHeaderStatusParts {
+    param([string]$RootPath, [string]$Version, [datetime]$Timestamp,
+          [int]$Width = 0, [string]$HomePath = $env:USERPROFILE)
+    $description = 'Сервер, тесты и утилиты'
+    $stamp = $Timestamp.ToString('yyyy-MM-dd HH:mm:ss')
+    $versionText = "v$Version"
+    $path = $RootPath
+    if ($Width -gt 0) {
+        if ($Width -lt 65) { $description = 'Управление' }
+        $available = [Math]::Max(1, $Width - 11 - $description.Length - $versionText.Length - $stamp.Length)
+        if ($path.Length -gt $available -and $HomePath) {
+            $prefix = $HomePath.TrimEnd('\','/') + '\'
+            if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $path = '~\' + $path.Substring($prefix.Length)
+            }
+        }
+        if ($path.Length -gt $available) {
+            $left = [Math]::Min(6, [int][Math]::Floor(($available - 1) / 2))
+            $right = $available - 1 - $left
+            $path = $path.Substring(0,$left) + '…' + $path.Substring($path.Length - $right)
+        }
+    }
+    '  '
+    New-QwenStatusPart $description 'Gray'
+    ' | '
+    New-QwenStatusPart $versionText 'Cyan'
+    ' | '
+    New-QwenStatusPart $path 'Gray'
+    ' | '
+    New-QwenStatusPart $stamp 'DarkGray'
+}
+
+function Clear-QwenMenuScreen {
     if (-not [Console]::IsOutputRedirected) { Clear-Host }
+}
+
+function Write-Header {
+    Clear-QwenMenuScreen
+    $width = 0
+    if (-not [Console]::IsOutputRedirected) {
+        try { $width = [Math]::Max(0, [Console]::WindowWidth - 1) } catch {}
+    }
+    $color = Test-QwenTestGateConsoleColor
     Write-Host ''
-    Write-Host '  QWEN4 LOCAL LAB' -ForegroundColor Cyan
-    Write-Host '  Управление сервером, тестами и инструментами' -ForegroundColor DarkGray
-    Write-Host ('  Launcher {0} | {1}' -f $script:Version, $script:Root) -ForegroundColor DarkGray
-    Write-Host ('  {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -ForegroundColor DarkGray
-    Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
+    Write-QwenStatusRow -UseColor $color -Parts @(
+        '  ', (New-QwenStatusPart 'QWEN4 LOCAL LAB' 'Cyan'), ' | ',
+        (New-QwenStatusPart $script:RepositoryUrl 'Gray'))
+    Write-QwenStatusRow -UseColor $color -Parts @(Get-QwenHeaderStatusParts -RootPath $script:Root -Version $script:Version -Timestamp (Get-Date) -Width $width)
+    $ruleWidth = if ($width -gt 3) { [Math]::Min(76, $width - 2) } else { 76 }
+    Write-QwenStatusRow -UseColor $color -Parts @((New-QwenStatusPart ('  ' + ('-' * $ruleWidth)) 'DarkGray'))
 }
 
 function Get-CommonPrefix {
@@ -341,14 +387,15 @@ function Get-EntryCatalog {
             CacheTypeV = @{ Label = 'Тип V-cache'; Choices = @('q8_0','q5_0','q4_0'); Advanced = $true }
             FitTarget = @{ Label = 'Запас VRAM для fit, MiB'; Advanced = $true }
             FlashAttention = @{ Label = 'Flash Attention'; Advanced = $true }
-        } -AskSwitches @('EnableMtp','Restart'))
+            EnableMtp = @{ Default = 'Y' }
+        } -AskSwitches @('EnableMtp'))
         (New-EntryDefinition -Id 'stop' -File 'management/server/stop-qwen4-abliterated.ps1' -Title 'Остановить сервер' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Останавливает только процесс, принадлежащий этому пакету.' -Risk 'ServerMutation' -Aliases @('stop','остановить') -Order 2)
         (New-EntryDefinition -Id 'status' -File 'management/server/status-qwen4-abliterated.ps1' -Title 'Статус сервера и памяти' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Health, PID, фактические параметры запуска, слот, RAM, VRAM и pagefile.' -Risk 'ReadOnly' -Aliases @('status','состояние') -Order 3)
         (New-EntryDefinition -Id 'switch-backend' -File 'management/server/switch-qwen-backend.ps1' -Title 'Переключить backend' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Штатно переключить LM Studio / upstream с безопасным rollback.' -Risk 'ServerMutation' -Aliases @('backend-switch','переключить backend','бэкенд') -Order 4 -Prompts @{ BackendId = @{ Label = 'Backend (lmstudio / upstream)'; Choices = @('lmstudio','upstream') } })
         (New-EntryDefinition -Id 'install-upstream' -File 'management/server/install-upstream.ps1' -Title 'Скачать / проверить upstream llama.cpp' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Официальный b13145 CUDA 12.4 release; при корректной установке ничего не скачивает.' -Risk 'BackendInstall' -Aliases @('install-upstream','download-upstream','upstream-install') -Order 5)
         (New-EntryDefinition -Id 'rotate-key' -File 'management/server/rotate-api-key.ps1' -Title 'Ротация API-ключа' -Group 'УПРАВЛЕНИЕ СЕРВЕРОМ' -Description 'Создать новый локальный ключ; активный сервер будет остановлен.' -Risk 'ServerMutation' -Aliases @('key','api-key','ключ') -Order 5)
         (New-EntryDefinition -Id 'diagnose' -File 'management/diagnostics/diagnose-qwen4.ps1' -Title 'Диагностика RAM / GPU / логов' -Group 'ДИАГНОСТИКА' -Description 'Снимок памяти, nvidia-smi и релевантные строки последнего лога.' -Risk 'ReadOnly' -Aliases @('diagnose','диагностика') -Prompts @{ Tail = @{ Label = 'Сколько последних строк лога'; Default = '300'; Choices = @('100','300','500','1000') } })
-        (New-EntryDefinition -Id 'backend' -File 'testing/smoke/test-backend.ps1' -Title 'Проверка backend / GGUF' -Group 'ДИАГНОСТИКА' -Description 'Preflight бинарника, DLL, архитектуры и параметров.' -Risk 'Preflight' -Aliases @('backend','preflight','бэкенд') -AskSwitches @('EnableMtp'))
+        (New-EntryDefinition -Id 'backend' -File 'testing/smoke/test-backend.ps1' -Title 'Проверка backend / GGUF' -Group 'ДИАГНОСТИКА' -Description 'Preflight бинарника, DLL, архитектуры и параметров.' -Risk 'Preflight' -Aliases @('backend','preflight','бэкенд') -Prompts @{ EnableMtp = @{ Default = 'Y' } } -AskSwitches @('EnableMtp'))
         (New-EntryDefinition -Id 'api' -File 'testing/smoke/test-qwen4-api.ps1' -Title 'API smoke test: текст / tools' -Group 'ДИАГНОСТИКА' -Description 'Короткий запрос к работающему серверу; tools — отдельный тест.' -Risk 'Inference' -Aliases @('api','smoke','tools') -AskSwitches @('TestTools'))
         (New-EntryDefinition -Id 'matrix-launch' -File 'testing/acceptance/matrix/launch-qwen4-matrix.ps1' -Title 'Запустить матрицу приёмки 128K (в фоне)' -Group 'ПРИЁМКА / МАТРИЦА 128K' -Description 'Последовательный прогон; config.psd1 не меняет; Flash OFF пропускается.' -Risk 'LongRunning' -Aliases @('matrix','матрица','launch-matrix') -Prompts @{
             SkipFlashOff = @{ Label = 'Пропустить известную несовместимую ветку Flash Attention OFF'; Default = 'Y'; IsBoolean = $true }
@@ -384,7 +431,7 @@ function Get-EntryCatalog {
         @{ Id='analyze-matrix'; File='optimization/analyze_matrix.py'; Title='Анализ исторических результатов матрицы'; Group='ОПТИМИЗАЦИЯ'; Description='Offline screening; не запускает inference.'; Kind='AnalyzeMatrix'; Risk='ReadOnly'; Aliases=@('analyze','screening') },
         @{ Id='mock-server'; File='testing/harness/mock_server.py'; Title='Mock backend (только тестовый HTTP/SSE сервер)'; Group='ТЕСТИРОВАНИЕ'; Description='Синтетический сервер для проверки runner; не загружает модель и не измеряет GPU.'; Kind='MockServer'; Risk='MockServer'; Aliases=@('mock','mock-server','fake-backend') },
         @{ Id='opencode-sync'; File='integrations/opencode/sync_opencode.py'; Title='OpenCode: синхронизировать актуальную модель'; Group='ИНТЕГРАЦИИ / OPENCODE'; Description='Рабочий provider qwen4-abl: sync, check и verify по данным живого сервера.'; Kind='OpenCodeSync'; Risk='ConfigMutation'; Aliases=@('opencode','opencode-sync','sync-opencode','open-code-sync') },
-        @{ Id='hf-model-download'; File='tools/model_download/hf_model.py'; Title='Hugging Face: менеджер CLI и загрузка моделей'; Group='МОДЕЛИ / HUGGING FACE'; Description='Обнаружение system/project HF, install/reinstall/uninstall, dry-run и загрузка GGUF в LM Studio.'; Kind='HFDownload'; Risk='LongRunning'; Aliases=@('hf','huggingface','download-model','model-download') },
+        @{ Id='hf-model-download'; File='tools/model_download/hf_model.py'; Title='Hugging Face: менеджер моделей'; Group='МОДЕЛИ / HUGGING FACE'; Description='Комплект GGUF, проверка SHA-256 и изолированное окружение HF.'; Kind='HFDownload'; Risk='LongRunning'; Aliases=@('hf','huggingface','download-model','model-download') },
         @{ Id='testgate'; File='testgate.bat'; Title='TestGate: Python tests + Menu SelfTest'; Group='ТЕСТИРОВАНИЕ'; Description='Полный локальный набор тестов и проверка PowerShell-меню; без запуска модели.'; Kind='TestGate'; Risk='LongRunning'; Aliases=@('test','tests','testgate') },
         @{ Id='capture-diff'; File='tools/project_transfer/capture_worktree_diff.py'; Title='Собрать diff.zip для передачи изменений'; Group='ПЕРЕДАЧА ПРОЕКТА'; Description='Git diff HEAD: staged, unstaged, новые файлы, бинарные изменения и дерево проекта; локальные данные исключены.'; Kind='ProjectTransfer'; Risk='ReadOnly'; Aliases=@('diff','diff.zip','capture-diff'); Order=1 },
         @{ Id='package-source'; File='tools/project_transfer/package_source_zip.py'; Title='Собрать source_дата-время.zip'; Group='ПЕРЕДАЧА ПРОЕКТА'; Description='Чистый снимок исходников с SHA256-манифестом и деревом; runtime, логи и секреты исключены.'; Kind='ProjectTransfer'; Risk='ReadOnly'; Aliases=@('source','source-zip','package-source'); Order=2 }
@@ -421,12 +468,20 @@ function Get-EntryCatalog {
         $entry = New-EntryDefinition -Id $id -File $relative -Title ('Дополнительный скрипт: ' + $file.Name) -Group 'НАЙДЕННЫЕ СКРИПТЫ' -Description ('Автоматически обнаружен: ' + $relative) -Risk 'Unknown' -Aliases @($id,$file.Name) -GenericWizard
         [void]$entries.Add($entry)
     }
-    # Hot server controls first: fixed group order, then per-entry Order.
-    $groupOrder = @('УПРАВЛЕНИЕ СЕРВЕРОМ','ДИАГНОСТИКА','ИНТЕГРАЦИИ / OPENCODE','ОПТИМИЗАЦИЯ','ПРИЁМКА / МАТРИЦА 128K','DEV1 LAB','ПЕРЕДАЧА ПРОЕКТА','ТЕСТИРОВАНИЕ','НАЙДЕННЫЕ СКРИПТЫ')
+    # Keep the published action numbers independent of PS version and locale.
+    # Missing optional scripts are omitted; newly discovered scripts stay last.
+    $groupOrder = @('УПРАВЛЕНИЕ СЕРВЕРОМ','ДИАГНОСТИКА','ИНТЕГРАЦИИ / OPENCODE','ОПТИМИЗАЦИЯ','ПРИЁМКА / МАТРИЦА 128K','DEV1 LAB','ПЕРЕДАЧА ПРОЕКТА','ТЕСТИРОВАНИЕ','МОДЕЛИ / HUGGING FACE','НАЙДЕННЫЕ СКРИПТЫ')
+    $actionOrder = @('start','stop','status','switch-backend','rotate-key','install-upstream',
+        'diagnose','backend','api','opencode-sync','analyze-matrix','benchmark','optimize',
+        'matrix-run','matrix-launch','matrix-status','v3-lab','quality-lab',
+        'capture-diff','package-source','mock-server','testgate','hf-model-download')
     return @($entries | Sort-Object -Property @{ Expression = {
         $rank = [array]::IndexOf($groupOrder, [string]$_.Group)
         if ($rank -lt 0) { $groupOrder.Count } else { $rank }
-    } }, Group, Order, Title)
+    } }, @{ Expression = {
+        $rank = [array]::IndexOf($actionOrder, [string]$_.Id)
+        if ($rank -lt 0) { $actionOrder.Count } else { $rank }
+    } }, Order, Title)
 }
 
 function New-QwenProcessSnapshot {
@@ -557,7 +612,7 @@ function Get-EntryParameters {
         if ($definition.IsSwitch) {
             $default = $false
             if ($meta -and $meta.ContainsKey('Default')) { $default = Convert-ToBooleanDefault -Value ([string]$meta.Default) }
-            $label = if ($meta -and $meta.Label) { [string]$meta.Label } else { 'Включить параметр -' + $name + '?' }
+            $label = if ($meta -and $meta.ContainsKey('Label')) { [string]$meta.Label } else { 'Включить параметр -' + $name + '?' }
             if (Read-YesNo -Prompt $label -Default $default) { $values[$name] = $true }
             continue
         }
@@ -614,7 +669,7 @@ function Show-EntrySummary {
         foreach ($key in ($Parameters.Keys | Sort-Object)) {
             $value = $Parameters[$key]
             if ($value -is [array]) { $value = $value -join ',' }
-            Write-Host ('    -{0} {1}' -f $key, $value)
+            Write-QwenStatusRow -Parts @('    ', (New-QwenStatusPart ('-' + $key) 'Cyan'), (' ' + $value)) -UseColor (Test-QwenConsoleColor)
         }
     } else { Write-Host '  Параметры: значения скрипта по умолчанию.' -ForegroundColor DarkGray }
 }
@@ -645,9 +700,25 @@ function ConvertTo-NativeArgument {
 function Test-QwenEntryDefaultYes {
     param($Entry, [hashtable]$Parameters)
     if ($Entry.Risk -in @('ReadOnly','Preflight')) { return $true }
+    # Accept the explicit, state-aware start/restart confirmation with Enter.
+    if ($Entry.Id -eq 'start' -and $Entry.Risk -eq 'ServerMutation') { return $true }
     # The benchmark's capture modes collect existing evidence without running inference.
     return ($Entry.Id -eq 'benchmark' -and $Parameters -and
             $Parameters['Mode'] -in @('CaptureCurrent','CaptureLatest'))
+}
+
+function Get-QwenMenuStartPlan {
+    param([hashtable]$Parameters)
+    $config = Get-QwenConfig
+    $port = if ($Parameters.ContainsKey('Port')) { [int]$Parameters['Port'] } else { [int]$config.Port }
+    if ($port -in @(18081,18083)) { throw "Порт $port зарезервирован для другого сервера или Dev1 Lab." }
+    $target = Get-QwenLifecycleTarget -Paths (Get-QwenPaths -Config $config) -Port $port
+    try {
+        $identity = Get-QwenStartTargetIdentity -Target $target -RequestedPort $port
+        return [pscustomobject]@{ Identity=$identity; Restart=($identity -ne 'stopped'); ProcessId=$target.ProcessId; Port=$port }
+    } finally {
+        if ($target.Process) { $target.Process.Dispose() }
+    }
 }
 
 function Invoke-PowerShellEntry {
@@ -668,6 +739,11 @@ function Invoke-PowerShellEntry {
         $parameters['Contexts'] = [int[]]$parsedContexts
     }
 
+    $startPlan = $null
+    if ($Entry.Id -eq 'start') {
+        $startPlan = Get-QwenMenuStartPlan -Parameters $parameters
+        if ($startPlan.Restart) { $parameters['Restart'] = $true }
+    }
     Show-EntrySummary -Entry $Entry -Parameters $parameters
     $riskPrompt = switch ($Entry.Risk) {
         'LongRunning' { 'Запустить длительный тест/эксперимент?' }
@@ -677,6 +753,13 @@ function Invoke-PowerShellEntry {
         'Inference' { 'Отправить inference-запрос на сервер?' }
         default { 'Запустить выбранный скрипт?' }
     }
+    if ($startPlan) {
+        if ($startPlan.Restart) {
+            $riskPrompt = "Перезапустить Qwen4 (PID $($startPlan.ProcessId), порт $($startPlan.Port))? Активные запросы прервутся."
+        } else {
+            $riskPrompt = "Запустить Qwen4 на порту $($startPlan.Port)?"
+        }
+    }
     if (-not (Read-YesNo -Prompt $riskPrompt -Default (Test-QwenEntryDefaultYes $Entry $parameters))) { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
     if ($Entry.Risk -eq 'Unknown') {
         $phrase = Read-MenuLine -Prompt 'Скрипт не классифицирован. Введите RUN-UNKNOWN для запуска' -Candidates @('RUN-UNKNOWN')
@@ -685,6 +768,15 @@ function Invoke-PowerShellEntry {
     if (-not (Test-EntryAllowedImmediatelyBeforeLaunch -Entry $Entry)) {
         [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
         return
+    }
+
+    if ($startPlan) {
+        # The target can change while the menu waits for confirmation.
+        $recheck = Get-QwenMenuStartPlan -Parameters $parameters
+        if ($recheck.Identity -cne $startPlan.Identity -or $recheck.Port -ne $startPlan.Port) {
+            throw 'Состояние сервера изменилось. Ничего не запущено: заново выберите пункт запуска.'
+        }
+        $parameters['MenuStartTicket'] = $startPlan.Identity
     }
 
     # Run every PowerShell entry point in a child process: several legacy scripts use `exit`,
@@ -725,7 +817,8 @@ function Invoke-PowerShellEntry {
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (ConvertTo-NativeArgument -Value $psExe) + ' ' + $argumentLine) -ForegroundColor DarkGray
     Write-Host ('  ' + ('-' * 76)) -ForegroundColor DarkGray
-    $exitCode = Invoke-LoggedNativeCommand -Executable $psExe -Arguments $native -LogPath $childLog -CommandLabel "$psExe $argumentLine"
+    $display = if (Test-QwenConsoleColor) { { param([AllowEmptyString()][string]$Line) Write-QwenConsoleLine $Line -UseColor $true } }
+    $exitCode = Invoke-LoggedNativeCommand -Executable $psExe -Arguments $native -LogPath $childLog -CommandLabel "$psExe $argumentLine" -DisplayLine $display
     Write-Host ('  stdout/stderr: ' + $childLog) -ForegroundColor DarkGray
     if ($exitCode -ne 0) {
         Write-Host ('Скрипт завершился с кодом ' + $exitCode) -ForegroundColor Red
@@ -743,7 +836,7 @@ function Get-PythonCommand {
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
         throw ('Embedded Python не найден: ' + $python + '. Проверьте содержимое core\python313.')
     }
-    $probe = & $python -B -c "import sys; print('%d.%d.%d|%d|%d|%d' % (sys.version_info[0],sys.version_info[1],sys.version_info[2],sys.flags.dont_write_bytecode,sys.flags.isolated,int('site' in sys.modules)))" 2>&1
+    $probe = & $python -B -c "import sys; from core.runtime_contract import RUNTIME_IMPORT_PROBE; exec(RUNTIME_IMPORT_PROBE); print('%d.%d.%d|%d|%d|%d' % (sys.version_info[0],sys.version_info[1],sys.version_info[2],sys.flags.dont_write_bytecode,sys.flags.isolated,int('site' in sys.modules)))" 2>&1
     $code = $LASTEXITCODE
     if ($code -ne 0) {
         throw ('Embedded Python не прошёл запуск: ' + ($probe -join ' '))
@@ -753,6 +846,116 @@ function Get-PythonCommand {
         throw ('Embedded Python имеет неожиданный режим. Ожидалось 3.13.3|-B|isolated|site-startup-disabled; получено: ' + $runtimeState)
     }
     return [pscustomobject]@{ Exe=$python; Prefix=@('-B'); Version='3.13.3' }
+}
+
+function Get-QwenConfiguredKeyFile {
+    $config = Get-QwenConfig
+    if ($config.UseApiKey) { return [string](Get-QwenPaths -Config $config).KeyFile }
+    return ''
+}
+
+function Get-QwenInstallationReport {
+    $python = Join-Path $script:Root 'core\python313\python.exe'
+    $check = Join-Path $script:Root 'core\startup_check.py'
+    $issues = @()
+    $keyFile = ''
+    try { $keyFile = Get-QwenConfiguredKeyFile } catch {}
+    try {
+        if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Embedded Python не найден.' }
+        $argsCheck = @('-B','-X','utf8',$check,'check')
+        if ($keyFile) { $argsCheck += @('--api-key-file',$keyFile) }
+        $output = @(& $python @argsCheck 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw 'Embedded Python не запускается.' }
+        $report = ($output -join "`n") | ConvertFrom-Json
+        $issues += @($report.issues)
+    } catch {
+        $issues += [pscustomobject]@{code='runtime'; action=$null; message='Не удалось проверить embedded Python. Распакуйте полный ZIP репозитория заново. Source ZIP для ревью не содержит runtime.'}
+    }
+    try {
+        $config = Get-QwenConfig
+        $paths = Get-QwenPaths -Config $config
+        if (-not (Test-Path -LiteralPath $paths.Server -PathType Leaf)) {
+            $action = if ($config.BackendId -eq 'upstream') { 'install-upstream' } else { $null }
+            $issues += [pscustomobject]@{code='backend'; action=$action; message=('Не найден выбранный backend: ' + $paths.Server)}
+        }
+        $modelFiles = @($paths.Shard1,$paths.Shard2)
+        foreach ($key in @('VisionProjector','UpstreamLora')) {
+            if ($config[$key] -and ($key -ne 'UpstreamLora' -or $config.BackendId -eq 'upstream')) {
+                $modelFiles += Resolve-QwenPath $config[$key]
+            }
+        }
+        $missing = @($modelFiles | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+        if ($missing.Count -gt 0) {
+            $issues += [pscustomobject]@{code='models'; action='hf-model-download'; message=('Не найдены файлы модели: ' + (($missing | ForEach-Object { Split-Path -Leaf $_ }) -join ', '))}
+        }
+    } catch {
+        $issues += [pscustomobject]@{code='config'; action=$null; message='Не удалось прочитать пути из config/qwen4.psd1. Проверьте конфигурацию проекта.'}
+    }
+    [pscustomobject]@{Issues=@($issues); KeyFile=$keyFile}
+}
+
+function Invoke-QwenInstallationRepair {
+    param([object[]]$Entries)
+    # Recheck on demand: user may have moved files or changed config after launch.
+    $script:InstallationReport = Get-QwenInstallationReport
+    Clear-QwenMenuScreen
+    Write-Host ''
+    Write-QwenConsoleLine '=== Проверка установки ==='
+    if ($script:InstallationReport.Issues.Count -eq 0) {
+        Write-QwenConsoleLine '[OK] Проблем с переносом не найдено.'
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+        return
+    }
+    $choices = @()
+    foreach ($item in $script:InstallationReport.Issues) {
+        if ($item.action) {
+            $choices += $item
+            Write-QwenStatusRow -UseColor (Test-QwenConsoleColor) -Parts @(
+                '  ', (New-QwenStatusPart ('[{0}]' -f $choices.Count) 'Cyan'), (' ' + $item.message))
+        } else {
+            Write-QwenConsoleLine ('  [WARN] ' + $item.message)
+        }
+    }
+    $raw = Read-MenuLine -Prompt 'Номер исправления (Enter или Esc — назад)'
+    $number = 0
+    if (-not [int]::TryParse($raw,[ref]$number) -or $number -lt 1 -or $number -gt $choices.Count) { return }
+    $action = $choices[$number-1].action
+    if ($action -in @('install-upstream','hf-model-download')) {
+        $entry = $Entries | Where-Object Id -eq $action | Select-Object -First 1
+        if ($entry) { Invoke-Entry -Entry $entry }
+    } elseif ($action -in @('hf','hf-recover','host','opencode')) {
+        if ($action -eq 'hf') {
+            $blocked = Test-EntryBlocked -Entry ([pscustomobject]@{Risk='LongRunning'}) -Snapshot (Get-ProcessSnapshot)
+            if ($blocked) {
+                Write-QwenConsoleLine ('[WARN] ' + $blocked)
+                [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+                return
+            }
+        }
+        $question = switch ($action) {
+            'hf' { 'Сохранить старое окружение и скачать пакеты в новое .venv\hf?' }
+            'hf-recover' { 'Вернуть старое HF-окружение и сохранить незавершённую копию? Интернет не нужен.' }
+            'host' { 'Сохранить копию host.json и перенести только пути внутри старого проекта?' }
+            'opencode' { 'Сохранить копию конфига OpenCode и заменить только ссылку на ключ Qwen4?' }
+        }
+        if (-not (Read-YesNo -Prompt $question -Default $false)) { return }
+        $runtime = Get-PythonCommand
+        $path = Join-Path $script:Root 'core\startup_check.py'
+        $log = Join-Path $script:ProjectTemp ('startup-repair-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+        $display = if (Test-QwenConsoleColor) { { param([AllowEmptyString()][string]$Line) Write-QwenConsoleLine $Line -UseColor $true } }
+        $repairArgs = @('-B','-X','utf8',$path,$action)
+        if ($action -eq 'opencode') {
+            $keyFile = Get-QwenConfiguredKeyFile
+            if (-not $keyFile -or $keyFile -ine $script:InstallationReport.KeyFile) {
+                throw 'ApiKeyFile изменился после проверки. Откройте R заново; конфигурация OpenCode не изменена.'
+            }
+            $repairArgs += @('--api-key-file',$keyFile)
+        }
+        $code = Invoke-LoggedNativeCommand -Executable $runtime.Exe -Arguments $repairArgs -LogPath $log -DisplayLine $display
+        if ($code -ne 0) { Write-QwenConsoleLine ('[ERROR] Исправление не завершилось. Журнал: ' + $log) }
+        [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
+    }
+    $script:InstallationReport = Get-QwenInstallationReport
 }
 
 function Format-NativeCommand {
@@ -777,14 +980,15 @@ function Invoke-PythonScript {
     New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
     $logStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
     $outputLog = Join-Path $logDirectory ($logStamp + '.stdout.log')
+    $display = if (Test-QwenConsoleColor) { { param([AllowEmptyString()][string]$Line) Write-QwenConsoleLine $Line -UseColor $true } }
     $code = Invoke-LoggedNativeCommand -Executable $python.Exe -Arguments $all -LogPath $outputLog `
-        -CommandLabel (Format-NativeCommand -Executable $python.Exe -Arguments $all)
+        -CommandLabel (Format-NativeCommand -Executable $python.Exe -Arguments $all) -DisplayLine $display
     Write-Host ('  stdout/stderr: ' + $outputLog) -ForegroundColor DarkGray
     if ($null -ne $code -and $code -ne 0 -and $AllowedExitCodes -notcontains [int]$code) { Write-Host ('Python завершился с кодом ' + $code) -ForegroundColor Red }
 }
 
 function Invoke-PythonCapture {
-    param([string]$Path, [string[]]$Arguments = @())
+    param([string]$Path, [string[]]$Arguments = @(), [switch]$Quiet)
     $python = Get-PythonCommand
     $all = @($python.Prefix) + @($Path) + @($Arguments)
     $logDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
@@ -797,7 +1001,7 @@ function Invoke-PythonCapture {
     $code = $LASTEXITCODE
     if ($output.Count -gt 0) { Add-Content -LiteralPath $outputLog -Value $output -Encoding UTF8 }
     Add-Content -LiteralPath $outputLog -Value "`r`nEXIT_CODE: $code" -Encoding UTF8
-    Write-Host ('  stdout/stderr: ' + $outputLog) -ForegroundColor DarkGray
+    if (-not $Quiet) { Write-Host ('  stdout/stderr: ' + $outputLog) -ForegroundColor DarkGray }
     return [pscustomobject]@{ Output=$output; ExitCode=$code; LogPath=$outputLog }
 }
 
@@ -1033,6 +1237,7 @@ function Invoke-V3LabMenu {
         [pscustomobject]@{ Id='report'; Title='Сформировать отчёт' },
         [pscustomobject]@{ Id='bundle'; Title='Упаковать результаты в ZIP' }
     )
+    Clear-QwenMenuScreen
     Write-Host ''
     Write-Host '  DEV1 LAB — команды' -ForegroundColor Cyan
     for ($i=0; $i -lt $commands.Count; $i++) { Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title) }
@@ -1231,6 +1436,7 @@ function Invoke-QualityLabMenu {
     param($Entry)
     $scriptPath = Join-Path $script:Root $Entry.File
     $commands = @('generate','score')
+    Clear-QwenMenuScreen
     $cmd = Read-MenuLine -Prompt 'Quality Lab: generate или score' -Candidates $commands -Default 'generate'
     if ($cmd -notin $commands) { return }
     $cliArgs = @($cmd)
@@ -1308,6 +1514,7 @@ function Invoke-OpenCodeSyncMenu {
         $commands += [pscustomobject]@{ Id='verify'; Title='Сверить конфиг с живым сервером'; File=$verifyPath; Args=@(); Confirm='Проверить подключение OpenCode?'; Allowed=@(0) }
         $commands += [pscustomobject]@{ Id='verify-chat'; Title='Сверить и выполнить короткий chat-запрос'; File=$verifyPath; Args=@('--chat'); Confirm='Отправить короткий inference-запрос?'; Allowed=@(0) }
     }
+    Clear-QwenMenuScreen
     Write-Host ''
     Write-Host '  OPENCODE — синхронизация провайдера qwen4-abl' -ForegroundColor Cyan
     for ($i=0; $i -lt $commands.Count; $i++) {
@@ -1367,78 +1574,172 @@ function Invoke-ProjectTransferEntry {
 }
 
 function Show-HFManagerStatus {
-    param($State)
-    Write-Host ''
-    Write-Host '  СОСТОЯНИЕ HUGGING FACE' -ForegroundColor Cyan
+    param($State, [switch]$Details, [string]$LogPath = '')
+    $color = Test-QwenTestGateConsoleColor
     $runtime = $State.embedded_runtime
     $project = $State.project_venv
     $model = $State.model
+    $files = @($model.files | Where-Object { $null -ne $_ })
+    $validCount = @($files | Where-Object { $_.valid }).Count
+    $sizeOnly = @($files | Where-Object { $_.valid -and (
+        -not $_.PSObject.Properties['verification'] -or $_.verification -ne 'sha256') }).Count
 
-    $runtimeMark = if ($runtime.valid) {'PASS'} else {'FAIL'}
-    Write-Host ('  Embedded Python: [{0}] {1} (CPython {2})' -f $runtimeMark,$runtime.path,$runtime.version) -ForegroundColor $(if ($runtime.valid) {'Green'} else {'Red'})
-    if (-not $runtime.valid -and $runtime.missing) {
-        Write-Host ('    Отсутствуют: ' + ($runtime.missing -join ', ')) -ForegroundColor Red
+    $runtimePart = if ($runtime.valid) { New-QwenStatusPart ('готов, CPython ' + $runtime.version) 'Green' }
+                   else { New-QwenStatusPart 'не прошёл проверку' 'Red' }
+    $projectPart = switch ($project.state) {
+        'ready'            { New-QwenStatusPart ('готово, huggingface_hub ' + $project.package_version) 'Green' }
+        'absent'           { New-QwenStatusPart 'не установлено' 'DarkGray' }
+        'incomplete'       { New-QwenStatusPart 'установка неполная' 'Yellow' }
+        'venv_without_hf'  { New-QwenStatusPart 'пакеты HF не установлены' 'Yellow' }
+        'invalid_directory' { New-QwenStatusPart 'каталог не распознан как окружение' 'Red' }
+        'unsafe_symlink'   { New-QwenStatusPart 'каталог является ссылкой' 'Red' }
+        'invalid_runtime'  { New-QwenStatusPart 'неверный Python окружения' 'Red' }
+        'repair_pending'   { New-QwenStatusPart 'незавершённый ремонт; откройте R' 'Yellow' }
+        default            { New-QwenStatusPart ('неизвестное состояние: ' + $project.state) 'Red' }
     }
-    Write-Host ('  Project HF venv: {0} — {1}' -f $project.state,$project.path) -ForegroundColor $(if ($project.state -eq 'ready') {'Green'} else {'Yellow'})
-    if ($project.PSObject.Properties['python_version'] -and $project.python_version) { Write-Host ('    Python: ' + $project.python_version) -ForegroundColor DarkGray }
-    if ($project.package_version) { Write-Host ('    huggingface_hub: ' + $project.package_version) -ForegroundColor DarkGray }
-    if ($project.cli) { Write-Host ('    HF entry point: ' + $project.cli.path) -ForegroundColor DarkGray }
-    if ($project.PSObject.Properties['error'] -and $project.error) { Write-Host ('    Причина: ' + $project.error) -ForegroundColor Yellow }
+    $modelPart = switch ($model.state) {
+        'installed'          { New-QwenStatusPart 'установлена' 'Green' }
+        'partial_or_invalid' { New-QwenStatusPart 'комплект неполный или повреждён' 'Yellow' }
+        'missing'            { New-QwenStatusPart 'не скачана' 'DarkGray' }
+        'config_error'       { New-QwenStatusPart 'ошибка конфигурации' 'Red' }
+        default              { New-QwenStatusPart ('неизвестное состояние: ' + $model.state) 'Red' }
+    }
+    $modelRow = @('  Модель: ', $modelPart)
+    if ($files.Count -gt 0) { $modelRow += ('  ({0}/{1} файлов прошли проверку)' -f $validCount,$files.Count) }
+    Write-QwenStatusRow -Parts $modelRow -UseColor $color
+    if ($sizeOnly -gt 0) {
+        Write-Host '    Часть файлов проверена только по размеру. SHA-256 всех: пункт 7.'
+    } elseif ($files.Count -gt 0 -and $validCount -eq $files.Count) {
+        Write-Host '    SHA-256 совпал для всех файлов.'
+    }
+    Write-QwenStatusRow -Parts @('  HF (.venv\hf): ', $projectPart) -UseColor $color
+    Write-QwenStatusRow -Parts @('  Встроенный Python: ', $runtimePart) -UseColor $color
 
-    Write-Host ('  Модель: {0}' -f $model.state) -ForegroundColor $(if ($model.state -eq 'installed') {'Green'} else {'Yellow'})
-    if ($model.state -eq 'config_error') { Write-Host $model.error -ForegroundColor Red }
-    if ($model.target) { Write-Host ('    Каталог LM Studio: ' + $model.target) -ForegroundColor DarkGray }
-    foreach ($file in $model.files) {
-        $actual = if ($null -eq $file.actual_bytes) {'нет файла'} else { '{0:N2} GiB' -f ($file.actual_bytes / 1GB) }
-        $mark = if (-not $file.valid) { 'CHECK' }
-                elseif ($file.PSObject.Properties['verification'] -and $file.verification -eq 'sha256') { 'SHA256 OK' }
-                else { 'SIZE OK' }
-        Write-Host ('    [{0}] {1}: {2} / ожидается {3:N2} GiB' -f $mark,$file.name,$actual,($file.expected_bytes / 1GB)) -ForegroundColor $(if ($file.valid) {'Green'} else {'Yellow'})
+    if (-not $Details) {
+        if (-not $runtime.valid -or $model.state -eq 'config_error' -or
+            $project.state -notin @('ready','absent','incomplete','venv_without_hf')) {
+            Write-Host '  Причины и пути: пункт 1 (Enter).'
+        }
+        return
+    }
+
+    Write-Host ''
+    Write-Host '  Диагностика'
+    Write-Host ('    Встроенный Python: ' + $runtime.path)
+    if (-not $runtime.valid) {
+        foreach ($field in @('missing','invalid')) {
+            if ($runtime.PSObject.Properties[$field] -and $runtime.$field) {
+                $label = if ($field -eq 'missing') { 'Отсутствуют' } else { 'Не прошли проверку' }
+                Write-Host ("    {0}: {1}" -f $label,($runtime.$field -join ', '))
+            }
+        }
+        if ($runtime.PSObject.Properties['isolated_pth'] -and -not $runtime.isolated_pth) {
+            Write-Host '    Не подтверждена изоляция встроенного Python.'
+        }
+    }
+    Write-Host ('    Окружение HF: ' + $project.path)
+    if ($project.PSObject.Properties['python_version'] -and $project.python_version) { Write-Host ('    Python окружения: ' + $project.python_version) }
+    if ($project.cli) { Write-Host ('    Точка входа HF: ' + $project.cli.path) }
+    if ($project.PSObject.Properties['error'] -and $project.error) { Write-Host ('    Причина: ' + $project.error) }
+    if ($model.state -eq 'config_error') { Write-Host ('    Причина: ' + $model.error) }
+    if ($model.target) { Write-Host ('    Каталог LM Studio: ' + $model.target) }
+    if ($files.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  Файлы комплекта'
+        foreach ($file in $files) {
+            $expected = '{0:N2} GiB' -f ($file.expected_bytes / 1GB)
+            $mark = if ($null -eq $file.actual_bytes) {
+                New-QwenStatusPart '[НЕТ ФАЙЛА]' 'Yellow'
+            } elseif (-not $file.valid) {
+                New-QwenStatusPart '[НЕ СОВПАЛ]' 'Red'
+            } elseif ($file.PSObject.Properties['verification'] -and $file.verification -eq 'sha256') {
+                New-QwenStatusPart '[SHA256 OK]' 'Green'
+            } else {
+                New-QwenStatusPart '[SIZE OK]' 'Green'
+            }
+            Write-QwenStatusRow -Parts @('    ', $mark, (' ' + $file.name)) -UseColor $color
+            if ($null -eq $file.actual_bytes) { Write-Host ('      Ожидается: ' + $expected) }
+            elseif (-not $file.valid) {
+                $check = if ($file.actual_bytes -ne $file.expected_bytes) { 'размер' } else { 'SHA-256' }
+                Write-Host ('      Не совпал {0}. Размер: {1:N2} GiB / ожидается {2}' -f $check,($file.actual_bytes / 1GB),$expected)
+            } else {
+                Write-Host ('      ' + $expected)
+            }
+        }
     }
     Write-Host ''
-    Write-Host '  HF-пакеты находятся только в .venv\hf. Системный Python и его пакеты проект не обнаруживает и не изменяет.' -ForegroundColor DarkGray
+    Write-Host '  Пакеты HF изолированы в .venv\hf. Системный Python не используется.'
+    if ($LogPath) { Write-Host ('  Журнал проверки: ' + $LogPath) }
+}
+
+function Get-HFManagerCommands {
+    @(
+        [pscustomobject]@{ Id='status'; Group='ПРОВЕРКА'; Title='Подробности: файлы, пути и журнал' },
+        [pscustomobject]@{ Id='install'; Group='ОКРУЖЕНИЕ HF'; Title='Установить или обновить' },
+        [pscustomobject]@{ Id='reinstall'; Group='ОКРУЖЕНИЕ HF'; Title='Переустановить с нуля' },
+        [pscustomobject]@{ Id='uninstall'; Group='ОКРУЖЕНИЕ HF'; Title='Удалить только .venv\hf' },
+        [pscustomobject]@{ Id='download-current'; Group='МОДЕЛИ'; Title='Скачать комплект Qwen4 IQ4_XS' },
+        [pscustomobject]@{ Id='download-custom'; Group='МОДЕЛИ'; Title='Скачать файлы из другого репозитория' },
+        [pscustomobject]@{ Id='verify-files'; Group='МОДЕЛИ'; Title='Сверить SHA-256 всех файлов комплекта' }
+    )
+}
+
+function Show-HFManagerMenu {
+    param($State, [object[]]$Commands)
+    $color = Test-QwenTestGateConsoleColor
+    Write-Host ''
+    Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart 'HUGGING FACE' 'Cyan'), ' | Менеджер моделей') -UseColor $color
+    Show-HFManagerStatus -State $State
+    $group = ''
+    for ($i=0; $i -lt $Commands.Count; $i++) {
+        $command = $Commands[$i]
+        if ($command.Group -ne $group) {
+            $group = $command.Group
+            Write-Host ''
+            Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart $group 'Cyan')) -UseColor $color
+        }
+        Write-QwenStatusRow -Parts @('    ', (New-QwenStatusPart ('[{0}]' -f ($i+1)) 'Cyan'),
+            (' {0,-40} ' -f $command.Title), (New-QwenStatusPart $command.Id 'DarkGray')) -UseColor $color
+    }
+    Write-Host ''
+    Write-Host '  Enter: подробности   Tab: дополнить   Esc: назад'
 }
 
 function Invoke-HFDownloadMenu {
     param($Entry)
     $scriptPath = Join-Path $script:Root $Entry.File
     if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw 'hf_model.py не найден.' }
-    $statusResult = Invoke-PythonCapture -Path $scriptPath -Arguments @('status')
+    $statusResult = Invoke-PythonCapture -Path $scriptPath -Arguments @('status') -Quiet
     $statusOutput = @($statusResult.Output)
     if ($statusResult.ExitCode -ne 0) { throw ('Не удалось определить состояние Hugging Face. Лог: ' + $statusResult.LogPath) }
     try { $status = (($statusOutput | Out-String).Trim() | ConvertFrom-Json) }
     catch { throw ('hf_model.py вернул некорректный status JSON. Лог: ' + $statusResult.LogPath) }
 
-    $commands = @(
-        [pscustomobject]@{ Id='status'; Title='Показать состояние embedded runtime, HF venv и модели' },
-        [pscustomobject]@{ Id='install'; Title='Установить / обновить HF в .venv проекта' },
-        [pscustomobject]@{ Id='reinstall'; Title='Переустановить HF venv начисто' },
-        [pscustomobject]@{ Id='uninstall'; Title='Удалить только HF venv проекта' },
-        [pscustomobject]@{ Id='download-current'; Title='Скачать текущую Qwen4 IQ4_XS в LM Studio' },
-        [pscustomobject]@{ Id='download-custom'; Title='Скачать выбранные файлы другого HF repository' },
-        [pscustomobject]@{ Id='verify-files'; Title='Проверить SHA-256 всего установленного комплекта GGUF' }
-    )
-    Write-Host ''
-    Write-Host '  HUGGING FACE — ИЗОЛИРОВАННЫЙ МЕНЕДЖЕР МОДЕЛЕЙ' -ForegroundColor Cyan
-    Show-HFManagerStatus -State $status
-    for ($i=0; $i -lt $commands.Count; $i++) { Write-Host ('  [{0,2}] {1} — {2}' -f ($i+1),$commands[$i].Id,$commands[$i].Title) }
-    $raw = Read-MenuLine -Prompt 'Действие (номер/имя, Esc — назад)' -Candidates @($commands | ForEach-Object { $_.Id }) -Default 'status'
+    $commands = @(Get-HFManagerCommands)
+    Clear-QwenMenuScreen
+    Show-HFManagerMenu -State $status -Commands $commands
+    $raw = Read-MenuLine -Prompt 'Номер или команда' -Candidates @($commands | ForEach-Object { $_.Id }) -Default 'status'
     if ([string]::IsNullOrWhiteSpace($raw)) { return }
     $selected = $commands | Where-Object { $_.Id -eq $raw } | Select-Object -First 1
-    if (-not $selected -and $raw -match '^\d+$' -and [int]$raw -ge 1 -and [int]$raw -le $commands.Count) { $selected = $commands[[int]$raw-1] }
+    $number = 0
+    if (-not $selected -and [int]::TryParse($raw, [ref]$number) -and $number -ge 1 -and $number -le $commands.Count) {
+        $selected = $commands[$number-1]
+    }
     if (-not $selected) { Write-Host 'Неизвестное действие.' -ForegroundColor Yellow; return }
 
     if ($selected.Id -eq 'status') {
-        Show-HFManagerStatus -State $status
+        Show-HFManagerStatus -State $status -Details -LogPath $statusResult.LogPath
         [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
         return
     }
     if ($selected.Id -eq 'verify-files') {
         if (-not (Read-YesNo -Prompt 'Полностью прочитать GGUF и сверить SHA-256? Файлы не изменятся.' -Default $true)) { return }
-        $checked = Invoke-PythonCapture -Path $scriptPath -Arguments @('status','--verify-hashes')
+        Write-Host '  Сверяю SHA-256 всех файлов. Это может занять несколько минут.'
+        $checked = Invoke-PythonCapture -Path $scriptPath -Arguments @('status','--verify-hashes') -Quiet
         if ($checked.ExitCode -notin @(0,3)) { throw ('Проверка SHA-256 не выполнена. Лог: ' + $checked.LogPath) }
-        $verified = (($checked.Output | Out-String).Trim() | ConvertFrom-Json)
-        Show-HFManagerStatus -State $verified
+        try { $verified = (($checked.Output | Out-String).Trim() | ConvertFrom-Json) }
+        catch { throw ('Проверка SHA-256 вернула некорректный JSON. Лог: ' + $checked.LogPath) }
+        Show-HFManagerStatus -State $verified -Details -LogPath $checked.LogPath
         [void](Read-MenuLine -Prompt 'Нажмите Enter для возврата')
         return
     }
@@ -1488,6 +1789,7 @@ function Invoke-HFDownloadMenu {
         return
     }
 
+    if ($status.project_venv.state -eq 'repair_pending') { throw 'Сначала завершите восстановление HF через R в главном меню.' }
     if ($status.project_venv.state -in @('invalid_directory','unsafe_symlink','invalid_runtime')) {
         throw ('Каталог .venv\hf не прошёл проверку безопасности: ' + $status.project_venv.state + '. Автоматическое удаление запрещено; используйте диагностику.')
     }
@@ -1504,6 +1806,7 @@ function Invoke-HFDownloadMenu {
     }
 
     $hfArgs = @()
+    $hfColor = Test-QwenTestGateConsoleColor
     if ($selected.Id -eq 'download-current') {
         $hfArgs = @('download-current','--dry-run','--max-workers','2')
         Write-Host ''
@@ -1520,25 +1823,44 @@ function Invoke-HFDownloadMenu {
             $hfArgs += '--overwrite'
         }
     } else {
-        $repo = Read-RequiredText -Prompt 'HF repo-id (owner/repository)' -Required
-        $includeText = Read-RequiredText -Prompt 'Include patterns через ; (например UD-IQ4_XS/*.gguf;mmproj-BF16.gguf)' -Required
+        $repoDefault = 'Qwen/Qwen4-35B-A3B'
+        $repo = Read-RequiredText -Prompt 'HF repo-id (owner/repository)' -Default $repoDefault -Required
+        if ($repo -eq $repoDefault) {
+            Write-QwenStatusRow -Parts @('  Формат весов: ', (New-QwenStatusPart 'safetensors' 'Cyan'), ' (не GGUF).') -UseColor $hfColor
+            Write-QwenStatusRow -Parts @('  По умолчанию: конфигурация и токенизатор, ', (New-QwenStatusPart 'без весов' 'Cyan'), '.') -UseColor $hfColor
+            $includeText = Read-RequiredText -Prompt 'Маски файлов через ;' -Default 'config.json;tokenizer.json' -Required
+        } else {
+            $includeText = Read-RequiredText -Prompt 'Маски файлов через ; (например *.gguf)' -Required
+        }
         $targetDefault = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.lmstudio\models') ($repo.Split('/')[0])) ($repo.Split('/')[1])
         $target = Read-RequiredText -Prompt 'Целевой каталог LM Studio' -Default $targetDefault -PathCompletion -Required
         $hfArgs = @('download-custom','--repo-id',$repo,'--target',$target,'--max-workers','2','--dry-run')
-        foreach ($pattern in ($includeText -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $hfArgs += @('--include',$pattern) }
+        $patterns = @($includeText -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        foreach ($pattern in $patterns) { $hfArgs += @('--include',$pattern) }
+        Write-Host ''
+        Write-QwenStatusRow -Parts @('  Репозиторий: ', (New-QwenStatusPart $repo 'Cyan')) -UseColor $hfColor
+        Write-QwenStatusRow -Parts @('  Маски: ', (New-QwenStatusPart ($patterns -join '; ') 'Cyan')) -UseColor $hfColor
+        Write-QwenStatusRow -Parts @('  Куда: ', $target) -UseColor $hfColor
     }
 
     Write-Host ''
-    Write-Host '  ШАГ 1/2: Hugging Face dry-run.' -ForegroundColor Cyan
-    Write-Host '  Используется только Python из .venv\hf; глобальный hf CLI не ищется.' -ForegroundColor DarkGray
-    Write-Host '  Проверяется доступность файлов и параметры запроса. GGUF пока не скачиваются.' -ForegroundColor DarkGray
+    Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart 'ШАГ 1/2' 'Cyan'), '  Пробная проверка: без скачивания файлов.') -UseColor $hfColor
     Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
-    if ($LASTEXITCODE -ne 0) { Write-Host 'Dry-run завершился ошибкой; загрузка не запускалась.' -ForegroundColor Red; [void](Read-MenuLine -Prompt 'Нажмите Enter'); return }
+    if ($LASTEXITCODE -ne 0) {
+        Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart '[ОШИБКА]' 'Red'), ' Пробная проверка не прошла. Загрузка не началась.') -UseColor $hfColor
+        [void](Read-MenuLine -Prompt 'Нажмите Enter')
+        return
+    }
+    Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart '[OK]' 'Green'), ' Пробная проверка прошла.') -UseColor $hfColor
     Write-Host ''
-    Write-Host '  ШАГ 2/2: реальная загрузка.' -ForegroundColor Yellow
-    Write-Host '  Ctrl+C может прервать загрузку; повторный запуск использует resume Hugging Face.' -ForegroundColor DarkGray
-    $confirm = Read-MenuLine -Prompt 'Для начала реальной загрузки введите DOWNLOAD' -Candidates @('DOWNLOAD')
-    if ($confirm -cne 'DOWNLOAD') { Write-Host 'Загрузка отменена.' -ForegroundColor Yellow; return }
+    Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart 'ШАГ 2/2' 'Yellow'), '  Реальная загрузка.') -UseColor $hfColor
+    Write-QwenStatusRow -Parts @('  Введите ', (New-QwenStatusPart 'DOWNLOAD' 'Yellow'), ' для загрузки. Enter или Esc отменяют.') -UseColor $hfColor
+    Write-Host '  Ctrl+C прерывает загрузку; повторный запуск продолжает её.'
+    $confirm = Read-MenuLine -Prompt 'Подтверждение' -Candidates @('DOWNLOAD')
+    if ($confirm -cne 'DOWNLOAD') {
+        Write-QwenStatusRow -Parts @('  ', (New-QwenStatusPart '[ОТМЕНА]' 'Yellow'), ' Загрузка не началась.') -UseColor $hfColor
+        return
+    }
     $hfArgs = @($hfArgs | Where-Object { $_ -ne '--dry-run' }) + '--execute'
     Invoke-PythonScript -Path $scriptPath -Arguments $hfArgs
     if ($LASTEXITCODE -ne 0) { Write-Host ('Загрузчик завершился с кодом ' + $LASTEXITCODE) -ForegroundColor Red }
@@ -1677,78 +1999,230 @@ function Invoke-Entry {
     }
 }
 
-function Show-Menu {
+function New-QwenStatusPart {
+    param([string]$Text, [ConsoleColor]$Color = 'Gray', [string]$Unit = '')
+    if ($Text -eq 'not set') {
+        $Color = 'DarkGray'
+    } elseif ($Text -eq 'unknown' -or [string]::IsNullOrWhiteSpace($Text)) {
+        $Text = 'unknown'
+        $Color = 'Yellow'
+    } elseif ($Unit) {
+        $Text += ' ' + $Unit
+    }
+    [pscustomobject]@{ Text=$Text; Color=$Color }
+}
+
+function Get-QwenBackendStatusPart {
+    param([string]$Backend, [bool]$Running)
+    if ($Backend -notin @('LM Studio','Upstream llama.cpp')) {
+        if ([string]::IsNullOrWhiteSpace($Backend)) { $Backend = 'Backend неизвестен' }
+        return New-QwenStatusPart $Backend 'Red'
+    }
+    $color = if ($Running) { 'Green' } else { 'DarkGray' }
+    return New-QwenStatusPart $Backend $color
+}
+
+function Get-QwenConfiguredBackendStatusPart {
+    try { return Get-QwenBackendStatusPart -Backend (Get-QwenConfig).BackendName -Running $false }
+    catch { return Get-QwenBackendStatusPart -Backend 'Не удалось прочитать выбранный backend' -Running $false }
+}
+
+function Get-QwenServerStatusRows {
+    param([int]$ProcessId, [string]$Backend, $Profile)
+    $specColor = if ($Profile.SpecType -eq 'draft-mtp') { 'Magenta' } else { 'Gray' }
+    [pscustomobject]@{ Parts=@(
+        "  PID $ProcessId | ", (Get-QwenBackendStatusPart -Backend $Backend -Running $true),
+        ' | Port ', (New-QwenStatusPart $Profile.Port 'Cyan'),
+        ' | Ctx ', (New-QwenStatusPart $Profile.Context 'Cyan'),
+        ' | B/U ', (New-QwenStatusPart $Profile.Batch 'Cyan'), '/', (New-QwenStatusPart $Profile.UBatch 'Cyan'),
+        ' | KV ', (New-QwenStatusPart $Profile.CacheK 'Cyan'), '/', (New-QwenStatusPart $Profile.CacheV 'Cyan')
+    ) }
+    [pscustomobject]@{ Parts=@(
+        '  Threads ', (New-QwenStatusPart $Profile.Threads), '/', (New-QwenStatusPart $Profile.ThreadsBatch),
+        ' | Fit ', (New-QwenStatusPart $Profile.Fit), '/', (New-QwenStatusPart $Profile.FitTarget -Unit 'MiB'),
+        ' | Flash ', (New-QwenStatusPart $Profile.Flash), ' | Parallel ', (New-QwenStatusPart $Profile.Parallel)
+    ) }
+    [pscustomobject]@{ Parts=@(
+        '  Spec ', (New-QwenStatusPart $Profile.SpecType $specColor),
+        ' / draft ', (New-QwenStatusPart $Profile.MtpDraftMax $specColor),
+        ' | MoE cache ', (New-QwenStatusPart $Profile.MoeCache -Unit 'MiB'),
+        ' | CPU MoE ', (New-QwenStatusPart $Profile.CpuMoe),
+        ' | Load ', (New-QwenStatusPart $Profile.LoadMode), '/', (New-QwenStatusPart $Profile.LazyMode)
+    ) }
+}
+
+function Write-QwenStatusRow {
+    param([object[]]$Parts, [bool]$UseColor)
+    if (-not $UseColor) {
+        Write-Host (($Parts | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.Text } }) -join '')
+        return
+    }
+    for ($i=0; $i -lt $Parts.Count; $i++) {
+        $part = $Parts[$i]
+        $more = $i -lt ($Parts.Count - 1)
+        if ($part -is [string]) { Write-Host $part -NoNewline:$more }
+        else { Write-Host $part.Text -ForegroundColor $part.Color -NoNewline:$more }
+    }
+}
+
+function Get-QwenServerPresenceParts {
+    param($Snapshot)
+    '  '
+    if (-not $Snapshot.ProcessScanAvailable) {
+        New-QwenStatusPart 'Не удалось прочитать статус llama-server.' 'Red'
+        ' Опасные действия заблокированы.'
+    } elseif ($Snapshot.AnyServer) {
+        New-QwenStatusPart "llama-server обнаружен ($($Snapshot.Llama.Count) process)." 'Green'
+        ' '
+        New-QwenStatusPart 'Live v3 будет заблокирован.' 'Yellow'
+    } else {
+        New-QwenStatusPart 'llama-server не запущен.' 'DarkGray'
+    }
+}
+
+function Get-QwenMenuFooterParts {
+    param([switch]$InCategory, [switch]$ShowRepair)
+    if ($InCategory) {
+        '  '
+        New-QwenStatusPart '[0/Esc]' 'Cyan'
+        ' Назад  '
+        New-QwenStatusPart '[Tab]' 'Cyan'
+        ' Дополнить  '
+        New-QwenStatusPart '[S]' 'Cyan'
+        ' Поиск  '
+        New-QwenStatusPart '[H]' 'Cyan'
+        ' Справка  '
+        New-QwenStatusPart '[Q]' 'Cyan'
+        ' Выход'
+        return
+    }
+    '  '
+    New-QwenStatusPart '[S]' 'Cyan'
+    ' Поиск  '
+    New-QwenStatusPart '[A]' 'Cyan'
+    if ($ShowRepair) { ' Все  ' } else { ' Все пункты  ' }
+    New-QwenStatusPart '[H]' 'Cyan'
+    ' Справка  '
+    if ($ShowRepair) {
+        New-QwenStatusPart '[R]' 'Cyan'
+        ' Проверка  '
+    }
+    New-QwenStatusPart '[Tab]' 'Cyan'
+    if ($ShowRepair) { ' Доп.  ' } else { ' Дополнить  ' }
+    New-QwenStatusPart '[Q]' 'Cyan'
+    ' Выход'
+}
+
+function Get-QwenMenuCategories {
     param([object[]]$Entries)
+    $Entries | ForEach-Object { $_.Group } | Select-Object -Unique
+}
+
+function Resolve-QwenMenuCategory {
+    param([string]$InputText, [string[]]$Categories)
+    $number = 0
+    if ($InputText -match '^\d+$' -and [int]::TryParse($InputText, [ref]$number)) {
+        if ($number -ge 1 -and $number -le $Categories.Count) { return $Categories[$number-1] }
+    } else {
+        $Categories | Where-Object { $_ -eq $InputText } | Select-Object -First 1
+    }
+}
+
+function Show-Menu {
+    param([object[]]$Entries, [string]$Category = '')
     Write-Header
     $snapshot = Get-ProcessSnapshot
-    if (-not $snapshot.ProcessScanAvailable) {
-        Write-Host '  PROCESS SCAN UNAVAILABLE — опасные действия заблокированы.' -ForegroundColor Yellow
-    } elseif ($snapshot.MatrixActive) {
+    $useStatusColor = Test-QwenTestGateConsoleColor
+    $presence = @(Get-QwenServerPresenceParts $snapshot)
+    if ($snapshot.ProcessScanAvailable -and -not $snapshot.AnyServer) {
+        $presence += ' | '
+        $presence += Get-QwenConfiguredBackendStatusPart
+    }
+    Write-QwenStatusRow -UseColor $useStatusColor -Parts $presence
+    if ($snapshot.ProcessScanAvailable -and $snapshot.MatrixActive) {
         $pids = @($snapshot.Matrix | ForEach-Object { $_.ProcessId }) -join ', '
-        Write-Host ('  MATRIX ACTIVE — PID ' + $pids + '; управляющие действия временно заблокированы.') -ForegroundColor Yellow
-    } elseif ($snapshot.Exclusive.Count -gt 0) {
-        Write-Host '  TEST / SERVER ACTION ACTIVE — конкурирующие действия временно заблокированы.' -ForegroundColor Yellow
-    } elseif ($snapshot.AnyServer) {
-        Write-Host ('  llama-server обнаружен (' + $snapshot.Llama.Count + ' process). Live v3 будет заблокирован.') -ForegroundColor DarkGray
-    } else {
-        Write-Host '  Активная матрица не обнаружена.' -ForegroundColor Green
+        Write-QwenStatusRow -UseColor $useStatusColor -Parts @(
+            '  ', (New-QwenStatusPart 'MATRIX ACTIVE' 'Yellow'), " — PID $pids; управляющие действия временно заблокированы.")
+    } elseif ($snapshot.ProcessScanAvailable -and $snapshot.Exclusive.Count -gt 0) {
+        Write-QwenStatusRow -UseColor $useStatusColor -Parts @(
+            '  ', (New-QwenStatusPart 'TEST / SERVER ACTION ACTIVE' 'Yellow'), ' — конкурирующие действия временно заблокированы.')
     }
     if ($snapshot.AnyServer) {
         foreach ($serverProcess in $snapshot.Llama) {
             $info = $snapshot.LlamaInfo | Where-Object { $_.ProcessId -eq $serverProcess.Id } | Select-Object -First 1
             if (-not $info -or [string]::IsNullOrWhiteSpace($info.CommandLine)) {
-                Write-Host ('  PID {0} | Backend неизвестен | параметры запуска недоступны.' -f $serverProcess.Id) -ForegroundColor Yellow
+                Write-QwenStatusRow -UseColor $useStatusColor -Parts @(
+                    "  PID $($serverProcess.Id) | ", (New-QwenStatusPart 'Backend неизвестен' 'Red'), ' | параметры запуска недоступны.')
                 continue
             }
             $profile = Get-QwenLaunchProfile -CommandLine ([string]$info.CommandLine)
-            $backendName = Get-QwenBackendNameForProcess -ProcessInfo $info
-            Write-Host ('  PID {0} | {1} | Port {2} | Ctx {3} | B/U {4}/{5} | KV {6}/{7}' -f $serverProcess.Id,$backendName,$profile.Port,$profile.Context,$profile.Batch,$profile.UBatch,$profile.CacheK,$profile.CacheV) -ForegroundColor Cyan
-            Write-Host ('  Threads {0}/{1} | Fit {2}/{3} MiB | Flash {4} | Parallel {5}' -f $profile.Threads,$profile.ThreadsBatch,$profile.Fit,$profile.FitTarget,$profile.Flash,$profile.Parallel) -ForegroundColor DarkGray
-            Write-Host ('  Spec {0} / draft {1} | MoE cache {2} MiB | CPU MoE {3} | Load {4}/{5}' -f $profile.SpecType,$profile.MtpDraftMax,$profile.MoeCache,$profile.CpuMoe,$profile.LoadMode,$profile.LazyMode) -ForegroundColor DarkGray
+            try { $backendName = Get-QwenBackendNameForProcess -ProcessInfo $info }
+            catch { $backendName = 'Backend неизвестен' }
+            foreach ($row in (Get-QwenServerStatusRows -ProcessId $serverProcess.Id -Backend $backendName -Profile $profile)) {
+                Write-QwenStatusRow -Parts $row.Parts -UseColor $useStatusColor
+            }
         }
-        Write-Host '  Параметры из командной строки процесса; not set = флаг не передан.' -ForegroundColor DarkGray
     }
     Write-Host ''
-    $index = 0
-    $currentGroup = $null
-    foreach ($entry in $Entries) {
-        if ($entry.Group -ne $currentGroup) {
-            if ($null -ne $currentGroup) { Write-Host '' }
-            Write-Host ('  ' + $entry.Group) -ForegroundColor Cyan
-            $currentGroup = $entry.Group
+    if ($Category) {
+        Write-QwenStatusRow -UseColor $useStatusColor -Parts @('  Раздел: ', (New-QwenStatusPart $Category 'Cyan'))
+        Write-Host ''
+        for ($i=0; $i -lt $Entries.Count; $i++) {
+            $entry = $Entries[$i]
+            if ($entry.Group -ne $Category) { continue }
+            $parts = @('  ', (New-QwenStatusPart ('[{0,2}]' -f ($i+1)) 'Cyan'), (' ' + $entry.Title))
+            if (Test-EntryBlocked -Entry $entry -Snapshot $snapshot) {
+                $parts += @('  ', (New-QwenStatusPart '[занято]' 'Yellow'))
+            }
+            Write-QwenStatusRow -UseColor $useStatusColor -Parts $parts
+            if ($entry.Description) {
+                Write-QwenStatusRow -UseColor $useStatusColor -Parts @('       ', (New-QwenStatusPart $entry.Description 'DarkGray'))
+            }
         }
-        $index++
-        $blocked = Test-EntryBlocked -Entry $entry -Snapshot $snapshot
-        $suffix = ''
-        if ($blocked) { $suffix = '  [занято]' }
-        Write-Host ('  [{0,2}] {1}{2}' -f $index,$entry.Title,$suffix)
-        Write-Host ('       ' + $entry.Description) -ForegroundColor DarkGray
+    } else {
+        if ($script:InstallationReport -and $script:InstallationReport.Issues.Count -gt 0) {
+            Write-QwenConsoleLine ('  [WARN] Установка: замечаний ' + $script:InstallationReport.Issues.Count + '. Откройте R для проверки и исправления.')
+            Write-Host ''
+        }
+        $categories = @(Get-QwenMenuCategories $Entries)
+        $rule = @('  ', (New-QwenStatusPart ('-' * 34) 'DarkGray'))
+        Write-QwenStatusRow -UseColor $useStatusColor -Parts $rule
+        Write-QwenStatusRow -UseColor $useStatusColor -Parts @('  ', (New-QwenStatusPart 'КАТЕГОРИИ' 'Cyan'))
+        for ($i=0; $i -lt $categories.Count; $i++) {
+            $name = $categories[$i]
+            $count = @($Entries | Where-Object { $_.Group -eq $name }).Count
+            Write-QwenStatusRow -UseColor $useStatusColor -Parts @(
+                '  ', (New-QwenStatusPart ('[{0}]' -f ($i+1)) 'Cyan'), (' ' + $name),
+                ('  '), (New-QwenStatusPart ('({0})' -f $count) 'DarkGray'))
+        }
+        Write-QwenStatusRow -UseColor $useStatusColor -Parts $rule
     }
     Write-Host ''
-    Write-Host '  ' -NoNewline
-    Write-Host '[S]' -ForegroundColor Cyan -NoNewline
-    Write-Host ' Поиск точки входа   ' -NoNewline
-    Write-Host '[A]' -ForegroundColor Cyan -NoNewline
-    Write-Host ' Показать все найденные файлы   ' -NoNewline
-    Write-Host '[H]' -ForegroundColor Cyan -NoNewline
-    Write-Host ' Справка   ' -NoNewline
-    Write-Host '[Q]' -ForegroundColor Red -NoNewline
-    Write-Host ' Выход'
+    Write-QwenStatusRow -UseColor $useStatusColor -Parts @(Get-QwenMenuFooterParts -InCategory:([bool]$Category) -ShowRepair:([bool]$script:InstallationReport))
     return $snapshot
 }
 
 function Resolve-MenuEntry {
-    param([string]$InputText, [object[]]$Entries)
+    param([string]$InputText, [object[]]$Entries, [string]$Category = '')
     if ($InputText -match '^\d+$') {
-        $number = [int]$InputText
-        if ($number -ge 1 -and $number -le $Entries.Count) { return $Entries[$number-1] }
+        $number = 0
+        if ($Category -and [int]::TryParse($InputText, [ref]$number) -and $number -ge 1 -and $number -le $Entries.Count) {
+            $entry = $Entries[$number-1]
+            if ($entry.Group -eq $Category) { return $entry }
+        }
+        return $null
     }
-    $matches = @($Entries | Where-Object {
-        $_.Id -eq $InputText -or $_.Title -eq $InputText -or ($_.Aliases -contains $InputText) -or
-        $_.Id.StartsWith($InputText,[StringComparison]::OrdinalIgnoreCase) -or
-        $_.Title.IndexOf($InputText,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-        (@($_.Aliases | Where-Object { $_.IndexOf($InputText,[StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0)
-    })
+
+    $scope = if ($Category) { $Entries | Where-Object { $_.Group -eq $Category } } else { $Entries }
+    $exact = @($scope | Where-Object { $_.Id -eq $InputText -or $_.Title -eq $InputText -or $_.Aliases -contains $InputText })
+    $matches = if ($exact.Count -gt 0) { $exact } else {
+        $scope | Where-Object {
+            $_.Id.StartsWith($InputText,[StringComparison]::OrdinalIgnoreCase) -or
+            $_.Title.IndexOf($InputText,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            (@($_.Aliases | Where-Object { $_.IndexOf($InputText,[StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0)
+        }
+    }
+    $matches = @($matches | Where-Object { $null -ne $_ })
     if ($matches.Count -eq 1) { return $matches[0] }
     if ($matches.Count -gt 1) {
         Write-Host 'Несколько совпадений:' -ForegroundColor Yellow
@@ -1770,7 +2244,10 @@ function Show-DiscoveredEntries {
 function Show-Help {
     Write-Host ''
     Write-Host '  КАК ПОЛЬЗОВАТЬСЯ' -ForegroundColor Cyan
-    Write-Host '  • Введите номер, короткое имя или часть названия пункта.'
+    Write-Host '  • На главном экране номер открывает категорию. В разделе номера действий прежние.'
+    Write-Host '  • Esc или 0 в разделе возвращает назад. Q выходит из меню.'
+    Write-Host '  • С главного экрана можно вызвать действие коротким именем, например diagnose.'
+    Write-Host '  • S ищет по всем разделам; A показывает все точки входа; R проверяет установку.'
     Write-Host '  • Tab дополняет названия пунктов, допустимые значения и пути к файлам.'
     Write-Host '  • Enter принимает значение по умолчанию; Esc отменяет текущий вопрос.'
     Write-Host '  • Все параметры перед запуском показываются в сводке.'
@@ -1797,12 +2274,22 @@ try {
 
     if ($SelfTest) {
         $failures = @()
+        foreach ($entryId in @('start','backend')) {
+            $entry = $entries | Where-Object { $_.Id -eq $entryId } | Select-Object -First 1
+            if ($entry -and -not (Convert-ToBooleanDefault (Get-PromptMeta $entry 'EnableMtp').Default)) {
+                $failures += "EnableMtp must default to Yes in $entryId"
+            }
+        }
+        if ($failures.Count -eq 0) { Write-Host '[PASS] Menu EnableMtp defaults to Yes for startup and preflight.' }
         $defaultCases = @(
             @{ Id='diagnose'; Risk='ReadOnly'; Parameters=@{}; Expected=$true },
             @{ Id='backend'; Risk='Preflight'; Parameters=@{}; Expected=$true },
             @{ Id='benchmark'; Risk='LongRunning'; Parameters=@{Mode='CaptureLatest'}; Expected=$true },
             @{ Id='benchmark'; Risk='LongRunning'; Parameters=@{Mode='CaptureCurrent'}; Expected=$true },
             @{ Id='benchmark'; Risk='LongRunning'; Parameters=@{Mode='Matrix'}; Expected=$false },
+            @{ Id='start'; Risk='ServerMutation'; Parameters=@{}; Expected=$true },
+            @{ Id='stop'; Risk='ServerMutation'; Parameters=@{}; Expected=$false },
+            @{ Id='switch-backend'; Risk='ServerMutation'; Parameters=@{}; Expected=$false },
             @{ Id='rotate-key'; Risk='ServerMutation'; Parameters=@{}; Expected=$false },
             @{ Id='api'; Risk='Inference'; Parameters=@{}; Expected=$false },
             @{ Id='install-upstream'; Risk='BackendInstall'; Parameters=@{}; Expected=$false },
@@ -1830,18 +2317,46 @@ try {
             else { $env:TERM = $savedTerm }
         }
         try {
-            # hf_model.py omits python_version before install and error on success.
-            foreach ($projectJson in @(
-                '{"state":"absent","path":"fixture","package_version":null,"cli":null}',
-                '{"state":"ready","path":"fixture","python_version":"3.13.3","package_version":"2.7.0","cli":{"path":"hf"}}'
-            )) {
-                Show-HFManagerStatus -State @{
-                    embedded_runtime = @{valid=$true; path='fixture'; version='3.13.3'}
-                    project_venv = $projectJson | ConvertFrom-Json
-                    model = @{state='missing'; target=$null; files=@()}
-                } 6>$null
+            # Status JSON omits optional fields before install and on success.
+            $hfFixture = ConvertFrom-Json '{"embedded_runtime":{"valid":true,"path":"embedded-fixture","version":"3.13.3"},"project_venv":{"state":"ready","path":"venv-fixture","python_version":"3.13.3","package_version":"2.7.0","cli":{"path":"cli-fixture"}},"model":{"state":"installed","target":"target-fixture","files":[{"name":"shard.gguf","valid":true,"actual_bytes":100,"expected_bytes":100,"verification":"size"},{"name":"lora.gguf","valid":true,"actual_bytes":50,"expected_bytes":50,"verification":"sha256"}]}}'
+            $hfCommands = @(Get-HFManagerCommands)
+            if (($hfCommands.Id -join ',') -cne 'status,install,reinstall,uninstall,download-current,download-custom,verify-files') {
+                throw 'Hugging Face menu changed the action numbering or command names.'
             }
-            Write-Host '[PASS] Hugging Face status renders absent and ready environments'
+            $menuText = (Show-HFManagerMenu -State $hfFixture -Commands $hfCommands 6>&1 | Out-String)
+            if ($menuText -match 'target-fixture|cli-fixture|shard\.gguf|SHA-256 совпал' -or
+                $menuText -notmatch '2/2 файлов' -or $menuText -notmatch 'только по размеру' -or
+                $menuText -notmatch '\[7\][^\r\n]+verify-files') {
+                throw 'Hugging Face landing screen lost the status or exposed diagnostic detail.'
+            }
+            $details = (Show-HFManagerStatus -State $hfFixture -Details -LogPath 'log-fixture' 6>&1 | Out-String)
+            foreach ($literal in @('embedded-fixture','target-fixture','cli-fixture','venv-fixture','log-fixture',
+                '[SIZE OK] shard.gguf','[SHA256 OK] lora.gguf')) {
+                if (-not $details.Contains($literal)) { throw ('Missing Hugging Face diagnostic detail: ' + $literal) }
+            }
+            $hfFixture.model.files[0].verification = 'sha256'
+            $fullyVerified = (Show-HFManagerStatus -State $hfFixture 6>&1 | Out-String)
+            if ($fullyVerified -notmatch 'SHA-256 совпал для всех' -or $fullyVerified -match 'только по размеру') {
+                throw 'Summary does not distinguish full SHA-256 from size checks.'
+            }
+            $hfFixture.model.state = 'partial_or_invalid'
+            $hfFixture.model.files[0].valid = $false
+            $hfFixture.model.files[1].valid = $false
+            $hfFixture.model.files[1].actual_bytes = $null
+            $details = (Show-HFManagerStatus -State $hfFixture -Details 6>&1 | Out-String)
+            if ($details -notmatch '0/2 файлов' -or $details -notmatch 'Не совпал SHA-256' -or
+                $details -notmatch '\[НЕТ ФАЙЛА\] lora\.gguf' -or $details -match 'SHA-256 совпал для всех') {
+                throw 'Hugging Face diagnostics do not distinguish missing files from hash mismatches.'
+            }
+            $hfFixture.embedded_runtime = ConvertFrom-Json '{"valid":false,"path":"fixture","version":"3.13.3","missing":["fixture.dll"],"invalid":[],"isolated_pth":false}'
+            $hfFixture.project_venv = ConvertFrom-Json '{"state":"absent","path":"fixture","package_version":null,"cli":null}'
+            $hfFixture.model = ConvertFrom-Json '{"state":"config_error","target":null,"files":[],"error":"config-fixture"}'
+            $details = (Show-HFManagerStatus -State $hfFixture -Details 6>&1 | Out-String)
+            if ($details -notmatch 'не установлено' -or $details -notmatch 'fixture\.dll' -or
+                $details -notmatch 'Не подтверждена изоляция' -or $details -notmatch 'config-fixture') {
+                throw 'Hugging Face diagnostics lost the missing-environment or configuration errors.'
+            }
+            Write-Host '[PASS] Hugging Face menu numbering, summary, diagnostics and verification states'
         } catch {
             $failures += 'Hugging Face status rendering'
             Write-Host ('[FAIL] Hugging Face status rendering: ' + $_.Exception.Message) -ForegroundColor Red
@@ -1917,8 +2432,8 @@ try {
             $script:MenuRaceSnapshotIndex = 0
             $script:MenuRaceConfirmed = $false
             $diagnose = $entries | Where-Object Id -eq 'diagnose'
-            $rendered = (Show-Menu -Entries @($diagnose) 6>&1 | Out-String)
-            if ($rendered -notmatch 'PID 98765.*недоступны' -or $rendered -notmatch 'Справка' -or
+            $rendered = (Show-Menu -Entries @($diagnose) -Category $diagnose.Group 6>&1 | Out-String)
+            if ($rendered -notmatch '(?s)PID 98765.*недоступны' -or $rendered -notmatch 'Справка' -or
                 $rendered -notmatch [regex]::Escape($diagnose.Title) -or
                 (Test-EntryBlocked -Entry $diagnose -Snapshot $missingInfo) -or
                 -not (Test-EntryBlocked -Entry ([pscustomobject]@{Risk='ServerMutation'}) -Snapshot $missingInfo)) {
@@ -1959,17 +2474,30 @@ try {
         if ($failures.Count -gt 0) { exit 1 } else { exit 0 }
     }
 
+    $script:InstallationReport = Get-QwenInstallationReport
+    $category = ''
+    $categories = @(Get-QwenMenuCategories $entries)
     while ($true) {
-        $null = Show-Menu -Entries $entries
-        $choices = @('S','A','H','Q') + @($entries | ForEach-Object { $_.Id }) + @($entries | ForEach-Object { $_.Aliases })
-        $selection = Read-MenuLine -Prompt 'Выбор (номер/имя, Tab — автодополнение)' -Candidates $choices -Default $Filter
-        if ([string]::IsNullOrWhiteSpace($selection)) { continue }
+        $null = Show-Menu -Entries $entries -Category $category
+        $visible = if ($category) { $entries | Where-Object { $_.Group -eq $category } } else { $entries }
+        $choices = @('S','A','H','Q','R') + @($visible | ForEach-Object { $_.Id }) + @($visible | ForEach-Object { $_.Aliases })
+        if (-not $category) { $choices += $categories }
+        $prompt = if ($category) { '  Номер или имя действия:' } else { '  Категория или имя действия:' }
+        $default = if ($category) { '' } else { $Filter }
         try {
-        switch -Regex ($selection.Trim()) {
-            '^(?i:q|quit|exit|выход)$' { break }
-            '^(?i:h|help|справка)$' { Show-Help; continue }
-            '^(?i:a|all|все)$' { Show-DiscoveredEntries -Entries $entries; continue }
-            '^(?i:s|search|поиск)$' {
+            $selection = Read-MenuLine -Prompt $prompt -Candidates $choices -Default $default
+            if ([string]::IsNullOrWhiteSpace($selection)) {
+                if ($category) { $category = '' }
+                elseif ([Console]::IsInputRedirected) { break }
+                continue
+            }
+            $selection = $selection.Trim()
+            if ($selection -match '^(?i:q|quit|exit|выход)$') { break }
+            if ($category -and $selection -match '^(?i:0|назад|back)$') { $category = ''; continue }
+            if ($selection -match '^(?i:h|help|справка)$') { Show-Help; continue }
+            if ($selection -match '^(?i:r|repair)$') { Invoke-QwenInstallationRepair -Entries $entries; continue }
+            if ($selection -match '^(?i:a|all|все)$') { Show-DiscoveredEntries -Entries $entries; continue }
+            if ($selection -match '^(?i:s|search|поиск)$') {
                 $query = Read-MenuLine -Prompt 'Поиск по имени/описанию (Tab — варианты)' -Candidates @($entries | ForEach-Object { $_.Id })
                 if ($query) {
                     $found = @($entries | Where-Object { $_.Id -like "*$query*" -or $_.Title -like "*$query*" -or $_.Description -like "*$query*" -or $_.File -like "*$query*" })
@@ -1979,15 +2507,19 @@ try {
                 }
                 continue
             }
-            default {
-                $entry = Resolve-MenuEntry -InputText $selection.Trim() -Entries $entries
-                if ($entry) { Invoke-Entry -Entry $entry }
-                else { Write-Host 'Не удалось однозначно определить пункт. Используйте номер или Tab.' -ForegroundColor Yellow; Start-Sleep -Milliseconds 900 }
+            if (-not $category) {
+                $section = Resolve-QwenMenuCategory -InputText $selection -Categories $categories
+                if ($section) { $category = $section; continue }
             }
-        }
-        if ($selection.Trim() -match '^(?i:q|quit|exit|выход)$') { break }
+            $entry = Resolve-MenuEntry -InputText $selection -Entries $entries -Category $category
+            if ($entry) { Invoke-Entry -Entry $entry }
+            else {
+                if ($category) { Write-Host 'Нет такого действия в этом разделе. 0 или Esc — назад.' -ForegroundColor Yellow }
+                else { Write-Host 'Выберите номер категории или введите имя действия.' -ForegroundColor Yellow }
+                Start-Sleep -Milliseconds 900
+            }
         } catch [System.OperationCanceledException] {
-            Write-Host 'Действие отменено. Возврат в главное меню.' -ForegroundColor Yellow
+            Write-Host 'Действие отменено. Возврат в меню.' -ForegroundColor Yellow
         } catch {
             Write-Host ('Действие не выполнено: ' + $_.Exception.Message) -ForegroundColor Red
             Write-Host 'Исправьте ввод и выберите пункт ещё раз.' -ForegroundColor Yellow
@@ -1998,5 +2530,6 @@ try {
 } catch {
     Write-Host ''
     Write-Host ('ОШИБКА: ' + $_.Exception.Message) -ForegroundColor Red
+    if ($SelfTest) { exit 1 }
     [void](Read-MenuLine -Prompt 'Нажмите Enter для выхода')
 }

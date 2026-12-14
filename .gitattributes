@@ -39,3 +39,8 @@ core/python313/**/*.psd1 text=auto !eol
 *.gz  filter=lfs diff=lfs merge=lfs -text
 *.bin filter=lfs diff=lfs merge=lfs -text
 *.7z  filter=lfs diff=lfs merge=lfs -text
+
+# The complete portable runtime must be in ordinary GitHub source archives.
+# Override the generic ZIP LFS rule for the embedded standard library only.
+/core/python313/python313.zip -filter -diff -merge -text
+/core/python313/*.pyd binary

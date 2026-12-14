@@ -6,6 +6,7 @@ import json
 import random
 import re
 from pathlib import Path
+from core.qwen_console import print_console
 
 VERSION = '128k-quality-v3-dev1'
 CONTEXT = 131072
@@ -184,7 +185,7 @@ def main():
             for seed in a.seed or DEFAULT_SEEDS:
                 prompt,m=build(seed,a.records); folder=a.out/f'seed-{seed}'; folder.mkdir(exist_ok=True)
                 (folder/'prompt.txt').write_bytes(prompt.encode('utf-8')); dump(folder/'expected.json',m)
-                print(f'{folder}: {m["prompt_chars"]} characters; {len(m["expected"])} answers; tokens unmeasured')
+                print_console(f'{folder}: {m["prompt_chars"]} characters; {len(m["expected"])} answers; tokens unmeasured')
         else:
             for label,path in (('manifest',a.manifest),('response',a.response)):
                 if not path.is_file(): p.error(f'{label} file does not exist or is not a file: {path}')

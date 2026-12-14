@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from core import qwen_console
+
 from testgate import _enable_ansi, _highlights, _isolated_test_environment, _run_step, _source_snapshot, _source_verdict, _styled
 
 
@@ -132,6 +134,74 @@ ConvertTo-Json -InputObject @($result) -Depth 6 -Compress
         with mock.patch("testgate.sys.stdout") as console:
             console.isatty.return_value = False
             self.assertFalse(_enable_ansi())
+
+    def test_general_cli_color_is_terminal_only(self):
+        line = "[PASS] ready"
+        out = io.StringIO()
+        qwen_console.print_console(line, file=out)
+        self.assertEqual(out.getvalue(), line + "\n")
+        with mock.patch.object(qwen_console, "console_color", return_value=True):
+            colored = io.StringIO()
+            qwen_console.print_console(line, file=colored)
+            qwen_console.print_console('{"status":"PASS"}', file=colored)
+        self.assertEqual(colored.getvalue(), '\x1b[32m[PASS]\x1b[0m ready\n{"status":"PASS"}\n')
+        with mock.patch.dict(os.environ, {"NO_COLOR": ""}):
+            terminal = mock.Mock()
+            terminal.isatty.return_value = True
+            self.assertFalse(qwen_console.console_color(terminal))
+
+    @unittest.skipUnless(shutil.which("powershell.exe") or shutil.which("pwsh"), "PowerShell required")
+    def test_powershell_and_python_cli_share_key_color_semantics(self):
+        samples = {
+            "[PASS] ready": ("[PASS]", 32, "Green"),
+            "[WARN] low RAM": ("[WARN]", 33, "Yellow"),
+            "[2026-12-14 03:15:00] [ERROR] failed": ("[ERROR]", 31, "Red"),
+            "[changed (check mode, not written)] C:/repo/file": ("[changed (check mode, not written)]", 36, "Cyan"),
+            "Decision: INCOMPLETE": ("INCOMPLETE", 33, "Yellow"),
+            "DRY RUN ONLY. No changes.": ("DRY RUN ONLY", 36, "Cyan"),
+            "  context: 131072": ("131072", 36, "Cyan"),
+            "  C:/tmp/seed-1: 2000 characters; 20 answers; tokens unmeasured":
+                ("tokens unmeasured", 33, "Yellow"),
+            '{"status":"FAIL","reason":"[ERROR]"}': None,
+            "The path contains [PASS] but is not a verdict": None,
+        }
+        driver = r"""
+param($Common, $Samples)
+$ErrorActionPreference = 'Stop'
+. $Common
+$result = foreach ($line in (Get-Content -LiteralPath $Samples -Raw | ConvertFrom-Json)) {
+    $span = Get-QwenConsoleHighlight $line
+    if ($span) { [pscustomobject]@{text=$line.Substring($span.Start,$span.Length);color=$span.Color} }
+    else { [pscustomobject]@{text=$null;color=$null} }
+}
+if ((Test-QwenConsoleColor -OutputRedirected $true -NoColor $false) -or
+    (Test-QwenConsoleColor -OutputRedirected $false -NoColor $true)) {
+    throw 'Console color must respect redirection and NO_COLOR.'
+}
+ConvertTo-Json -InputObject @($result) -Compress
+"""
+        root = Path(__file__).resolve().parents[2]
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            ps, sample = path / "palette.ps1", path / "samples.json"
+            ps.write_text(driver, encoding="utf-8-sig")
+            sample.write_text(json.dumps(list(samples)), encoding="ascii")
+            result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                     "-File", str(ps), str(root / "core" / "common.ps1"), str(sample)],
+                                    capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for (row, expected), ps_span in zip(samples.items(), json.loads(result.stdout), strict=True):
+            with self.subTest(row=row):
+                span = qwen_console.highlight_span(row)
+                if expected is None:
+                    self.assertIsNone(span)
+                    self.assertEqual(ps_span, {"text": None, "color": None})
+                else:
+                    self.assertIsNotNone(span)
+                    start, end, color = span
+                    self.assertEqual((row[start:end], color), expected[:2])
+                    self.assertEqual(ps_span, {"text": expected[0], "color": expected[2]})
 
     def test_children_get_eof_and_escape_codes_never_enter_logs(self):
         with tempfile.TemporaryDirectory() as temp:

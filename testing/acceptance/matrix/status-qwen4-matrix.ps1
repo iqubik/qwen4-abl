@@ -10,10 +10,10 @@ if (Test-Path -LiteralPath $pidPath) {
     [void][int]::TryParse((Get-Content -LiteralPath $pidPath -Raw).Trim(), [ref]$runnerPid)
 }
 $proc = if ($runnerPid -gt 0) { Get-Process -Id $runnerPid -ErrorAction SilentlyContinue } else { $null }
-Write-Host '=== QWEN4 128K MATRIX RUNNER ==='
+Write-QwenConsoleLine '=== QWEN4 128K MATRIX RUNNER ==='
 $marker = Join-Path $paths.StateDirectory 'matrix-launch.pending'
 if (Test-Path -LiteralPath $marker) {
-    Write-Host "Launcher has not confirmed exit: $marker" -ForegroundColor Yellow
+    Write-QwenConsoleLine "Launcher has not confirmed exit: $marker"
     Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue
 }
 if ($proc) {
@@ -27,12 +27,12 @@ $latest = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyConti
     Where-Object { $_.Name -like '*-matrix-128k-qwen4-optimization' } |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($latest) {
-    Write-Host "`n=== LATEST RUN: $($latest.Name) ==="
+    Write-QwenConsoleLine "`n=== LATEST RUN: $($latest.Name) ==="
     $log = Join-Path $latest.FullName 'matrix.log'
     if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 25 }
     $state = Join-Path $latest.FullName 'matrix-state.json'
     if (Test-Path -LiteralPath $state) {
         $data = Get-Content -LiteralPath $state -Raw | ConvertFrom-Json
-        Write-Host "`nCompleted cases: $($data.CompletedCases); FatalStop: $($data.FatalStop)"
+        Write-QwenConsoleLine "`nCompleted cases: $($data.CompletedCases); FatalStop: $($data.FatalStop)"
     }
 }

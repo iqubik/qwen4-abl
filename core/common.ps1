@@ -4,6 +4,66 @@
 # project root, never from whichever functional folder launched the script.
 $script:Qwen4ProjectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 
+function Test-QwenConsoleColor {
+    param([bool]$OutputRedirected = [Console]::IsOutputRedirected, [bool]$NoColor = (Test-Path Env:NO_COLOR))
+    return (-not $OutputRedirected -and -not $NoColor)
+}
+
+function Get-QwenConsoleHighlight {
+    param([AllowEmptyString()][string]$Line)
+    # Match only known, human-facing labels/values. Paths, JSON, server payloads
+    # and lines that merely contain a status word are not reformatted.
+    $colors = @{
+        PASS='Green'; OK='Green'; READY='Green'; VERIFIED='Green'; DOWNLOADED='Green'
+        UPDATED='Green'; MATCH='Green'; IN_SYNC='Green'; UNINSTALLED='Green'; 'UP TO DATE'='Green'
+        FAIL='Red'; ERROR='Red'; FAILED='Red'; FATAL='Red'; unreachable='Red'
+        WARN='Yellow'; WARNING='Yellow'; SKIP='Yellow'; UNVERIFIED='Yellow'
+        INCOMPLETE='Yellow'; BLOCKED='Yellow'; TIMEOUT='Yellow'; DIFFERENT='Yellow'; DRIFT='Yellow'
+        INFO='Cyan'; CHANGED='Cyan'; 'DRY RUN ONLY'='Cyan'; DRY_RUN='Cyan'; 'not set'='DarkGray'
+    }
+    $match = [regex]::Match($Line, '^\s*(?:\[\d{4}-\d{2}-\d{2}[T ][0-9:.+Z-]+\]\s+)?(?<tag>\[(?<key>[A-Za-z_ ]+?)(?: \(check mode(?:, not written)?\))?\]|(?<key>ERROR|FAIL|WARNING):)')
+    if (-not $match.Success) {
+        $match = [regex]::Match($Line, '^\s*(?:Health\s*:|Optimization experiment:|Backend preflight:|Decision:|chat:\s*)\s*(?<tag>(?<key>[A-Za-z_]+))(?=$|\s|[.,;])')
+    }
+    if ($match.Success -and $colors.ContainsKey($match.Groups['key'].Value)) {
+        $part = $match.Groups['tag']
+        return [pscustomobject]@{Start=$part.Index; Length=$part.Length; Color=$colors[$match.Groups['key'].Value]}
+    }
+    $match = [regex]::Match($Line, '^\s*(?:\[\d{4}-\d{2}-\d{2}[T ][0-9:.+Z-]+\]\s+)?(?<tag>\[\d+/\d+\]|={3,} [^\r\n]+? ={3,}|DRY RUN ONLY|(?:Starting Qwen4|Running a short text-generation smoke test|Checking health|Checking model inventory|Sending a (?:short text-generation|required tool-call) request)\.\.\.|(?:Final plan|Stage|Cases|Run directory|V4 screening cases|V4 combination-screen cases|Matched ABBA validation cases|Matrix output|Results ZIP|Completed cases|Выбран backend):|Загрузка\b|(?<ready>Server is READY|Inference smoke PASS|Tool API smoke test PASS|Text API (?:smoke test completed|contract self-test PASS)|PASS(?= —)|Upstream b13145 (?:уже установлен|скачан)|A new API key was generated|Latest timing pair saved|Capture complete|Benchmark complete|Qwen4 fixed-128K optimization matrix launched)|(?<fail>Server did not become ready|Server started and API readiness passed, but inference smoke failed|llama-server exited with code|Matrix runner exited during startup|Error:)|(?<warn>Matrix incomplete|Stopped safely:|Launcher has not confirmed exit:|Текущий сервер будет перезапущен|The previous key must no longer be used|Interrupted\.)|(?<inactive>Qwen4 Abliterated server is not running))')
+    if ($match.Success) {
+        $part = $match.Groups['tag']
+        $color = if ($match.Groups['ready'].Success) { 'Green' } elseif ($match.Groups['fail'].Success) { 'Red' } elseif ($match.Groups['warn'].Success) { 'Yellow' } elseif ($match.Groups['inactive'].Success) { 'DarkGray' } else { 'Cyan' }
+        return [pscustomobject]@{Start=$part.Index; Length=$part.Length; Color=$color}
+    }
+    $match = [regex]::Match($Line, '^\s*(?:\[\d{4}-\d{2}-\d{2}[T ][0-9:.+Z-]+\]\s+)?[A-Za-z0-9_.-]+:\s+(?<value>PASS|FAIL|ERROR|INCOMPLETE|BLOCKED)(?=\s|$)')
+    if ($match.Success) {
+        $part = $match.Groups['value']
+        return [pscustomobject]@{Start=$part.Index; Length=$part.Length; Color=$colors[$part.Value]}
+    }
+    $match = [regex]::Match($Line, ': \d+ characters; \d+ answers; (?<tag>tokens unmeasured)$')
+    if ($match.Success) {
+        $part = $match.Groups['tag']
+        return [pscustomobject]@{Start=$part.Index; Length=$part.Length; Color='Yellow'}
+    }
+    $match = [regex]::Match($Line, '^\s*(?:context|KV|batch|threads(?:-batch)?|fit|endpoint|prefill|decode|candidate KV|prompt tokens|rollback|MTP|LaunchCtx|LaunchBatch|LaunchUBatch|SlotContext|LaunchCacheK|LaunchCacheV|Model|provider|PID)\s*:\s*(?<tag>[^\r\n]+)$', 'IgnoreCase')
+    if ($match.Success) {
+        $part = $match.Groups['tag']
+        $color = if ($part.Value -in @('not set','OFF','backend default')) { 'DarkGray' }
+                 elseif ($Line -match '^\s*MTP\s*:' -and $part.Value -match '^ON\b') { 'Yellow' }
+                 else { 'Cyan' }
+        return [pscustomobject]@{Start=$part.Index; Length=$part.Length; Color=$color}
+    }
+}
+
+function Write-QwenConsoleLine {
+    param([AllowEmptyString()][string]$Line, [bool]$UseColor = (Test-QwenConsoleColor))
+    $span = if ($UseColor) { Get-QwenConsoleHighlight $Line } else { $null }
+    if (-not $span) { Write-Host $Line; return }
+    if ($span.Start -gt 0) { Write-Host -NoNewline $Line.Substring(0,$span.Start) }
+    Write-Host -NoNewline $Line.Substring($span.Start,$span.Length) -ForegroundColor $span.Color
+    Write-Host $Line.Substring($span.Start + $span.Length)
+}
+
 function Get-QwenConfig {
     param([ValidateSet('lmstudio','upstream')][string]$BackendId = '')
     $path = Join-Path $script:Qwen4ProjectRoot "config\qwen4.psd1"

@@ -4,6 +4,8 @@ param(
     [ValidateRange(1, 65535)][int]$Port = 0,
     [switch]$EnableMtp,
     [switch]$Restart,
+    # The menu binds a confirmed action to the original process instance.
+    [string]$MenuStartTicket = '',
     [switch]$SkipBackendCheck,
     # Per-run overrides for controlled experiments. Zero/empty uses the configured/default behavior; FitTarget defaults to 1024 MiB and ThreadsBatch=0 leaves the backend default.
     [string]$CacheTypeK = "",
@@ -91,6 +93,17 @@ if (-not $SkipBackendCheck) {
         -BackendId $config.BackendId -EnableMtp:$EnableMtp -Quiet
 }
 
+# Verify ownership before writing launch state or touching the running server.
+# A menu ticket never permits recovery or adoption of a different listener.
+$target = Get-QwenLifecycleTarget -Paths $paths -Port $Port -RecoverListener:($Restart -and -not $MenuStartTicket)
+if ($MenuStartTicket) {
+    try {
+        Assert-QwenMenuStartTicket -Target $target -RequestedPort $Port -Ticket $MenuStartTicket -Restart ([bool]$Restart)
+    } catch {
+        if ($target.Process) { $target.Process.Dispose() }
+        throw
+    }
+}
 New-Item -ItemType Directory -Force -Path $paths.StateDirectory, $paths.LogDirectory | Out-Null
 
 $apiKey = Get-QwenApiKey -Config $config -Paths $paths -Create
@@ -98,8 +111,6 @@ if ($config.UseApiKey -and [string]::IsNullOrWhiteSpace($apiKey)) {
     throw "Could not create/read API key: $($paths.KeyFile)"
 }
 
-# Verify ownership, then wait for the actual process exit and TCP port release.
-$target = Get-QwenLifecycleTarget -Paths $paths -Port $Port -RecoverListener:$Restart
 $hasPidFile = Test-Path -LiteralPath $paths.PidFile
 if ($target.Process -and -not $target.Process.HasExited -and -not $Restart) {
     Write-Host "Qwen4 Abliterated server is already running (PID $($target.ProcessId))." -ForegroundColor Yellow
@@ -189,28 +200,28 @@ if ($EnableMtp) {
 $argLine = $arguments -join " "
 
 Write-Host ""
-Write-Host "Starting Qwen4-35B-A3B Abliterated UD-IQ4_XS..." -ForegroundColor Cyan
+Write-QwenConsoleLine "Starting Qwen4-35B-A3B Abliterated UD-IQ4_XS..."
 Write-Host "  backend:     $($config.BackendName) [$($config.BackendId)]"
 Write-Host "  backend:     $($paths.Server)"
 Write-Host "  model:       $($paths.ModelDirectory)"
 Write-Host "  shard 1:     $($paths.Shard1)"
 Write-Host "  shard 2:     $($paths.Shard2)"
 Write-Host "  PLE:         lazy GGUF tensor on host + mmap reads (no manual override)"
-Write-Host "  fit:         $($config.FitMode), target margin $effectiveFitTarget MiB"
+Write-QwenConsoleLine "  fit:         $($config.FitMode), target margin $effectiveFitTarget MiB"
 Write-Host "  GPU layers:  auto-selected by fit (not forced)"
 Write-Host "  load mode:   $($config.LoadMode)"
 Write-Host "  lazy mode:   $($config.LazyMode)"
-Write-Host "  context:     $ContextSize"
-Write-Host "  KV:          K=$effectiveCacheTypeK, V=$effectiveCacheTypeV$(if ($CacheTypeK -or $CacheTypeV) { ' (per-run override; config/qwen4.psd1 unchanged)' })"
+Write-QwenConsoleLine "  context:     $ContextSize"
+Write-QwenConsoleLine "  KV:          K=$effectiveCacheTypeK, V=$effectiveCacheTypeV$(if ($CacheTypeK -or $CacheTypeV) { ' (per-run override; config/qwen4.psd1 unchanged)' })"
 Write-Host "  flash-attn:  $FlashAttention"
-Write-Host "  batch:       $effectiveBatchSize / ubatch $effectiveUBatchSize"
-Write-Host "  threads:     $effectiveThreads"
-Write-Host "  threads-batch: $(if ($effectiveThreadsBatch -gt 0) { $effectiveThreadsBatch } else { 'backend default' })"
+Write-QwenConsoleLine "  batch:       $effectiveBatchSize / ubatch $effectiveUBatchSize"
+Write-QwenConsoleLine "  threads:     $effectiveThreads"
+Write-QwenConsoleLine "  threads-batch: $(if ($effectiveThreadsBatch -gt 0) { $effectiveThreadsBatch } else { 'backend default' })"
 Write-Host "  auth:        $(if ($apiKeyFileSupported) { 'API key file (secret not in command line)' } elseif ($apiKey) { 'LLAMA_API_KEY environment variable' } else { 'disabled' })"
 Write-Host "  verbose:     $($config.VerboseLogging)"
 $mtpLabel = if ($EnableMtp) { "ON (experimental, draft max $effectiveMtpDraftNMax)" } else { "OFF" }
-Write-Host "  MTP:         $mtpLabel"
-Write-Host "  endpoint:    http://$hostAddress`:$Port/v1"
+Write-QwenConsoleLine "  MTP:         $mtpLabel"
+Write-QwenConsoleLine "  endpoint:    http://$hostAddress`:$Port/v1"
 Write-Host "  error log:   $errLog"
 
 $previousPath = $env:PATH
@@ -231,7 +242,7 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds $script:QwenStartupPollDelaySeconds
     $process.Refresh()
     if ($process.HasExited) {
-        Write-Host "llama-server exited with code $($process.ExitCode)." -ForegroundColor Red
+        Write-QwenConsoleLine "llama-server exited with code $($process.ExitCode)."
         Get-Content -LiteralPath $errLog -Tail 100 -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $paths.PidFile -Force -ErrorAction SilentlyContinue
         exit 1
@@ -246,7 +257,7 @@ while ((Get-Date) -lt $deadline) {
     } catch {}
 }
 if (-not $ready) {
-    Write-Host "Server did not become ready within $($config.StartupTimeoutSeconds) seconds." -ForegroundColor Red
+    Write-QwenConsoleLine "Server did not become ready within $($config.StartupTimeoutSeconds) seconds."
     Write-Host "Inspect: $errLog"
     Get-Content -LiteralPath $errLog -Tail 100 -ErrorAction SilentlyContinue
     if ($StopOnStartupFailure) {
@@ -262,7 +273,7 @@ if (-not $ready) {
 }
 
 Write-Host ""
-Write-Host "Running a short text-generation smoke test..." -ForegroundColor Cyan
+Write-QwenConsoleLine "Running a short text-generation smoke test..."
 try {
     $startupBody = @{
         model = [string]$config.ModelAlias
@@ -277,9 +288,9 @@ try {
         -ApiKey $apiKey -Method POST -Body $startupBody -TimeoutSec $script:QwenStartupInferenceTimeoutSeconds
     $startupSmokeClock.Stop()
     $smokeTiming = Confirm-QwenStartupSmoke -Response $startupResult -ExpectedModel $config.ModelAlias -ElapsedSeconds $startupSmokeClock.Elapsed.TotalSeconds
-    Write-Host "Inference smoke PASS: QWEN4-STARTUP-OK ($smokeTiming)" -ForegroundColor Green
+    Write-QwenConsoleLine "Inference smoke PASS: QWEN4-STARTUP-OK ($smokeTiming)"
 } catch {
-    Write-Host "Server started and API readiness passed, but inference smoke failed: $($_.Exception.Message)" -ForegroundColor Red
+    Write-QwenConsoleLine "Server started and API readiness passed, but inference smoke failed: $($_.Exception.Message)"
     Write-Host "Inspect: $errLog"
     if ($StopOnStartupFailure) {
         Write-Warning "StopOnStartupFailure was supplied; stopping only the llama-server process created by this invocation (PID $($process.Id))."
@@ -292,5 +303,5 @@ try {
 }
 
 Write-Host ""
-Write-Host "Server is READY (PID $($process.Id))." -ForegroundColor Green
+Write-QwenConsoleLine "Server is READY (PID $($process.Id))."
 Write-Host "Inference response verified. Run .\qwen4-menu.bat and choose Server status."

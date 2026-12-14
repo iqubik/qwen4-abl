@@ -1,5 +1,6 @@
 ﻿"""Durable, isolated, strictly sequential Dev2 lab execution. Nothing runs without explicit CLI consent."""
 from __future__ import annotations
+from core.qwen_console import print_console
 import contextlib, dataclasses, json, os, re, time, traceback
 from pathlib import Path, PurePosixPath
 from v3_core import *
@@ -9,7 +10,7 @@ from v3_workloads import Workloads
 TERMINAL={'PASS','QUALITY_FAIL','SKIPPED_UNSUPPORTED','SKIPPED_UNSAFE_MEMORY'}
 
 
-def printlog(text): print(f'[{utc()}] {text}',flush=True)
+def printlog(text): print_console(f'[{utc()}] {text}',flush=True)
 
 
 def artifact_hashes(folder):

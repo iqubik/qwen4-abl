@@ -101,6 +101,28 @@ function Get-QwenLifecycleTarget {
     }
 }
 
+function Get-QwenStartTargetIdentity {
+    param($Target, [int]$RequestedPort)
+    if ($Target.Process -and -not $Target.Process.HasExited) {
+        if ($Target.Port -ne $RequestedPort) {
+            throw "Managed server is running on port $($Target.Port), not $RequestedPort. Select its port or stop it separately."
+        }
+        return ('{0}:{1}:{2}' -f $Target.ProcessId, $Target.Process.StartTime.ToUniversalTime().Ticks, $Target.Port)
+    }
+    if (Test-QwenPortListening -Port $RequestedPort) {
+        throw "TCP port $RequestedPort is occupied by a listener that this start cannot verify. No process was stopped."
+    }
+    return 'stopped'
+}
+
+function Assert-QwenMenuStartTicket {
+    param($Target, [int]$RequestedPort, [string]$Ticket, [bool]$Restart)
+    $identity = Get-QwenStartTargetIdentity -Target $Target -RequestedPort $RequestedPort
+    if ($identity -cne $Ticket -or ($Restart -ne ($identity -ne 'stopped'))) {
+        throw 'The server state changed after menu confirmation. No server was stopped. Open the start action again.'
+    }
+}
+
 function Stop-QwenLifecycleTarget {
     param($Target, $Paths, [int]$TimeoutSeconds = $script:QwenLifecycleStopTimeoutSeconds)
     $proc = $Target.Process

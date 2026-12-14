@@ -26,6 +26,8 @@ data/dev1/*
 # Python caches and virtual environments
 __pycache__/
 *.py[cod]
+# Native extensions are part of the shipped Windows embedded Python.
+!/core/python313/*.pyd
 /.venv/
 
 # Project-owned temporary files and TestGate run logs

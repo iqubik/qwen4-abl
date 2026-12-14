@@ -90,7 +90,7 @@ function Write-RunLog {
     param([string]$Message, [string]$Level = 'INFO')
     $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
     Add-Content -LiteralPath $runLog -Value $line -Encoding UTF8
-    Write-Host $line
+    Write-QwenConsoleLine $line
 }
 
 function Get-QwenPidFromFile {
@@ -873,14 +873,14 @@ $finishedMetadata = [pscustomobject]@{
 Save-QwenJson -Path (Join-Path $runDir 'completion.json') -Value $finishedMetadata
 
 Write-Host ""
-Write-Host "Optimization experiment: $runStatus" -ForegroundColor $(if ($runStatus -eq 'PASS') { 'Green' } else { 'Red' })
-Write-Host "  Candidate KV:  $CacheTypeK / $CacheTypeV"
-Write-Host "  Context:       $ContextSize"
-Write-Host "  Prompt tokens: $script:PromptTokenCount (baseline $($baseline.prompt_tokens))"
-Write-Host "  Prefill:       $script:PrefillTps tok/s (historical $($baseline.prefill_tokens_per_sec))"
-Write-Host "  Decode:        $script:DecodeTps tok/s (historical $($baseline.decode_tokens_per_sec))"
+Write-QwenConsoleLine "Optimization experiment: $runStatus"
+Write-QwenConsoleLine "  Candidate KV:  $CacheTypeK / $CacheTypeV"
+Write-QwenConsoleLine "  Context:       $ContextSize"
+Write-QwenConsoleLine "  Prompt tokens: $script:PromptTokenCount (baseline $($baseline.prompt_tokens))"
+Write-QwenConsoleLine "  Prefill:       $script:PrefillTps tok/s (historical $($baseline.prefill_tokens_per_sec))"
+Write-QwenConsoleLine "  Decode:        $script:DecodeTps tok/s (historical $($baseline.decode_tokens_per_sec))"
 Write-Host "  Comparison:    historical reference only; no matched control."
-Write-Host "  Rollback:      $script:RollbackStatus"
+Write-QwenConsoleLine "  Rollback:      $script:RollbackStatus"
 Write-Host "  Results:       $runDir"
-if ($script:ErrorText) { Write-Host "  Error:         $script:ErrorText" -ForegroundColor Red }
+if ($script:ErrorText) { Write-QwenConsoleLine "  Error:         $script:ErrorText" }
 if ($runStatus -ne 'PASS') { exit 1 }

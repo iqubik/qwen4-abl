@@ -5,6 +5,7 @@ Credential scanning is heuristic and does not guarantee that every secret is fou
 Review the packaged file list and artifacts before sharing an archive.
 """
 from __future__ import annotations
+from core.qwen_console import print_console
 
 import argparse
 import hashlib
@@ -89,9 +90,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = create_evidence_zip(args.source, args.output, args.project_root)
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        print_console(f"[ERROR] {exc}", file=sys.stderr)
         return 1
-    print(f"[PASS] Evidence ZIP created and verified: {result['archive']}")
+    print_console(f"[PASS] Evidence ZIP created and verified: {result['archive']}")
     print(f"Files: {result['files']} | SHA256: {result['sha256']}")
     print("Credential scans are heuristic, not a guarantee; review the archive contents before sharing.")
     return 0

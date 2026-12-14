@@ -58,7 +58,7 @@ function Write-MatrixLog {
     param([string]$Message, [string]$Level = 'INFO')
     $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
     Add-Content -LiteralPath $matrixLog -Value $line -Encoding UTF8
-    Write-Host $line
+    Write-QwenConsoleLine $line
 }
 
 function Save-MatrixJson {
@@ -1288,12 +1288,12 @@ try {
     }
     Write-MatrixLog "Matrix finished. Cases=$($script:Results.Count); fatalStop=$($script:FatalStop); output=$runDir" $(if ($script:FatalStop -or $script:MatrixIncomplete) { 'WARN' } else { 'PASS' })
     Write-Host ''
-    Write-Host "Matrix output: $runDir" -ForegroundColor Cyan
+    Write-QwenConsoleLine "Matrix output: $runDir"
     Write-Host "Results CSV:   $resultsCsv"
     Write-Host "Final report:  $(Join-Path $runDir 'report.md')"
     if ($resultsBundle) { Write-Host "Results ZIP:   $resultsBundle" }
-    if ($script:FatalStop) { Write-Host "Stopped safely: $($script:FatalReason)" -ForegroundColor Yellow; exit 2 }
-    if ($script:MatrixIncomplete) { Write-Host 'Matrix incomplete; inspect final.json and case evidence.' -ForegroundColor Yellow; exit 1 }
+    if ($script:FatalStop) { Write-QwenConsoleLine "Stopped safely: $($script:FatalReason)" -ForegroundColor Yellow; exit 2 }
+    if ($script:MatrixIncomplete) { Write-QwenConsoleLine 'Matrix incomplete; inspect final.json and case evidence.' -ForegroundColor Yellow; exit 1 }
 } finally {
     try {
         Disable-QwenSystemAwake

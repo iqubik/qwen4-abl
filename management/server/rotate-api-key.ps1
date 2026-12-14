@@ -34,6 +34,6 @@ try {
 [Environment]::SetEnvironmentVariable($config.ApiKeyEnvironmentVariable, $key, 'User')
 [Environment]::SetEnvironmentVariable($config.ApiKeyEnvironmentVariable, $key, 'Process')
 
-Write-Host "A new API key was generated and stored locally."
-Write-Host "The previous key must no longer be used."
+Write-QwenConsoleLine "A new API key was generated and stored locally."
+Write-QwenConsoleLine "The previous key must no longer be used."
 Write-Host "Next: open .\qwen4-menu.bat and choose OpenCode sync."

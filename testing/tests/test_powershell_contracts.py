@@ -115,6 +115,120 @@ if ((Complete-QwenMenuLine -Text '512' -Default '1024') -ne '512') { throw 'Expl
             output = self.run_powershell(ps, str(ROOT), str(fixture))
         self.assertIn("Menu parameter defaults contract PASS.", output)
 
+    def test_menu_restart_is_bound_to_the_confirmed_process(self):
+        driver = r"""
+param($Root)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'core\common.ps1')
+. (Join-Path $Root 'core\lifecycle.ps1')
+$t=$null; $e=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'management\qwen4-menu.ps1'),[ref]$t,[ref]$e)
+if ($e) { throw ($e -join '; ') }
+$def=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-QwenMenuStartPlan'},$true)
+. ([scriptblock]::Create($def.Extent.Text))
+function Get-QwenConfig { return @{Port=18082} }
+function Get-QwenPaths { param($Config) return @{} }
+function Test-QwenPortListening { param([int]$Port) return $script:listener }
+function Get-QwenLifecycleTarget { param($Paths,[int]$Port) return $script:target }
+function Assert-Rejected([scriptblock]$Operation,[string]$Expected) {
+    try { & $Operation } catch {
+        if ($_.Exception.Message -like "*$Expected*") { return }
+        throw
+    }
+    throw "Expected rejection: $Expected"
+}
+$script:listener=$false
+$script:target=[pscustomobject]@{Process=$null;ProcessId=0;Port=18082}
+$cold=Get-QwenMenuStartPlan @{}
+if ($cold.Restart -or $cold.Identity -ne 'stopped') { throw 'Cold start must not set Restart.' }
+Assert-QwenMenuStartTicket $script:target 18082 $cold.Identity $false
+$script:listener=$true
+Assert-Rejected { Get-QwenMenuStartPlan @{} } 'occupied'
+$proc=[pscustomobject]@{HasExited=$false;StartTime=[datetime]::UtcNow;Disposed=$false}
+$proc | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+$script:target=[pscustomobject]@{Process=$proc;ProcessId=576;Port=18082}
+$hot=Get-QwenMenuStartPlan @{}
+if (-not $proc.Disposed -or -not $hot.Restart -or $hot.ProcessId -ne 576) { throw 'Owned process not selected for restart.' }
+Assert-QwenMenuStartTicket $script:target 18082 $hot.Identity $true
+Assert-Rejected { Get-QwenMenuStartPlan @{Port=18085} } 'not 18085'
+Assert-Rejected { Assert-QwenMenuStartTicket $script:target 18082 $cold.Identity $false } 'state changed'
+$proc.StartTime=$proc.StartTime.AddSeconds(5)
+Assert-Rejected { Assert-QwenMenuStartTicket $script:target 18082 $hot.Identity $true } 'state changed'
+$script:listener=$false; $proc.HasExited=$true
+Assert-Rejected { Assert-QwenMenuStartTicket $script:target 18082 $hot.Identity $true } 'state changed'
+'Menu restart identity PASS.'
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "restart.ps1"
+            path.write_text(driver, encoding="utf-8-sig")
+            output = self.run_powershell(path, str(ROOT))
+        self.assertIn("Menu restart identity PASS.", output)
+
+    def test_menu_server_header_colors_values_and_never_renders_raw_command(self):
+        driver = r"""
+param($Root)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'core\server_profile.ps1')
+$t=$null; $e=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'management\qwen4-menu.ps1'),[ref]$t,[ref]$e)
+if ($e) { throw ($e -join '; ') }
+foreach ($name in @('New-QwenStatusPart','Get-QwenServerStatusRows','Write-QwenStatusRow','Get-QwenHeaderStatusParts','Get-QwenServerPresenceParts','Get-QwenBackendStatusPart','Get-QwenConfiguredBackendStatusPart','Get-QwenMenuFooterParts')) {
+    $def=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    . ([scriptblock]::Create($def.Extent.Text))
+}
+$p=Get-QwenLaunchProfile 'llama-server.exe --port 18082 --ctx-size 131072 --batch-size 1024 --ubatch-size 512 --cache-type-k q8_0 --cache-type-v q8_0 --threads 6 --fit on --fit-target 1024 --flash-attn on --parallel 1 --spec-type draft-mtp --spec-draft-n-max 1 --api-key fixture-token'
+$rows=@(Get-QwenServerStatusRows -ProcessId 21876 -Backend 'Upstream llama.cpp' -Profile $p)
+$parts=@($rows | ForEach-Object { $_.Parts } | Where-Object { $_ -isnot [string] })
+foreach ($item in @('131072','512','q8_0')) {
+    if (-not ($parts | Where-Object { $_.Text -eq $item -and $_.Color -eq 'Cyan' })) { throw "Missing key accent: $item" }
+}
+if (-not ($parts | Where-Object { $_.Text -eq 'Upstream llama.cpp' -and $_.Color -eq 'Green' })) {
+    throw 'The verified running backend must be green.'
+}
+function Get-QwenConfig { return @{BackendName='Upstream llama.cpp'} }
+if ((Get-QwenConfiguredBackendStatusPart).Color -ne 'DarkGray' -or
+    (Get-QwenBackendStatusPart -Backend '' -Running $true).Color -ne 'Red') {
+    throw 'Wrong backend color with stopped server or unreadable backend.'
+}
+function Get-QwenConfig { throw 'fixture read failure' }
+if ((Get-QwenConfiguredBackendStatusPart).Color -ne 'Red') { throw 'Unreadable backend config must be red.' }
+if (-not ($parts | Where-Object { $_.Text -eq 'draft-mtp' -and $_.Color -eq 'Magenta' })) { throw 'Active MTP is not accented.' }
+if (-not ($parts | Where-Object { $_.Text -eq 'not set' -and $_.Color -eq 'DarkGray' })) { throw 'Unset flags are not subdued.' }
+$plain=(& { foreach ($row in $rows) { Write-QwenStatusRow -Parts $row.Parts -UseColor $false } } 6>&1 | Out-String)
+if ($plain -match 'fixture-token|not set MiB' -or $plain -notmatch 'PID 21876 \| Upstream llama.cpp \| Port 18082') {
+    throw 'Plain header leaked raw data, fabricated units or lost layout.'
+}
+if ((New-QwenStatusPart 'unknown' 'Cyan').Color -ne 'Yellow') { throw 'Unknown value did not get warning color.' }
+$stamp=[datetime]::new(2026,12,14,2,50,9)
+$rootPath='C:\Users\iqubik\.lmstudio\qwen4-abl'
+$wide=@(Get-QwenHeaderStatusParts $rootPath '1.2.6' $stamp 120 'C:\Users\iqubik')
+$compact=@(Get-QwenHeaderStatusParts $rootPath '1.2.6' $stamp 79 'C:\Users\iqubik')
+$wideText=($wide | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.Text } }) -join ''
+$compactText=($compact | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.Text } }) -join ''
+if (-not $wideText.Contains($rootPath) -or $compactText.Length -gt 79 -or
+    $compactText -notmatch 'v1\.2\.6.*qwen4-abl.*2026-12-14 02:50:09' -or
+    $compactText -match '[\r\n]') { throw 'Header metadata must fit in one line and retain its key fields.' }
+$up=@(Get-QwenServerPresenceParts ([pscustomobject]@{ProcessScanAvailable=$true;AnyServer=$true;Llama=@(1)}))
+$down=@(Get-QwenServerPresenceParts ([pscustomobject]@{ProcessScanAvailable=$true;AnyServer=$false}))
+$unknown=@(Get-QwenServerPresenceParts ([pscustomobject]@{ProcessScanAvailable=$false;AnyServer=$true}))
+if ($up[1].Color -ne 'Green' -or $up[3].Color -ne 'Yellow' -or
+    $down[1].Color -ne 'DarkGray' -or $unknown[1].Color -ne 'Red') {
+    throw 'Wrong display priority for process running/stopped/unreadable states.'
+}
+$footer=@(Get-QwenMenuFooterParts)
+$keys=($footer | Where-Object { $_ -isnot [string] } | ForEach-Object { $_.Text }) -join ','
+$text=(& { Write-QwenStatusRow -Parts $footer -UseColor $false } 6>&1 | Out-String).TrimEnd()
+if ($keys -cne '[S],[A],[H],[Tab],[Q]' -or $text.Length -gt 75 -or $text -match '[\r\n]') {
+    throw 'The compact footer must show all shortcuts on one line.'
+}
+'Server header palette contract PASS.'
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "server-header.ps1"
+            path.write_text(driver, encoding="utf-8-sig")
+            output = self.run_powershell(path, str(ROOT))
+        self.assertIn("Server header palette contract PASS.", output)
+
     def test_api_smoke_accepts_null_and_empty_tool_calls_but_rejects_calls(self):
         output = self.run_powershell(
             ROOT / "testing" / "smoke" / "test-qwen4-api.ps1", "-ContractSelfTest"
@@ -161,6 +275,36 @@ if ((Complete-QwenMenuLine -Text '512' -Default '1024') -ne '512') { throw 'Expl
         self.assertNotIn("optimization/benchmark-timing.ps1", files)
         self.assertIn("management/server/switch-qwen-backend.ps1", files)
         self.assertIn("management/server/install-upstream.ps1", files)
+
+    @unittest.skipUnless(os.name == "nt", "menu stdin interaction is Windows-specific")
+    def test_category_navigation_keeps_action_numbers_and_stays_in_scope(self):
+        env = os.environ.copy()
+        env["NO_COLOR"] = "1"
+        env["PSModulePath"] = str(Path(os.environ["WINDIR"]) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
+        result = subprocess.run(
+            [shutil.which("powershell.exe") or POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(ROOT / "management" / "qwen4-menu.ps1")],
+            cwd=ROOT, input="9\n0\n2\n1\n0\nq\n",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW,
+            env=env, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+        screens = result.stdout.split("QWEN4 LOCAL LAB")[1:]
+        self.assertEqual(len(screens), 6, result.stdout)
+        for screen in (screens[0], screens[2], screens[5]):
+            self.assertIn("  " + "-" * 34 + "\n  КАТЕГОРИИ", screen)
+            self.assertIn("  [9] МОДЕЛИ / HUGGING FACE  (1)\n  " + "-" * 34, screen)
+            self.assertIn("[1] УПРАВЛЕНИЕ СЕРВЕРОМ", screen)
+            self.assertIn("[9] МОДЕЛИ / HUGGING FACE", screen)
+            self.assertNotIn("Запустить / перезапустить сервер", screen)
+            self.assertNotIn("[23] Hugging Face:", screen)
+        self.assertIn("Раздел: МОДЕЛИ / HUGGING FACE", screens[1])
+        self.assertIn("[23] Hugging Face: менеджер моделей", screens[1])
+        self.assertIn("Раздел: ДИАГНОСТИКА", screens[3])
+        self.assertIn("[ 7] Диагностика RAM / GPU / логов", screens[3])
+        self.assertIn("Нет такого действия в этом разделе", screens[3])
+        self.assertIn("Раздел: ДИАГНОСТИКА", screens[4])
+        self.assertNotIn("Запустить / перезапустить сервер", screens[3])
 
     @unittest.skipUnless(__import__("os").name == "nt", "menu stdin interaction is Windows-specific")
     def test_bad_menu_parameter_returns_to_main_menu(self):

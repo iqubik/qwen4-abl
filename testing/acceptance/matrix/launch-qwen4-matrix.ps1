@@ -51,7 +51,7 @@ $proc = Start-Process -FilePath $psExe -ArgumentList $argLine -PassThru -WindowS
 # Catch syntax/runtime failures that happen before the first matrix checkpoint.
 $null = $proc.WaitForExit(2500)
 if ($proc.HasExited) {
-    Write-Host "Matrix runner exited during startup (exit code $($proc.ExitCode))." -ForegroundColor Red
+    Write-QwenConsoleLine "Matrix runner exited during startup (exit code $($proc.ExitCode))."
     Write-Host "Stdout: $stdout"
     Write-Host "Stderr: $stderr"
     if (Test-Path -LiteralPath $stderr) {
@@ -60,8 +60,8 @@ if ($proc.HasExited) {
     throw "Matrix runner failed during startup. Inspect $stderr and the newest matrix.log."
 }
 
-Write-Host 'Qwen4 fixed-128K optimization matrix launched in the background.' -ForegroundColor Green
-Write-Host "PID:       $($proc.Id)"
+Write-QwenConsoleLine 'Qwen4 fixed-128K optimization matrix launched in the background.'
+Write-QwenConsoleLine "PID:       $($proc.Id)"
 Write-Host "Stdout:    $stdout"
 Write-Host "Stderr:    $stderr"
 Write-Host 'Progress:  .\qwen4-menu.bat (Matrix status)'

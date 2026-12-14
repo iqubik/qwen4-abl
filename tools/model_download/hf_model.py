@@ -7,6 +7,9 @@ embedded runtime and lives only under .venv/hf. No machine-wide Python or HF
 installation is inspected, modified, or used.
 """
 from __future__ import annotations
+from core.hf_venv_guard import HfEnvironmentBusy, hf_venv_guard, pending_venv_repair
+from core.runtime_contract import RUNTIME_REQUIRED
+from core.qwen_console import print_console
 
 import argparse
 import base64
@@ -83,10 +86,6 @@ EXPECTED_SIZES = {
     "shard1": 20_516_282_464,
     "shard2": 11_520_258_240,
 }
-RUNTIME_REQUIRED = (
-    "python.exe", "pythonw.exe", "python3.dll", "python313.dll",
-    "python313._pth", "python313.zip", "vcruntime140.dll", "vcruntime140_1.dll",
-)
 
 
 class DownloadError(RuntimeError):
@@ -543,7 +542,10 @@ def inspect_installation(*, runner=subprocess.run, verify_hashes: bool = False) 
         "python": str(py), "python_exists": py.is_file(),
         "package_version": None, "cli": None, "state": "absent",
     }
-    if venv.exists():
+    if os.path.lexists(pending_venv_repair(ROOT)):
+        project["state"] = "repair_pending"
+        project["error"] = "Незавершённое восстановление HF: откройте R в главном меню."
+    elif venv.exists():
         is_link = venv.is_symlink() or bool(getattr(venv, "is_junction", lambda: False)())
         if is_link:
             project["state"] = "unsafe_symlink"
@@ -980,43 +982,45 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             result = inspect_installation(verify_hashes=args.verify_hashes)
             print(json.dumps(result, ensure_ascii=False, indent=2))
-            if args.verify_hashes and result["model"]["state"] != "installed":
-                return 3
-        elif args.command in ("install", "setup"):
-            hf = setup_venv()
-            print(f"[PASS] Проектный HF CLI готов: {hf}")
-            print(f"Все HF-пакеты находятся только в {hf_venv()}")
-        elif args.command == "uninstall":
-            if not args.yes:
-                raise DownloadError("Для удаления project HF venv требуется --yes")
-            result = uninstall_venv()
-            print(f"[{result['status'].upper()}] {result['path']}")
-            print("Системный Python, HF cache и файлы моделей не затронуты.")
-        elif args.command == "reinstall":
-            if not args.yes:
-                raise DownloadError("Для переустановки project HF venv требуется --yes")
-            result = reinstall_venv()
-            print(f"[PASS] {result['status']}: {result['hf']}")
-        elif args.command == "download-current":
-            result = download_current(execute=args.execute, overwrite=args.overwrite,
-                                      max_workers=args.max_workers, verify_hashes=args.verify_hashes)
-            print(f"[{result['status'].upper()}] Target: {result['target']}")
-            for item in result["shards"] + result["extras"]:
-                print(item)
-            if result.get("stdout"):
-                print(result["stdout"])
-        else:
-            result = download_custom(args.repo_id, args.include, args.target, execute=args.execute,
-                                     max_workers=args.max_workers)
-            print(f"[{result['status'].upper()}] Target: {result['target']}")
-            if result.get("stdout"):
-                print(result["stdout"])
+            return 3 if args.verify_hashes and result["model"]["state"] != "installed" else 0
+        with hf_venv_guard(ROOT):
+            if os.path.lexists(pending_venv_repair(ROOT)):
+                raise DownloadError("Сначала завершите восстановление HF через R в главном меню.")
+            if args.command in ("install", "setup"):
+                hf = setup_venv()
+                print_console(f"[PASS] Проектный HF CLI готов: {hf}")
+                print(f"Все HF-пакеты находятся только в {hf_venv()}")
+            elif args.command == "uninstall":
+                if not args.yes:
+                    raise DownloadError("Для удаления project HF venv требуется --yes")
+                result = uninstall_venv()
+                print_console(f"[{result['status'].upper()}] {result['path']}")
+                print("Системный Python, HF cache и файлы моделей не затронуты.")
+            elif args.command == "reinstall":
+                if not args.yes:
+                    raise DownloadError("Для переустановки project HF venv требуется --yes")
+                result = reinstall_venv()
+                print_console(f"[PASS] {result['status']}: {result['hf']}")
+            elif args.command == "download-current":
+                result = download_current(execute=args.execute, overwrite=args.overwrite,
+                                          max_workers=args.max_workers, verify_hashes=args.verify_hashes)
+                print_console(f"[{result['status'].upper()}] Target: {result['target']}")
+                for item in result["shards"] + result["extras"]:
+                    print(item)
+                if result.get("stdout"):
+                    print(result["stdout"])
+            else:
+                result = download_custom(args.repo_id, args.include, args.target, execute=args.execute,
+                                         max_workers=args.max_workers)
+                print_console(f"[{result['status'].upper()}] Target: {result['target']}")
+                if result.get("stdout"):
+                    print(result["stdout"])
         return 0
-    except (OSError, ValueError, DownloadError, subprocess.SubprocessError) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+    except (OSError, ValueError, DownloadError, HfEnvironmentBusy, subprocess.SubprocessError) as exc:
+        print_console(f"[ERROR] {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("Interrupted. HF downloads can be resumed by running the same command again.", file=sys.stderr)
+        print_console("Interrupted. HF downloads can be resumed by running the same command again.", file=sys.stderr)
         return 130
 
 

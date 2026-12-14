@@ -198,7 +198,7 @@ function Invoke-QwenBackendSwitch {
         if ($startParameters.Contains('ContextSize')) { $oldContext = [int]$startParameters.ContextSize }
         if ($startParameters.Contains('Port')) { $oldPort = [int]$startParameters.Port }
         $oldTarget.Process.Dispose()
-        Write-Host "Текущий сервер будет перезапущен; активный KV-кэш сбросится. История OpenCode сохранится. MTP: $(if($startParameters.EnableMtp){'ON'}else{'OFF'})." -ForegroundColor Yellow
+        Write-QwenConsoleLine "Текущий сервер будет перезапущен; активный KV-кэш сбросится. История OpenCode сохранится. MTP: $(if($startParameters.EnableMtp){'ON'}else{'OFF'})."
         if (-not $ConfirmRunningRestart) {
             $answer = Read-Host 'Продолжить переключение? (y/N)'
             if ($answer -notmatch '^(?i:y|yes|д|да)$') { Write-Host 'Переключение отменено.'; return }
@@ -229,7 +229,7 @@ function Invoke-QwenBackendSwitch {
             }
             Write-Host $started
         }
-        Write-Host "Выбран backend: $($targetConfig.BackendName); $(if($wasRunning){'сервер READY'}else{'сервер оставлен остановленным'})." -ForegroundColor Green
+        Write-QwenConsoleLine "Выбран backend: $($targetConfig.BackendName); $(if($wasRunning){'сервер READY'}else{'сервер оставлен остановленным'})."
     } catch {
         $failure = $_.Exception.Message
         $rollback = [System.Collections.Generic.List[string]]::new()

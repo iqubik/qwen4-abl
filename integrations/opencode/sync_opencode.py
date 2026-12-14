@@ -7,6 +7,7 @@ Other providers, the default model and unrelated settings are preserved.
 Re-running with unchanged server state performs no write.
 """
 from __future__ import annotations
+from core.qwen_console import print_console
 import argparse, sys
 from pathlib import Path
 from opencode_provider import (DEFAULT_DISPLAY, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_PROVIDER_ID,
@@ -41,16 +42,16 @@ def main(argv=None):
             check=args.check, allow_comment_loss=args.allow_comment_loss,
             backup_config=not args.no_backup, offline=args.offline, timeout=args.timeout)
     except SyncError as exc:
-        print(f'ERROR: {exc}', file=sys.stderr)
+        print_console(f'ERROR: {exc}', file=sys.stderr)
         return 1
 
     state = 'changed' if result.changed else 'up to date'
     if args.check:
         state += ' (check mode, not written)' if result.changed else ' (check mode)'
-    print(f'[{state}] {result.config_path}')
-    print(f'  provider: {result.provider_id}')
-    print(f'  model:    {result.model_id}')
-    print(f'  context:  {result.context}')
+    print_console(f'[{state}] {result.config_path}')
+    print_console(f'  provider: {result.provider_id}')
+    print_console(f'  model:    {result.model_id}')
+    print_console(f'  context:  {result.context}')
     print(f'  auth:     {result.key_reference or "none"}')
     if result.backup_path:
         print(f'  backup:   {result.backup_path}')

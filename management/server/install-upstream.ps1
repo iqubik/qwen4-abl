@@ -63,7 +63,7 @@ function Test-QwenUpstreamInstalled {
 function Save-QwenUpstreamAsset {
     param([string]$Name, [string]$Destination)
     $url = "https://github.com/ggml-org/llama.cpp/releases/download/$($script:QwenUpstreamRelease.Tag)/$Name"
-    Write-Host "Загрузка $Name ..."
+    Write-QwenConsoleLine "Загрузка $Name ..."
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $Destination
 }
 
@@ -91,7 +91,7 @@ function Install-QwenUpstreamBackend {
         throw 'Configured upstream version does not match the pinned and verified release b13145.'
     }
     if (Test-QwenUpstreamInstalled -Config $Config -BackendDirectory $root -VendorDirectory $vendor) {
-        Write-Host 'Upstream b13145 уже установлен и прошёл проверку. Загрузка не нужна.' -ForegroundColor Green
+        Write-QwenConsoleLine 'Upstream b13145 уже установлен и прошёл проверку. Загрузка не нужна.'
         return
     }
 
@@ -154,7 +154,7 @@ function Install-QwenUpstreamBackend {
         Move-Item -LiteralPath $stagedRoot -Destination $root
         $installed = $true
         Assert-QwenUpstreamContract -Config $Config -BackendDirectory $root -VendorDirectory $vendor
-        Write-Host 'Upstream b13145 скачан, SHA256 сверены, preflight успешен.' -ForegroundColor Green
+        Write-QwenConsoleLine 'Upstream b13145 скачан, SHA256 сверены, preflight успешен.'
     } catch {
         $failure = $_.Exception.Message
         if ($installed -and (Test-Path -LiteralPath $root)) { Remove-Item -LiteralPath $root -Recurse -Force }

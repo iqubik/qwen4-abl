@@ -1,11 +1,31 @@
 from __future__ import annotations
 
 import re
+import shutil
+import tempfile
+from contextlib import contextmanager
 import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@contextmanager
+def git_policy_root():
+    if not shutil.which("git"):
+        raise unittest.SkipTest("Git required for repository policy tests")
+    if (ROOT / ".git").exists():
+        yield ROOT
+        return
+    # GitHub Download ZIP has no metadata; do not accidentally query a parent
+    # checkout. Exercise the exact shipped ignore rules in an isolated repo.
+    with tempfile.TemporaryDirectory() as temp:
+        sandbox = Path(temp).resolve()
+        shutil.copyfile(ROOT / ".gitignore", sandbox / ".gitignore")
+        subprocess.run(["git", "-C", str(sandbox), "init", "--template="],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        yield sandbox
 
 
 class RepositoryLayoutTest(unittest.TestCase):
@@ -119,12 +139,13 @@ class RepositoryLayoutTest(unittest.TestCase):
         # Local secrets and runtime PID files must stay out of version control.
         # One-off transfer archives are not repository runtime artifacts and
         # are deliberately not part of this contract.
-        for rel in ('data/secrets/api-key.txt', 'data/state/server.pid', 'data/state/matrix-runner.pid'):
-            ignored = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', 'check-ignore', '--quiet', rel], cwd=ROOT)
-            self.assertEqual(ignored.returncode, 0, f'{rel} is not ignored by Git')
-            tracked = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', 'ls-files', '--', rel], cwd=ROOT, stdout=subprocess.PIPE)
-            self.assertEqual(tracked.returncode, 0)
-            self.assertEqual(tracked.stdout.strip(), b'', f'{rel} is tracked by Git')
+        with git_policy_root() as git_root:
+            for rel in ('data/secrets/api-key.txt', 'data/state/server.pid', 'data/state/matrix-runner.pid'):
+                ignored = subprocess.run(['git', '-c', f'safe.directory={git_root.as_posix()}', 'check-ignore', '--quiet', rel], cwd=git_root)
+                self.assertEqual(ignored.returncode, 0, f'{rel} is not ignored by Git')
+                tracked = subprocess.run(['git', '-c', f'safe.directory={git_root.as_posix()}', 'ls-files', '--', rel], cwd=git_root, stdout=subprocess.PIPE)
+                self.assertEqual(tracked.returncode, 0)
+                self.assertEqual(tracked.stdout.strip(), b'', f'{rel} is tracked by Git')
 
     def test_only_deepseek_opencode_connector_is_registered(self):
         self.assertTrue((ROOT / 'integrations' / 'opencode' / 'opencode_provider.py').is_file())
@@ -204,8 +225,9 @@ class RepositoryLayoutTest(unittest.TestCase):
         self.assertIn('/source_*.zip', ignore)
         self.assertIn('/data/state/latest-log.txt', ignore)
         self.assertIn('/tmp/*', ignore)
-        ignored = subprocess.run(['git', '-c', f'safe.directory={ROOT.as_posix()}', 'check-ignore', '--quiet', 'tmp/testgate/run/testgate.log'], cwd=ROOT)
-        self.assertEqual(ignored.returncode, 0, 'project-local temp/log output must be ignored')
+        with git_policy_root() as git_root:
+            ignored = subprocess.run(['git', '-c', f'safe.directory={git_root.as_posix()}', 'check-ignore', '--quiet', 'tmp/testgate/run/testgate.log'], cwd=git_root)
+            self.assertEqual(ignored.returncode, 0, 'project-local temp/log output must be ignored')
 
     def test_menu_uses_english_y_n_defaults(self):
         menu = (ROOT / 'management' / 'qwen4-menu.ps1').read_text(encoding='utf-8-sig')

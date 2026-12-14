@@ -1,6 +1,6 @@
 # Embedded Python runtime
 
-This directory is intentionally tracked as part of the repository so the normal Windows workflow does not depend on a machine-wide Python installation or Internet access.
+This directory is intentionally tracked as part of the repository so the normal Windows workflow does not depend on a machine-wide Python installation or Internet access. The native .pyd modules and the actual python313.zip must be checked into ordinary Git, not stored as LFS pointers, so the repository download ZIP is runnable without Git.
 
 - CPython: **3.13.3**, Windows embeddable distribution supplied as `python313_2.zip`.
 - Source archive SHA-256: `838e8cd2a8abf38325f659c67ae37bc201f150f4e1f5b58c9ff95978032bc4aa`.

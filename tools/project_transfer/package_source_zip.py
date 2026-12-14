@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create a clean, timestamped source snapshot of Qwen4 Local Lab."""
 from __future__ import annotations
+from core.qwen_console import print_console
 
 import argparse
 import hashlib
@@ -186,9 +187,9 @@ def main(argv: list[str] | None = None) -> int:
         result = create_source_zip(root, output, max_file_mib=args.max_file_mib,
                                    max_tree_entries=args.max_tree_entries)
     except (OSError, ValueError, PackagingError, zipfile.BadZipFile) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        print_console(f"[ERROR] {exc}", file=sys.stderr)
         return 1
-    print("[PASS] Source ZIP создан и проверен")
+    print_console("[PASS] Source ZIP создан и проверен")
     print(f"Файл: {result['archive']}")
     print(f"Исходников: {result['files']} | размер исходников: {result['source_bytes']} bytes")
     print(f"Размер ZIP: {result['archive_bytes']} bytes")

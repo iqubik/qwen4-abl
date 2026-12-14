@@ -78,7 +78,7 @@ if (-not $apiKeyFileSupported -and -not $apiKeyEnvSupported) {
 }
 
 Write-Host ""
-Write-Host "Backend preflight: PASS" -ForegroundColor Green
+Write-QwenConsoleLine "Backend preflight: PASS"
 Write-Host "  Selected:       $($config.BackendName) [$($config.BackendId)]"
 Write-Host "  Version:        $versionText"
 Write-Host "  Build mapping:  $buildInfo"

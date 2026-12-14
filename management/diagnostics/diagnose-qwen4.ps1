@@ -6,12 +6,12 @@ $ErrorActionPreference = "Stop"
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
 
-Write-Host "`n=== SYSTEM MEMORY ==="
+Write-QwenConsoleLine "`n=== SYSTEM MEMORY ==="
 Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory |
     Select-Object AvailableMBytes, CommittedBytes, CommitLimit, PagesPerSec |
     Format-List
 
-Write-Host "`n=== SERVER PROCESS MEMORY ==="
+Write-QwenConsoleLine "`n=== SERVER PROCESS MEMORY ==="
 $pidValue = 0
 if (Test-Path -LiteralPath $paths.PidFile) {
     [void][int]::TryParse((Get-Content -LiteralPath $paths.PidFile -Raw).Trim(), [ref]$pidValue)
@@ -24,7 +24,7 @@ if ($pidValue -gt 0) {
         Format-List
 }
 
-Write-Host "`n=== GPU ==="
+Write-QwenConsoleLine "`n=== GPU ==="
 & nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free --format=csv
 
 if (-not (Test-Path -LiteralPath $paths.LatestLogFile)) {
@@ -36,7 +36,7 @@ if (-not (Test-Path -LiteralPath $log)) {
     Write-Warning "Latest log not found: $log"
     exit 0
 }
-Write-Host "`n=== RELEVANT MODEL / MEMORY LOG LINES ==="
+Write-QwenConsoleLine "`n=== RELEVANT MODEL / MEMORY LOG LINES ==="
 Select-String -Path $log -Pattern `
     'lazy read enabled|CPU_Mapped|offload|CUDA0|Host |memory breakdown|buffer size|tensor_buft|failed to fit|load_tensors|n_ctx_slot|model loaded|error|warning' |
     Select-Object -Last $Tail |

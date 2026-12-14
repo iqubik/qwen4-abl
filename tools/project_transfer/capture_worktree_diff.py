@@ -1,6 +1,7 @@
 ﻿#!/usr/bin/env python3
 """Capture tracked, staged, unstaged and untracked Qwen4 repository changes."""
 from __future__ import annotations
+from core.qwen_console import print_console
 
 import argparse
 import hashlib
@@ -345,13 +346,13 @@ def main(argv: list[str] | None = None) -> int:
         if output.exists() and not args.yes:
             answer = input(f"[WARN] {output} уже существует. Перезаписать? [Y/n] ").strip().casefold()
             if answer not in {"", "y", "yes", "д", "да"}:
-                print("[INFO] Отменено; предыдущий архив сохранён.")
+                print_console("[INFO] Отменено; предыдущий архив сохранён.")
                 return 0
         result = capture_diff(root, output, max_untracked_mib=args.max_untracked_mib)
     except (OSError, ValueError, DiffCaptureError, zipfile.BadZipFile) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        print_console(f"[ERROR] {exc}", file=sys.stderr)
         return 1
-    print("[PASS] Diff ZIP создан и CRC проверен")
+    print_console("[PASS] Diff ZIP создан и CRC проверен")
     print(f"Файл: {result['archive']}")
     print(f"HEAD: {result['head']} | branch: {result['branch']}")
     print(f"Изменённых записей Git: {result['changed_records']} | новых файлов в patch: {result['untracked_patched']}")

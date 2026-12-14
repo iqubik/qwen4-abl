@@ -32,7 +32,7 @@ if ($ContractSelfTest) {
         $actual = Test-QwenTextSmokeMessage -Message $case.Message
         if ($actual -ne $case.Expected) { throw "Text API contract failed for $($case.Name): expected $($case.Expected), got $actual." }
     }
-    Write-Host 'Text API contract self-test PASS.' -ForegroundColor Green
+    Write-QwenConsoleLine 'Text API contract self-test PASS.'
     exit 0
 }
 
@@ -42,20 +42,20 @@ $apiKey = Get-QwenApiKey -Config $config -Paths $paths
 $base = "http://$($config.Host):$([int]$config.Port)"
 $alias = [string]$config.ModelAlias
 
-Write-Host "Checking health..."
+Write-QwenConsoleLine "Checking health..."
 $health = Invoke-QwenApi -Uri "$base/health" -ApiKey $apiKey -TimeoutSec 10
 if ($health.status -ne "ok") { throw "Server health is not OK." }
 
-Write-Host "Checking model inventory..."
+Write-QwenConsoleLine "Checking model inventory..."
 $models = Invoke-QwenApi -Uri "$base/v1/models" -ApiKey $apiKey -TimeoutSec 10
 $modelIds = @($models.data | ForEach-Object { [string]$_.id })
-$modelIds | ForEach-Object { Write-Host "  model: $_" }
+$modelIds | ForEach-Object { Write-QwenConsoleLine "  model: $_" }
 if ($modelIds -notcontains $alias) {
     throw "Expected alias '$alias' was not returned."
 }
 
 if (-not $TestTools) {
-    Write-Host "Sending a short text-generation request..."
+    Write-QwenConsoleLine "Sending a short text-generation request..."
     $body = @{
         model = $alias
         messages = @(
@@ -77,11 +77,11 @@ if (-not $TestTools) {
     }
     Write-Host ([string]$message.content)
     Write-Host ""
-    Write-Host "Text API smoke test completed." -ForegroundColor Green
+    Write-QwenConsoleLine "Text API smoke test completed."
     exit 0
 }
 
-Write-Host "Sending a required tool-call request..."
+Write-QwenConsoleLine "Sending a required tool-call request..."
 $tool = @{
     type = "function"
     function = @{
@@ -115,4 +115,4 @@ $calls = @($message.tool_calls)
 if ($calls.Count -ne 1 -or $calls[0].type -ne 'function' -or $calls[0].function.name -cne 'qwen4_ping') { throw 'Tool smoke: required function not returned exactly once.' }
 $arguments = ConvertFrom-Json -InputObject ([string]$calls[0].function.arguments) -ErrorAction Stop
 if (@($arguments.PSObject.Properties).Count -ne 1 -or $arguments.value -cne 'ping') { throw 'Tool smoke: incorrect arguments.' }
-Write-Host 'Tool API smoke test PASS.' -ForegroundColor Green
+Write-QwenConsoleLine 'Tool API smoke test PASS.'

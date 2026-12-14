@@ -66,7 +66,7 @@ function Write-RunLog {
     param([string]$Message, [string]$Level = 'INFO')
     $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
     Add-Content -LiteralPath $runLog -Value $line -Encoding UTF8
-    Write-Host $line
+    Write-QwenConsoleLine $line
 }
 
 function Get-QwenPidFromFile {
@@ -561,7 +561,7 @@ if ($Mode -eq 'CaptureLatest') {
     Set-Content -LiteralPath (Join-Path $runDir 'timing-lines.txt') -Value (@($pair.PromptLine, $pair.DecodeLine) -join "`r`n") -Encoding UTF8
     Save-QwenRunMetadata -RunMode $Mode -RunContexts @($slotContext)
     Write-RunLog "Captured latest completed timing pair: prompt=$($row.PromptTokens) tokens at $($row.PrefillTokensPerSec) tok/s; decode=$($row.CompletionTokens) tokens at $($row.DecodeTokensPerSec) tok/s." 'PASS'
-    Write-Host "`nLatest timing pair saved to: $runDir" -ForegroundColor Green
+    Write-QwenConsoleLine "`nLatest timing pair saved to: $runDir"
     exit 0
 }
 
@@ -638,7 +638,7 @@ if ($Mode -eq 'CaptureCurrent') {
     Save-QwenRunMetadata -RunMode $Mode -RunContexts @($slotContext)
     Write-RunLog "Captured current request: prompt=$($row.PromptTokens) tokens at $($row.PrefillTokensPerSec) tok/s; decode=$($row.CompletionTokens) tokens at $($row.DecodeTokensPerSec) tok/s."
     Write-RunLog "Capture complete. Results: $runDir" 'PASS'
-    Write-Host "`nCapture complete. Results saved to: $runDir" -ForegroundColor Green
+    Write-QwenConsoleLine "`nCapture complete. Results saved to: $runDir"
     exit 0
 }
 
@@ -807,7 +807,7 @@ if ($abortRemaining) {
     exit 1
 }
 Write-RunLog "Benchmark run finished. Summary: $summaryCsv" 'PASS'
-Write-Host "`nBenchmark complete. Results saved to: $runDir" -ForegroundColor Green
+Write-QwenConsoleLine "`nBenchmark complete. Results saved to: $runDir"
 Write-Host "  Summary:   $summaryCsv"
 Write-Host "  Telemetry: $telemetryCsv"
 Write-Host "  Logs:      $serverLogDir"

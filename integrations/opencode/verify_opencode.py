@@ -6,6 +6,7 @@ the configured context equals the live n_ctx. --chat additionally performs one
 small authenticated completion through the same baseURL.
 """
 from __future__ import annotations
+from core.qwen_console import print_console
 import argparse, sys
 from pathlib import Path
 from opencode_provider import DEFAULT_PROVIDER_ID, SyncError, verify
@@ -25,17 +26,17 @@ def main(argv=None):
                         strict_context=not args.allow_context_mismatch,
                         chat=args.chat, timeout=args.timeout)
     except SyncError as exc:
-        print(f'FAIL: {exc}', file=sys.stderr)
+        print_console(f'FAIL: {exc}', file=sys.stderr)
         return 1
 
     print(f'config:   {result["path"]}')
-    print(f'provider: {result["provider_id"]} -> {result["base_url"]}')
-    print(f'model:    {result["model_id"]}')
-    print(f'context:  {result["context"]}')
+    print_console(f'provider: {result["provider_id"]} -> {result["base_url"]}')
+    print_console(f'model:    {result["model_id"]}')
+    print_console(f'context:  {result["context"]}')
     if args.chat:
         answer = result['answer']
-        print(f'chat:     OK' + (f' ({answer!r})' if answer else ''))
-    print('PASS — direct endpoint/config check; OpenCode CLI itself was not executed')
+        print_console(f'chat:     OK' + (f' ({answer!r})' if answer else ''))
+    print_console('PASS — direct endpoint/config check; OpenCode CLI itself was not executed')
     return 0
 
 

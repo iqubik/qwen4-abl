@@ -1,6 +1,7 @@
 ﻿#!/usr/bin/env python3
 """Qwen4 fixed 128K Dev1 / adaptive v4 CLI. Offline planning by default; live requires --execute."""
 from __future__ import annotations
+from core.qwen_console import print_console
 import argparse, dataclasses, json, os, sys, tempfile, zipfile
 from pathlib import Path
 from v3_core import *
@@ -104,13 +105,13 @@ def cli(argv=None):
         print('Backend capabilities inspected; no inference was started.')
     elif a.cmd=='v4-plan':
         obj=build_screen_plan(read_json(a.capabilities),a.budget); save(a.out,obj)
-        print('V4 screening cases:',len(obj['cases']),'MoE cache cases:',sum(1 for c in obj['cases'] if Profile(**c['profile']).moe_cache))
+        print_console('V4 screening cases:',len(obj['cases']),'MoE cache cases:',sum(1 for c in obj['cases'] if Profile(**c['profile']).moe_cache))
     elif a.cmd=='v4-combine-plan':
         obj=build_combination_plan_from_run(a.run_dir,a.budget); save(a.out,obj)
-        print('V4 combination-screen cases:',len(obj['cases']),'one-factor winners:',json.dumps(obj['evidence']['one_factor_winners'],ensure_ascii=False))
+        print_console('V4 combination-screen cases:',len(obj['cases']),'one-factor winners:',json.dumps(obj['evidence']['one_factor_winners'],ensure_ascii=False))
     elif a.cmd=='v4-refine-plan':
         obj=build_refinement_from_run(a.run_dir,a.candidate_index); save(a.out,obj)
-        print('Matched ABBA validation cases:',len(obj['cases']),'candidate:',obj['evidence']['candidate'])
+        print_console('Matched ABBA validation cases:',len(obj['cases']),'candidate:',obj['evidence']['candidate'])
     elif a.cmd=='v4-report':
         plan_obj,_,provenance,results=read_run(a.run_dir)
         if plan_obj.get('stage') not in ('v4-screen','v4-combination-screen'): raise ValueError('v4-report requires a v4-screen or v4-combination-screen run')
@@ -132,29 +133,29 @@ def cli(argv=None):
             print(bundle_final(folder,a.out))
         else:
             obj=final_plan(import_v2(a.source),a.mtp_depth)
-            print('Final plan:',obj['plan_sha256'],'fixed context:',CONTEXT,flush=True)
+            print_console('Final plan:',obj['plan_sha256'],'fixed context:',CONTEXT,flush=True)
             for c in obj['cases']: print(c['id'],c['profile'],flush=True)
             print('Then one matched long-tool pair only if a candidate passes; run directory:',folder,flush=True)
-            if not a.execute: print('DRY RUN ONLY. No backend or API started.'); return 0
+            if not a.execute: print_console('DRY RUN ONLY. No backend or API started.'); return 0
             host=Host(**read_json(a.host)) if a.host else Host.default()
             result=run_final(obj,host,folder,resume=a.resume,retry_failed=a.retry_failed,timeout=a.timeout)
-            print('Decision:',result['status'],'report:',folder/'final-report.md',flush=True)
+            print_console('Decision:',result['status'],'report:',folder/'final-report.md',flush=True)
             out=ROOT/'exports'/(a.run_name+'.zip')
             if out.exists(): print('Export already exists; use final-bundle with a new output path:',out)
-            else: print('Results ZIP:',bundle_final(folder,out))
+            else: print_console('Results ZIP:',bundle_final(folder,out))
     elif a.cmd=='final-audit':
         if a.out.resolve().is_relative_to(a.run_dir.resolve()): raise ValueError('audit output must be outside original run')
         save(a.out,audit_final(a.run_dir,a.historical))
     elif a.cmd=='show-plan':
-        obj=validate_plan(read_json(a.plan)); print('Stage:',obj['stage'],'cases:',len(obj['cases']),'fixed context:',obj['context']); print('Plan hash:',obj['plan_sha256'])
+        obj=validate_plan(read_json(a.plan)); print_console('Stage:',obj['stage'],'cases:',len(obj['cases']),'fixed context:',obj['context']); print('Plan hash:',obj['plan_sha256'])
         for i,c in enumerate(obj['cases'],1): print(i,c['id'],c['workload'],c['profile'],c['reason'])
     elif a.cmd=='run':
         obj=validate_plan(read_json(a.plan))
         if not a.execute:
-            print('DRY RUN ONLY. No host configuration read, no model/API/process started.'); print('Cases:',len(obj['cases']),'stage:',obj['stage']); return 0
+            print_console('DRY RUN ONLY. No host configuration read, no model/API/process started.'); print_console('Cases:',len(obj['cases']),'stage:',obj['stage']); return 0
         host=Host(**read_json(a.host)); name=a.run_name or f'{obj["stage"]}-{obj["plan_sha256"][:12]}'
         if not valid_id(name): raise ValueError('invalid run name')
-        folder=ROOT/'runs'/name; print('Run directory:',folder,flush=True)
+        folder=ROOT/'runs'/name; print_console('Run directory:',folder,flush=True)
         state=run_plan(obj,host,folder,resume=a.resume,retry_failed=a.retry_failed,timeout=a.timeout)
         print(json.dumps(state,ensure_ascii=False,indent=2))
     elif a.cmd=='status':
@@ -171,6 +172,6 @@ def cli(argv=None):
 if __name__=='__main__':
     try: sys.exit(cli())
     except (ValueError,RuntimeError,OSError) as exc:
-        print(f'ERROR: {exc}',file=sys.stderr); sys.exit(1)
+        print_console(f'ERROR: {exc}',file=sys.stderr); sys.exit(1)
     except KeyboardInterrupt:
-        print('Interrupted.',file=sys.stderr); sys.exit(130)
+        print_console('Interrupted.',file=sys.stderr); sys.exit(130)
