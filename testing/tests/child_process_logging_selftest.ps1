@@ -50,6 +50,23 @@ try {
         if (-not $content.Contains($expected)) { throw "Child output log missed '$expected'. Content: $content" }
     }
 
+    $capture = Invoke-LoggedNativeCommand -Executable $executable -Arguments @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$childPath) -LogPath $logPath -Capture
+    if ($capture.ExitCode -ne 7 -or $capture.StdOut.Count -ne 1 -or $capture.StdErr.Count -ne 1 -or
+        $capture.StdOut[0] -cne 'CHILD-STDOUT-REGRESSION' -or $capture.StdErr[0] -cne 'CHILD-STDERR-REGRESSION') {
+        throw 'Machine-readable stdout contains stderr or an incorrect exit code.'
+    }
+    $slowPath = Join-Path $tempRoot ($stamp + '-slow.ps1')
+    $slowLog = Join-Path $tempRoot ($stamp + '-slow.log')
+    @('1..60 | ForEach-Object { Write-Output "LINE-$_" }', "Write-Output 'LAST-LINE'", 'exit 7') |
+        Set-Content -LiteralPath $slowPath -Encoding UTF8
+    try {
+        $slowExit = Invoke-LoggedNativeCommand -Executable $executable -Arguments @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$slowPath) -LogPath $slowLog -DisplayLine { param($Line) Start-Sleep -Milliseconds 45 }
+        $slowResult = Get-Content -LiteralPath $slowLog -Raw
+        if ($slowExit -ne 7 -or $slowResult -notmatch 'LAST-LINE' -or
+                ([regex]::Matches($slowResult, '(?m)^LINE-\d+')).Count -ne 60 -or
+                $slowResult -match 'detached descendant') { throw 'Slow terminal caused output loss.' }
+    } finally { Remove-Item -LiteralPath $slowPath,$slowLog -Force -ErrorAction SilentlyContinue }
+
     $descendantPath = Join-Path $tempRoot ($stamp + '-descendant.ps1')
     $descendantLog = Join-Path $tempRoot ($stamp + '-descendant.log')
     $descendantPidPath = Join-Path $tempRoot ($stamp + '-descendant.pid')

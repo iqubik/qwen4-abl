@@ -29,14 +29,19 @@ $ErrorActionPreference = "Stop"
 
 function Confirm-QwenStartupSmoke {
     param($Response, [string]$ExpectedModel, [double]$ElapsedSeconds)
-
-    if ($Response.model -cne $ExpectedModel -or @($Response.choices).Count -ne 1) {
+    # Сравнение PowerShell с массивом работает как фильтр. Сначала проверяем типы.
+    if ($null -eq $Response -or $Response -is [array] -or $Response.model -isnot [string] -or $Response.model -cne $ExpectedModel -or
+        $Response.choices -isnot [array] -or $Response.choices.Count -ne 1) {
         throw 'Startup inference returned an unexpected model or number of choices.'
     }
     $choice = $Response.choices[0]
+    if ($null -eq $choice -or $choice -is [array] -or $null -eq $choice.message -or $choice.message -is [array]) { throw 'Startup inference did not return a message.' }
     $toolCalls = $choice.message.PSObject.Properties['tool_calls']
-    if ($choice.finish_reason -cne 'stop' -or [string]$choice.message.content -cne 'QWEN4-STARTUP-OK' -or
-        ($toolCalls -and $toolCalls.Value)) {
+    if ($choice.finish_reason -isnot [string] -or $choice.finish_reason -cne 'stop' -or
+        $choice.message.role -isnot [string] -or $choice.message.role -cne 'assistant' -or
+        $choice.message.content -isnot [string] -or $choice.message.content -cne 'QWEN4-STARTUP-OK' -or
+        ($toolCalls -and $null -ne $toolCalls.Value -and
+            ($toolCalls.Value -isnot [array] -or $toolCalls.Value.Count -ne 0))) {
         throw 'Startup inference did not return the expected completed text response.'
     }
     $timing = '{0:F2} s' -f $ElapsedSeconds
@@ -55,8 +60,20 @@ $paths = Get-QwenPaths -Config $config
 $loraArguments = @(Get-QwenLoraArguments -Config $config)
 if ($ContextSize -eq 0) { $ContextSize = [int]$config.ContextSize }
 if ($Port -eq 0) { $Port = [int]$config.Port }
-if ($Port -in @(18081,18083)) { throw "Port $Port is reserved for the original server or Dev1 Lab." }
 $hostAddress = [string]$config.Host
+Assert-QwenLocalLaunchEndpoint -Address $hostAddress -Port $Port
+# Невалидная конфигурация не должна останавливать уже работающий сервер.
+foreach ($name in @('ModelAlias','FitMode','LoadMode','LazyMode')) {
+    if ($config[$name] -isnot [string] -or [string]::IsNullOrWhiteSpace($config[$name])) {
+        throw "Missing or invalid server option: $name."
+    }
+}
+$startupTimeout = $config['StartupTimeoutSeconds']
+if ($config['VerboseLogging'] -isnot [bool] -or $startupTimeout -isnot [int] -or
+    $startupTimeout -lt 1 -or $startupTimeout -gt 3600 -or $ContextSize -lt 4096 -or $ContextSize -gt 1048576) {
+    throw 'Invalid verbosity, startup timeout, or context in server configuration.'
+}
+
 
 # Keep config/qwen4.psd1 unchanged: experimental KV types apply only to this server launch.
 $allowedCacheTypes = @("q8_0", "q5_0", "q4_0")
@@ -110,6 +127,56 @@ if ($MenuStartTicket) {
         throw
     }
 }
+$hasPidFile = Test-Path -LiteralPath $paths.PidFile
+$modelJournal = Join-Path $paths.ModelDirectory '.hf-qwen4-download\publication.json'
+if (Test-Path -LiteralPath $modelJournal) {
+    if ($target.Process) { $target.Process.Dispose() }
+    throw 'Model publication is incomplete. Use offline recovery in the Hugging Face model manager before launch/restart.'
+}
+if ($target.Process -and -not $target.Process.HasExited -and -not $Restart) {
+    Write-Host "Qwen4 Abliterated server is already running (PID $($target.ProcessId))." -ForegroundColor Yellow
+    Write-Host "Use -Restart to reload it, or stop it from .\qwen4-menu.bat."
+    $target.Process.Dispose()
+    exit 0
+}
+# Неподдерживаемые параметры и занятый чужой порт проверяем до остановки.
+if ((Test-QwenPortListening -Port $Port) -and
+        (-not $target.Process -or $target.Process.HasExited -or (Get-QwenListenerOwner -Port $Port) -ne $target.ProcessId)) {
+    if ($target.Process) { $target.Process.Dispose() }
+    throw "Port $Port has an unverified listener. No process was stopped."
+}
+# Detect whether this exact backend supports --api-key-file. Prefer it so the secret
+# does not appear in the process command line. Older builds fall back to LLAMA_API_KEY.
+$helpText = if ($null -ne $backendPreflight) {
+    [string]$backendPreflight.HelpText
+} else {
+    $helpResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--help')
+    if ($helpResult.ExitCode -ne 0) { throw "llama-server --help exited with code $($helpResult.ExitCode)." }
+    $helpResult.StdOut + "`n" + $helpResult.StdErr
+}
+$apiKeyFileSupported = Test-QwenBackendOption -HelpText $helpText -Option "--api-key-file"
+if ($config.UseApiKey -and -not $apiKeyFileSupported -and
+    -not (Test-QwenBackendOption -HelpText $helpText -Option 'LLAMA_API_KEY')) {
+    if ($target.Process) { $target.Process.Dispose() }
+    throw 'Backend has no advertised API-key support. No process was stopped.'
+}
+foreach ($requiredOption in @("--fit-target", "--flash-attn")) {
+    if (-not (Test-QwenBackendOption -HelpText $helpText -Option $requiredOption)) {
+        throw "Installed llama.cpp backend does not advertise required option $requiredOption."
+    }
+}
+if ($effectiveThreadsBatch -gt 0 -and -not (Test-QwenBackendOption -HelpText $helpText -Option "--threads-batch")) {
+    throw "Installed llama.cpp backend does not advertise --threads-batch."
+}
+
+if ($RequireIdleForRestart -and $Restart -and $target.Process -and -not $target.Process.HasExited) {
+    try {
+        $currentKey = Get-QwenApiKey -Config $config -Paths $paths
+        if ($config.UseApiKey -and -not $currentKey) { throw "Cannot verify active slots without the current API key." }
+        Assert-QwenListenerOwner -Port $target.Port -ExpectedId $target.ProcessId; Assert-QwenSlotsIdle -BaseUri "http://$hostAddress`:$($target.Port)" -ApiKey $currentKey
+    }
+    catch { $target.Process.Dispose(); throw }
+}
 New-Item -ItemType Directory -Force -Path $paths.StateDirectory, $paths.LogDirectory | Out-Null
 
 $apiKey = Get-QwenApiKey -Config $config -Paths $paths -Create
@@ -117,17 +184,6 @@ if ($config.UseApiKey -and [string]::IsNullOrWhiteSpace($apiKey)) {
     throw "Could not create/read API key: $($paths.KeyFile)"
 }
 
-$hasPidFile = Test-Path -LiteralPath $paths.PidFile
-if ($target.Process -and -not $target.Process.HasExited -and -not $Restart) {
-    Write-Host "Qwen4 Abliterated server is already running (PID $($target.ProcessId))." -ForegroundColor Yellow
-    Write-Host "Use -Restart to reload it, or stop it from .\qwen4-menu.bat."
-    $target.Process.Dispose()
-    exit 0
-}
-if ($RequireIdleForRestart -and $Restart -and $target.Process -and -not $target.Process.HasExited) {
-    try { Assert-QwenSlotsIdle -BaseUri "http://$hostAddress`:$Port" -ApiKey $apiKey }
-    catch { $target.Process.Dispose(); throw }
-}
 if ($Restart -or $hasPidFile) {
     Stop-QwenLifecycleTarget -Target $target -Paths $paths
 } elseif ($target.Process) {
@@ -138,25 +194,6 @@ if ($Restart -or $hasPidFile) {
 if (Test-QwenPortListening -Port $Port) {
     $owner = Get-QwenListenerOwner -Port $Port
     throw "Port $Port is still listening (owner PID $owner). No new server was started."
-}
-
-# Detect whether this exact backend supports --api-key-file. Prefer it so the secret
-# does not appear in the process command line. Older builds fall back to LLAMA_API_KEY.
-$helpText = if ($null -ne $backendPreflight) {
-    [string]$backendPreflight.HelpText
-} else {
-    $helpResult = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--help')
-    if ($helpResult.ExitCode -ne 0) { throw "llama-server --help exited with code $($helpResult.ExitCode)." }
-    $helpResult.StdOut + "`n" + $helpResult.StdErr
-}
-$apiKeyFileSupported = $helpText.IndexOf("--api-key-file", [StringComparison]::OrdinalIgnoreCase) -ge 0
-foreach ($requiredOption in @("--fit-target", "--flash-attn")) {
-    if ($helpText.IndexOf($requiredOption, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        throw "Installed llama.cpp backend does not advertise required option $requiredOption."
-    }
-}
-if ($effectiveThreadsBatch -gt 0 -and $helpText.IndexOf("--threads-batch", [StringComparison]::OrdinalIgnoreCase) -lt 0) {
-    throw "Installed llama.cpp backend does not advertise --threads-batch."
 }
 
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -191,9 +228,6 @@ if ($effectiveThreadsBatch -gt 0) {
 if (-not [string]::IsNullOrWhiteSpace($apiKey)) {
     if ($apiKeyFileSupported) {
         $arguments += @("--api-key-file", "`"$($paths.KeyFile)`"")
-        Remove-Item Env:LLAMA_API_KEY -ErrorAction SilentlyContinue
-    } else {
-        $env:LLAMA_API_KEY = $apiKey
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($visionPath)) {
@@ -227,7 +261,7 @@ Write-Host "  flash-attn:  $FlashAttention"
 Write-QwenConsoleLine "  batch:       $effectiveBatchSize / ubatch $effectiveUBatchSize"
 Write-QwenConsoleLine "  threads:     $effectiveThreads"
 Write-QwenConsoleLine "  threads-batch: $(if ($effectiveThreadsBatch -gt 0) { $effectiveThreadsBatch } else { 'backend default' })"
-Write-Host "  auth:        $(if ($apiKeyFileSupported) { 'API key file (secret not in command line)' } elseif ($apiKey) { 'LLAMA_API_KEY environment variable' } else { 'disabled' })"
+Write-Host "  auth:        $(if ($apiKey -and $apiKeyFileSupported) { 'API key file (secret not in command line)' } elseif ($apiKey) { 'LLAMA_API_KEY environment variable' } else { 'disabled' })"
 Write-Host "  verbose:     $($config.VerboseLogging)"
 $mtpLabel = if ($EnableMtp) { "ON (experimental, draft max $effectiveMtpDraftNMax)" } else { "OFF" }
 Write-QwenConsoleLine "  MTP:         $mtpLabel"
@@ -235,18 +269,31 @@ Write-QwenConsoleLine "  endpoint:    http://$hostAddress`:$Port/v1"
 Write-Host "  error log:   $errLog"
 
 $previousPath = $env:PATH
+$previousAuth = $env:LLAMA_API_KEY
 try {
+    if ($apiKey -and -not $apiKeyFileSupported) { $env:LLAMA_API_KEY = $apiKey }
+    else { Remove-Item Env:LLAMA_API_KEY -ErrorAction SilentlyContinue }
     $env:PATH = Get-QwenBackendProcessPath -Config $config -Paths $paths
     $process = Start-Process -FilePath $paths.Server -ArgumentList $argLine `
         -WorkingDirectory $paths.BackendDirectory `
         -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
         -PassThru -WindowStyle Hidden
-} finally { $env:PATH = $previousPath }
+} finally { $env:PATH = $previousPath; $env:LLAMA_API_KEY = $previousAuth }
 
-Set-Content -LiteralPath $paths.PidFile -Value $process.Id -Encoding ascii
-Set-Content -LiteralPath $paths.LatestLogFile -Value $errLog -Encoding utf8
+try {
+    # PS 5.1 теряет ExitCode перенаправленного процесса без сохранённого handle.
+    $null = $process.Handle
+    Write-QwenConfigAtomically -Path $paths.PidFile -Bytes ([Text.Encoding]::ASCII.GetBytes([string]$process.Id))
+    Set-Content -LiteralPath $paths.LatestLogFile -Value $errLog -Encoding utf8
+} catch {
+    # Не оставляем запущенный сервер без надёжной записи о владельце.
+    $registrationError = $_
+    $owned = [pscustomobject]@{ Process=$process; ProcessId=$process.Id; Port=$Port }
+    Stop-QwenLifecycleTarget -Target $owned -Paths $paths
+    throw $registrationError
+}
 
-$deadline = (Get-Date).AddSeconds([int]$config.StartupTimeoutSeconds)
+$deadline = (Get-Date).AddSeconds($startupTimeout)
 $ready = $false
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds $script:QwenStartupPollDelaySeconds
@@ -258,11 +305,14 @@ while ((Get-Date) -lt $deadline) {
         exit 1
     }
     try {
+        Assert-QwenListenerOwner -Port $Port -ExpectedId $process.Id
         $health = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/health" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
         if ($health.status -eq "ok" -and (Get-QwenListenerOwner -Port $Port) -eq $process.Id) {
             $inventory = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/models" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
-            $slots = @(Invoke-QwenApi -Uri "http://$hostAddress`:$Port/slots" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds)
-            if (@($inventory.data | Where-Object { $_.id -ceq $config.ModelAlias }).Count -eq 1 -and $slots.Count -gt 0 -and @($slots | Where-Object { $_.n_ctx -ne $ContextSize }).Count -eq 0) { $ready = $true; break }
+            Assert-QwenListenerOwner -Port $Port -ExpectedId $process.Id
+            $slotResponse = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/slots" -ApiKey $apiKey -TimeoutSec $script:QwenStartupApiTimeoutSeconds
+            $slots = @($slotResponse)
+            if (@($inventory.data | Where-Object { $null -ne $_ -and $_.id -is [string] -and $_.id -ceq $config.ModelAlias }).Count -eq 1 -and $slots.Count -gt 0 -and @($slots | Where-Object { $null -eq $_ -or ($_.n_ctx -isnot [int] -and $_.n_ctx -isnot [long]) -or $_.n_ctx -ne $ContextSize }).Count -eq 0) { $ready = $true; break }
         }
     } catch {}
 }
@@ -294,6 +344,7 @@ try {
         stream = $false
     }
     $startupSmokeClock = [Diagnostics.Stopwatch]::StartNew()
+    Assert-QwenListenerOwner -Port $Port -ExpectedId $process.Id
     $startupResult = Invoke-QwenApi -Uri "http://$hostAddress`:$Port/v1/chat/completions" `
         -ApiKey $apiKey -Method POST -Body $startupBody -TimeoutSec $script:QwenStartupInferenceTimeoutSeconds
     $startupSmokeClock.Stop()

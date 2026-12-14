@@ -163,7 +163,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             events += [{'choices':[{'index':0,'delta':{'tool_calls':initial}}]},{'choices':[{'index':0,'delta':{'tool_calls':final}}]}]
         else: events.append({'choices':[{'index':0,'delta':{'content':text}}]})
         if self.server.mtp: self.server.draft+=completion; self.server.accepted+=max(1,completion//2)
-        events += [{'choices':[{'index':0,'delta':{},'finish_reason':finish}]},{'choices':[],'usage':{'prompt_tokens':n,'completion_tokens':completion,'total_tokens':n+completion,'prompt_tokens_details':{'cached_tokens':cache}},'timings':{'cache_n':cache,'prompt_n':n-cache,'predicted_n':completion,'prompt_ms':max(1,n-cache)/120,'predicted_ms':completion/17,'prompt_per_second':120,'predicted_per_second':17}}]
+        events += [{'choices':[{'index':0,'delta':{},'finish_reason':finish}]},{'choices':[],'usage':{'prompt_tokens':n,'completion_tokens':completion,'total_tokens':n+completion,'prompt_tokens_details':{'cached_tokens':cache}},'timings':{'cache_n':cache,'prompt_n':n-cache,'predicted_n':completion,'prompt_ms':1000*max(1,n-cache)/120,'predicted_ms':1000*completion/17,'prompt_per_second':120,'predicted_per_second':17}}]
         self.send_response(200); self.send_header('Content-Type','text/event-stream'); self.end_headers()
         for e in events: self.wfile.write(('data: '+json.dumps({'id':'mock','model':ALIAS,'system_fingerprint':'mock-'+COMMIT,**e})+'\n\n').encode()); self.wfile.flush()
         if not (os.environ.get('QWEN_TEST_FAIL_K')==self.server.k and completion==192): self.wfile.write(b'data: [DONE]\n\n'); self.wfile.flush()

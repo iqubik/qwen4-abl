@@ -70,7 +70,7 @@ function Get-QwenConfig {
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Config not found: $path"
     }
-    $config = Import-PowerShellDataFile -Path $path
+    $config = Import-PowerShellDataFile -LiteralPath $path
     if (-not $config.ContainsKey('ActiveBackend')) {
         # Backward compatibility for test fixtures and older copied configs.
         $config.ActiveBackend = 'lmstudio'
@@ -90,6 +90,7 @@ function Get-QwenConfig {
             throw "Config is missing $key for backend '$BackendId'."
         }
     }
+    $BackendId = $BackendId.ToLowerInvariant()
     $config.BackendId = $BackendId
     $config.BackendName = if ($BackendId -eq 'lmstudio') { 'LM Studio' } else { 'Upstream llama.cpp' }
     $config.BackendDirectory = $config[$prefix + 'BackendDirectory']
@@ -113,9 +114,10 @@ function Set-QwenActiveBackend {
 
 function Set-QwenActiveBackendInFile {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][ValidateSet('lmstudio','upstream')][string]$BackendId)
+    $BackendId = $BackendId.ToLowerInvariant()
     $bytes = [IO.File]::ReadAllBytes($Path)
     $content = [IO.File]::ReadAllText($Path)
-    $pattern = '(?m)^([ \t]*)ActiveBackend[ \t]*=[ \t]*"(?:lmstudio|upstream)"([ \t]*)(\r?)$'
+    $pattern = '(?im)^([ \t]*)ActiveBackend[ \t]*=[ \t]*"(?:lmstudio|upstream)"([ \t]*)(\r?)$'
     $matches = [regex]::Matches($content, $pattern)
     if ($matches.Count -ne 1) { throw 'Config must contain exactly one valid ActiveBackend selector.' }
     $updated = [regex]::Replace($content, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{
@@ -128,7 +130,7 @@ function Set-QwenActiveBackendInFile {
     $updatedBytes = $encoding.GetBytes($updated)
     if ($hasBom) { $updatedBytes = @($encoding.GetPreamble()) + @($updatedBytes) }
     Write-QwenConfigAtomically -Path $Path -Bytes $updatedBytes
-    $verified = Import-PowerShellDataFile -Path $Path
+    $verified = Import-PowerShellDataFile -LiteralPath $Path
     if (-not $verified.ContainsKey('ActiveBackend') -or $verified.ActiveBackend -ne $BackendId) {
         throw 'Config selector verification failed after atomic write.'
     }
@@ -252,7 +254,7 @@ function Get-QwenApiKey {
     if (-not $Config.UseApiKey) { return "" }
 
     if (Test-Path -LiteralPath $Paths.KeyFile) {
-        $key = (Get-Content -LiteralPath $Paths.KeyFile -Raw).Trim()
+        $key = [IO.File]::ReadAllText($Paths.KeyFile).Trim()
         if (-not [string]::IsNullOrWhiteSpace($key)) {
             [Environment]::SetEnvironmentVariable($Config.ApiKeyEnvironmentVariable, $key, "Process")
             return $key
@@ -261,7 +263,7 @@ function Get-QwenApiKey {
 
     if (-not $Create) { return "" }
 
-    New-Item -ItemType Directory -Force -Path $Paths.SecretDirectory | Out-Null
+    New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($Paths.KeyFile)) | Out-Null
     $bytes = New-Object byte[] 32
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
@@ -359,6 +361,7 @@ function Get-QwenLaunchIdentity {
     $switchOptions = @('--no-webui','--jinja','--no-mmproj-offload','--verbose')
     $model = $null
     $port = $null
+    $keyFile = $null
     for ($i = 1; $i -lt $tokens.Count; $i++) {
         $option = $tokens[$i]
         if ($option -cin $switchOptions) { continue }
@@ -373,23 +376,29 @@ function Get-QwenLaunchIdentity {
             $number = 0
             if (-not [int]::TryParse($value, [ref]$number) -or $number -lt 1 -or $number -gt 65535) { return $null }
             $port = $number
+        } elseif ($option -ceq '--api-key-file') {
+            if ($null -ne $keyFile) { return $null }
+            $keyFile = $value
         }
     }
     if ($null -eq $model) { return $null }
-    return [pscustomobject]@{ Model = $model; Port = $port }
+    return [pscustomobject]@{ Model = $model; Port = $port; KeyFile = $keyFile }
 }
 
 function Test-QwenManagedProcess {
     param(
         $ProcessInfo,
         [string]$ServerPath,
-        [string]$Shard1Path
+        [string]$Shard1Path,
+        [string]$ExpectedKeyFile = ''
     )
 
     if (-not $ProcessInfo) { return $false }
     try {
         $identity = Get-QwenLaunchIdentity -CommandLine ([string]$ProcessInfo.CommandLine)
         if (-not $identity) { return $false }
+        if ($ExpectedKeyFile -and $identity.KeyFile -and
+            ([IO.Path]::GetFullPath($identity.KeyFile) -ine [IO.Path]::GetFullPath($ExpectedKeyFile))) { return $false }
         $actualModel = $identity.Model
         $actualServer = [string]$ProcessInfo.ExecutablePath
         foreach ($actualPath in @($actualServer,$actualModel)) {
@@ -422,6 +431,16 @@ function Get-QwenBackendNameForProcess {
         }
     }
     return 'внешний / не определён'
+}
+
+function Assert-QwenLocalLaunchEndpoint {
+    param([string]$Address, [int]$Port)
+    # Сервер и проверки готовности должны использовать один IPv4 loopback.
+    # Иначе процесс уже может слушать сеть, пока локальная проверка не проходит.
+    if ($Address -notin @('127.0.0.1','localhost')) { throw 'Qwen server must use Host 127.0.0.1 or localhost.' }
+    if ($Port -lt 1 -or $Port -gt 65535 -or $Port -in @(18081,18083)) {
+        throw "Qwen server port $Port is invalid or reserved."
+    }
 }
 
 function Invoke-QwenApi {

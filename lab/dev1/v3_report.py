@@ -8,6 +8,7 @@ from v3_planner import estimate
 def good(r):
     p=r.get('workload_result') or {}; m=r.get('memory') or {}; log=r.get('log_evidence') or {}
     return (r.get('status')=='PASS' and p.get('passed') is True and m.get('memory_safe') is True and not m.get('hard_error')
+            and number(m.get('min_ram_gib')) and number(m.get('min_vram_mib'))
             and log.get('no_reported_hard_error') is True and bool(p.get('steps')) and all(s.get('valid') is True for s in p['steps'])
             and number(p.get('wall_seconds')) and p['wall_seconds']>0)
 
@@ -73,7 +74,7 @@ def paired_report(p,results):
         ram=mb.get('min_ram_gib'); ram0=ma.get('min_ram_gib'); vr=mb.get('min_vram_mib'); vr0=ma.get('min_vram_mib')
         if not all(number(v) for v in (ram,ram0,vr,vr0)): blockers.append(label+': sampled minima missing'); continue
         pairs.append({'workload':workload,'seed':seed,'a_seconds':x['wall_seconds'],'b_seconds':y['wall_seconds'],
-                      'saved_percent':100*(1-y['wall_seconds']/x['wall_seconds']), 'ram_gain_gib':ram-ram0,'vram_gain_mib':vr-vr0,
+                      'saved_percent':100*(x['wall_seconds']-y['wall_seconds'])/x['wall_seconds'], 'ram_gain_gib':ram-ram0,'vram_gain_mib':vr-vr0,
                       'cache_a':x.get('cache_reuse_90pct'),'cache_b':y.get('cache_reuse_90pct')})
     seeds=sorted({c['seed'] for c in p['cases']})
     agent=[]
@@ -81,7 +82,7 @@ def paired_report(p,results):
         rows=[x for x in pairs if x['seed']==seed and x['workload'] in ('warm','tools')]
         if len(rows)!=2: continue
         a=sum(x['a_seconds'] for x in rows); b=sum(x['b_seconds'] for x in rows)
-        agent.append({'seed':seed,'a_seconds':a,'b_seconds':b,'saved_percent':100*(1-b/a)})
+        agent.append({'seed':seed,'a_seconds':a,'b_seconds':b,'saved_percent':100*(a-b)/a})
     savings=[r['saved_percent'] for r in agent]; near=[x['saved_percent'] for x in pairs if x['workload']=='quality']
     if len(seeds)!=2 or len(pairs)!=6 or len(agent)!=2 or len(near)!=2: blockers.append('incomplete two matched seed pairs across 3 workloads')
     perf=bool(len(savings)==2 and statistics.median(savings)>=10 and min(savings)>0 and near and min(near)>=-5)

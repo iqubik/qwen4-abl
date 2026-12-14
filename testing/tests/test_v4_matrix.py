@@ -301,6 +301,15 @@ class V4CliTests(unittest.TestCase):
             run_dir.mkdir()
             self.write_run(run_dir, combination_plan, combination_results, provenance_sha256)
 
+            attempt = next((run_dir / "cases").glob("*/attempt-0001"))
+            unsafe = attempt / "new-report.json"
+            for command in ('v4-report','report'):
+                result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "lab" / "dev1" / "lab.py"),
+                                         command, str(run_dir), "--out", str(unsafe)], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(unsafe.exists())
+                self.assertFalse(unsafe.with_suffix(".md").exists())
+
             v4_json = work / "v4-report.json"
             standard_json = work / "report.json"
             commands = (

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import random
 import re
 from pathlib import Path
@@ -16,9 +17,13 @@ def sha(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 def dump(path, obj):
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    # Результат аудита не может затереть входной файл или прошлый результат.
+    with path.open('x', encoding='utf-8', newline='\n') as handle:
+        handle.write(json.dumps(obj, ensure_ascii=False, indent=2) + '\n')
 
 def build(seed, records=2300):
+    if type(seed) is not int or not 0 <= seed <= 2**32-1:
+        raise ValueError('seed must be an unsigned 32-bit integer')
     if records < 300:
         raise ValueError('records must be >= 300')
     rng = random.Random(seed)
@@ -162,6 +167,19 @@ def score_response(manifest, response):
     if not isinstance(usage,dict): raise ValueError('API usage object required')
     details=usage.get('prompt_tokens_details')
     if details is not None and not isinstance(details,dict): raise ValueError('invalid API prompt token details')
+    prompt=usage.get('prompt_tokens')
+    if type(prompt) is not int or prompt<=0:
+        raise ValueError('invalid API prompt token count')
+    if details is not None and 'cached_tokens' in details and (
+        type(details['cached_tokens']) is not int or not 0<=details['cached_tokens']<=prompt):
+        raise ValueError('invalid API cached token count')
+    completion=usage.get('completion_tokens')
+    if 'completion_tokens' in usage and (type(completion) is not int or not 0<completion<=CONTEXT-prompt):
+        raise ValueError('invalid API completion token count')
+    if 'total_tokens' in usage and (type(usage['total_tokens']) is not int or
+            not prompt<=usage['total_tokens']<=CONTEXT or
+            completion is not None and usage['total_tokens']!=prompt+completion):
+        raise ValueError('invalid API total token count')
     result=score(manifest,message['content'])
     result['finish_reason']=choice.get('finish_reason')
     result['prompt_tokens']=usage.get('prompt_tokens')
@@ -181,10 +199,16 @@ def main():
     try:
         if a.cmd=='generate':
             if a.records<300: p.error('--records must be at least 300')
+            seeds=a.seed or DEFAULT_SEEDS
+            if len(seeds)!=len(set(seeds)) or any(not 0<=seed<=2**32-1 for seed in seeds):
+                p.error('seeds must be unique unsigned 32-bit integers')
+            if any(os.path.lexists(a.out/f'seed-{seed}') for seed in seeds):
+                p.error('output corpus already exists; choose a fresh directory or seed')
             a.out.mkdir(parents=True,exist_ok=True)
-            for seed in a.seed or DEFAULT_SEEDS:
-                prompt,m=build(seed,a.records); folder=a.out/f'seed-{seed}'; folder.mkdir(exist_ok=True)
-                (folder/'prompt.txt').write_bytes(prompt.encode('utf-8')); dump(folder/'expected.json',m)
+            for seed in seeds:
+                prompt,m=build(seed,a.records); folder=a.out/f'seed-{seed}'; folder.mkdir()
+                with (folder/'prompt.txt').open('xb') as handle: handle.write(prompt.encode('utf-8'))
+                dump(folder/'expected.json',m)
                 print_console(f'{folder}: {m["prompt_chars"]} characters; {len(m["expected"])} answers; tokens unmeasured')
         else:
             for label,path in (('manifest',a.manifest),('response',a.response)):

@@ -41,7 +41,14 @@ def main():
     v=json.loads(a.input.read_text(encoding='utf-8-sig'))
     rows=v.get('Results') if isinstance(v,dict) and 'Results' in v else v
     if not isinstance(rows,list): rows=[rows]
+    if (isinstance(v,dict) and str(v.get('SchemaVersion','')).endswith('-v3') or
+            any(isinstance(row,dict) and row.get('TestType')=='control' for row in rows)):
+        p.error('This command compares historical v2 data only. Use the same-run v3 matrix report for current results.')
     result=screen(rows); text=json.dumps(result,ensure_ascii=False,indent=2)
-    if a.out: a.out.write_text(text+'\n',encoding='utf-8')
+    if a.out:
+        try:
+            with a.out.open('x',encoding='utf-8',newline='\n') as handle: handle.write(text+'\n')
+        except FileExistsError:
+            p.error('Output already exists; choose a fresh report path.')
     print(text)
 if __name__=='__main__': main()

@@ -27,11 +27,19 @@ function Get-QwenLaunchProfile {
     }
     if (-not $profile.CommandLineAvailable) { return [pscustomobject]$profile }
 
-    # The project launchers emit ordinary Windows arguments with quoted paths.
-    # Tokenize first, so option-looking text inside a quoted path is not a flag.
-    $tokens = @([regex]::Matches($CommandLine, '(?:[^\s"]+|"[^"]*")+') | ForEach-Object { $_.Value })
+    # Разбираем аргументы по Windows-грамматике, как и проверка владельца.
+    # Текст внутри кавычек, в том числе похожий на флаг, остаётся значением.
+    if (-not (Get-Command Split-QwenWindowsCommandLine -CommandType Function -ErrorAction SilentlyContinue)) {
+        . (Join-Path $PSScriptRoot 'common.ps1')
+    }
+    try { $tokens = @(Split-QwenWindowsCommandLine -CommandLine $CommandLine) }
+    catch {
+        $profile.CommandLineAvailable = $false
+        foreach ($field in @($options.Values | Sort-Object -Unique)) { $profile[$field] = 'unknown' }
+        return [pscustomobject]$profile
+    }
     for ($i = 1; $i -lt $tokens.Count; $i++) {
-        $token = $tokens[$i].Trim('"')
+        $token = $tokens[$i]
         $parts = $token -split '=', 2
         $option = $parts[0]
         # Never inspect/print API credentials or paths as profile values.
@@ -43,8 +51,8 @@ function Get-QwenLaunchProfile {
         if (-not $options.ContainsKey($option)) { continue }
         $field = $options[$option]
         $value = ''
-        if ($parts.Count -eq 2) { $value = $parts[1].Trim('"') }
-        elseif ($i + 1 -lt $tokens.Count -and $tokens[$i+1] -notmatch '^--') { $i++; $value = $tokens[$i].Trim('"') }
+        if ($parts.Count -eq 2) { $value = $parts[1] }
+        elseif ($i + 1 -lt $tokens.Count -and $tokens[$i+1] -notmatch '^--') { $i++; $value = $tokens[$i] }
         # Only bounded, simple values are displayed; never print the raw command line.
         if ($field -in $numeric) {
             if ($value -match '^\d{1,10}$') { $profile[$field] = $value } else { $profile[$field] = 'unknown' }

@@ -19,6 +19,39 @@ from transfer_common import verify_zip
 
 
 class ProjectTransferTest(unittest.TestCase):
+    def test_evidence_publish_refuses_a_competing_archive(self):
+        import package_evidence
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root/"run"
+            source.mkdir()
+            (source/"result.json").write_text("{}", encoding="utf-8")
+            output = root/"evidence.zip"
+            real = package_evidence.verify_zip
+            def race(*args, **kwargs):
+                real(*args, **kwargs)
+                output.write_bytes(b"other writer")
+            with patch.object(package_evidence, "verify_zip", side_effect=race):
+                with self.assertRaises(FileExistsError):
+                    create_evidence_zip(source, output, root)
+            self.assertEqual(output.read_bytes(), b"other writer")
+
+    def test_evidence_does_not_publish_when_directory_walk_fails(self):
+        import package_evidence
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "run"
+            source.mkdir()
+            (source / "result.json").write_text("{}", encoding="utf-8")
+            output = root / "evidence.zip"
+            def failing_walk(path, *, onerror, followlinks):
+                yield (path, [], ["result.json"])
+                onerror(PermissionError("fixture denies reading next directory"))
+            with patch.object(package_evidence.os, "walk", side_effect=failing_walk):
+                with self.assertRaises(PermissionError):
+                    create_evidence_zip(source, output, root)
+            self.assertFalse(output.exists())
+
     def test_evidence_bundle_excludes_secret_paths_and_refuses_token_content(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -280,6 +313,43 @@ class ProjectTransferTest(unittest.TestCase):
                     self.assertIn(b"tracked.txt", data, member)
                     for name in (b".env.local", b"local.key", b"generated.cfg.bak"):
                         self.assertNotIn(name, data, member)
+
+    def test_project_export_normalizes_git_patch_and_omits_worktree_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE)
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Transfer Test")
+            (root/"kept.txt").write_text("baseline", encoding="utf-8")
+            git("add", "kept.txt")
+            git("commit", "-qm", "base")
+            git("config", "color.ui", "always")
+            git("config", "diff.noprefix", "true")
+            (root/"kept.txt").write_text("updated", encoding="utf-8")
+            (root/"new_source.py").write_text("print(1)", encoding="utf-8")
+            archive = root/"diff.zip"
+            with patch.dict(os.environ, {'GIT_LITERAL_PATHSPECS': '1'}):
+                capture_diff(root, archive)
+            patch_path = root/"test.patch"
+            with zipfile.ZipFile(archive) as ar:
+                data = ar.read("diff.patch")
+                self.assertNotIn(b"\x1b", data)
+                patch_path.write_bytes(data)
+            self.assertIn(b"kept.txt", git("apply", "--numstat", str(patch_path)))
+            linked = root/"fixture"
+            linked.mkdir()
+            (linked/".git").write_text("gitdir: fixture", encoding="utf-8")
+            (linked/"main.py").write_text("print(1)", encoding="utf-8")
+            backend = linked/"backends"/"upstream"
+            backend.mkdir(parents=True)
+            (backend/"BUILD_INFO.txt").write_text("generated", encoding="utf-8")
+            output = root/"source.zip"
+            create_source_zip(linked, output)
+            with zipfile.ZipFile(output) as ar:
+                self.assertIn("main.py", ar.namelist())
+                self.assertFalse(any(name == ".git" or name.startswith("backends/upstream") for name in ar.namelist()))
 
     def test_diff_rejects_moved_head_without_replacing_previous_file(self):
         with tempfile.TemporaryDirectory() as temp:

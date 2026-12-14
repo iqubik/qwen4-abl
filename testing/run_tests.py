@@ -173,7 +173,12 @@ class TimedTextTestResult(unittest.TextTestResult):
             thread.start()
 
     def _mark(self, test, status: str) -> None:
-        self._statuses[id(test)] = status
+        # Cleanup или подтест с пропуском не должны затирать уже найденный сбой.
+        priority = {"RUNNING": 0, "PASS": 1, "XFAIL": 1, "SKIP": 2,
+                    "FAIL": 3, "UNEXPECTED_SUCCESS": 3, "ERROR": 4}
+        key = id(test)
+        if priority[status] >= priority[self._statuses.get(key, "RUNNING")]:
+            self._statuses[key] = status
 
     def addSuccess(self, test) -> None:
         self._mark(test, "PASS")
@@ -202,8 +207,9 @@ class TimedTextTestResult(unittest.TextTestResult):
         super().addError(test, err)
 
     def addSkip(self, test, reason) -> None:
-        if id(test) in self._active:
-            self._mark(test, "SKIP")
+        owner = getattr(test, "test_case", test)
+        if id(owner) in self._active:
+            self._mark(owner, "SKIP")
         else:
             self._record_fixture(test, "SKIP")
         super().addSkip(test, reason)
@@ -389,6 +395,10 @@ def validate_category_coverage(test_dir: Path) -> list[str]:
     stale = sorted(mapped - discovered)
     if missing:
         errors.append("unclassified test modules: " + ", ".join(missing))
+    nested = sorted(path.relative_to(test_dir).as_posix() for path in test_dir.rglob("test_*.py")
+                    if path.parent != test_dir)
+    if nested:
+        errors.append("nested test modules require explicit discovery: " + ", ".join(nested))
     if stale:
         errors.append("category map references missing test modules: " + ", ".join(stale))
     return errors
@@ -405,6 +415,9 @@ def main() -> int:
     loader = unittest.TestLoader()
     loader.suiteClass = GateSuite
     suite = loader.discover(str(test_dir), pattern="test_*.py")
+    if suite.countTestCases() == 0:
+        print("[FAIL] Test discovery collected no tests.", flush=True)
+        return 2
     started_at = datetime.now().astimezone().isoformat()
     started = perf_counter()
     result = TimedTextTestRunner().run(suite)

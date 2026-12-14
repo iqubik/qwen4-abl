@@ -6,7 +6,7 @@ left untouched. The provider is rebuilt from the running server on every sync,
 so the model id and the context window cannot silently drift.
 """
 from __future__ import annotations
-import dataclasses, json, os, shutil, tempfile, http.client
+import dataclasses, json, math, os, shutil, tempfile, http.client
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -110,13 +110,20 @@ def _parse_config(path, snapshot):
     text = snapshot.decode('utf-8-sig')
     clean, had_comments = strip_jsonc(text)
     try:
+        def reject_nonfinite(value):
+            raise SyncError(f'{path}: invalid non-finite JSON number {value!r}')
+
+        def finite_float(value):
+            number = float(value)
+            return number if math.isfinite(number) else reject_nonfinite(value)
+
         def unique(pairs):
             obj = {}
             for k, v in pairs:
                 if k in obj: raise SyncError(f"duplicate JSON key: {k}")
                 obj[k] = v
             return obj
-        config = json.loads(clean, object_pairs_hook=unique)
+        config = json.loads(clean, object_pairs_hook=unique, parse_constant=reject_nonfinite, parse_float=finite_float)
     except json.JSONDecodeError as exc:
         raise SyncError(f'{path}: invalid JSON/JSONC: {exc}') from exc
     if not isinstance(config, dict):
@@ -236,21 +243,39 @@ def _request_json(url, key='', timeout=20.0, body=None):
 def probe_server(host=DEFAULT_HOST, port=DEFAULT_PORT, key='', *, model_id=None, context=None, timeout=20.0):
     """Read the live model id, context window and chat-template capabilities."""
     base = f'http://{host}:{int(port)}'
-    props = {}
     try:
         props = _request_json(base + '/props', key, timeout)
-    except SyncError:
+    except EndpointMissing:
         props = {}
-    models = _request_json(base + '/v1/models', key, timeout).get('data') or []
-    server_ids = [item.get('id') for item in models if isinstance(item, dict) and item.get('id')]
-    found_id = props.get('model_alias') or (server_ids[0] if server_ids else None)
-    found_ctx = (props.get('default_generation_settings') or {}).get('n_ctx') or props.get('n_ctx')
-    model_id = model_id or found_id
-    context = context or found_ctx
-    if not model_id:
-        raise SyncError(f'{base}: server did not report a model id')
-    if not context:
-        raise SyncError(f'{base}: server did not report n_ctx; pass --context')
+    if not isinstance(props, dict):
+        raise SyncError('/props must return an object')
+    inventory = _request_json(base + '/v1/models', key, timeout)
+    models = inventory.get('data') if isinstance(inventory, dict) else None
+    if not isinstance(models, list) or not models or any(
+        not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip()
+        for item in models
+    ):
+        raise SyncError('/v1/models did not report a valid non-empty list of model IDs')
+    ids = {item['id'] for item in models}
+    declared_id = props.get('model_alias')
+    # Список моделей подтверждает alias, а не только наличие ответа от порта.
+    if declared_id is not None and (not isinstance(declared_id, str) or declared_id not in ids):
+        raise SyncError('/props model alias does not match /v1/models')
+    model_id = model_id if model_id is not None else (declared_id or (next(iter(ids)) if len(ids) == 1 else None))
+    if not isinstance(model_id, str) or model_id not in ids:
+        raise SyncError(f'{base}: no unambiguous active model id; pass an ID from /v1/models')
+    defaults = props.get('default_generation_settings', {})
+    if not isinstance(defaults, dict):
+        raise SyncError('/props default_generation_settings must be an object')
+    found_ctx = defaults.get('n_ctx', props.get('n_ctx'))
+    if found_ctx is not None and (type(found_ctx) is not int or found_ctx <= 0):
+        raise SyncError('/props n_ctx must be a positive integer')
+    context = found_ctx if context is None else context
+    if type(context) is not int or context <= 0:
+        raise SyncError(f'{base}: server did not report a positive integer n_ctx; pass --context')
+    caps = props.get('chat_template_caps', {})
+    if not isinstance(caps, dict):
+        raise SyncError('/props chat_template_caps must be an object')
     modalities = props.get('modalities')
     try:
         adapters = _request_json(base + '/lora-adapters', key, timeout)
@@ -275,7 +300,7 @@ def probe_server(host=DEFAULT_HOST, port=DEFAULT_PORT, key='', *, model_id=None,
         'base_url': base + '/v1',
         'model_id': str(model_id),
         'context': int(context),
-        'caps': props.get('chat_template_caps') or {},
+        'caps': caps,
     }
 
 
@@ -393,7 +418,7 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
     if not isinstance(providers, dict):
         raise SyncError(f'{path}: "providers" must be an object')
     previous = providers.get(provider_id)
-    if (previous != before or (set_default and initial.get('model') != config.get('model'))):
+    if (not _json_equal(previous, before) or (set_default and initial.get('model') != config.get('model'))):
         raise SyncError(f'{path}: managed provider or default changed during probe; retry synchronization')
     if info['multilingual_lora'] is None and isinstance(previous, dict):
         # A legacy 404 is not evidence that the adapter was unloaded. Refresh
@@ -416,7 +441,7 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
                 if sampling:
                     model.setdefault('body', {}).update(sampling)
     desired_default = f'{provider_id}/{MODEL_KEYS[0]}' if set_default else None
-    changed = providers.get(provider_id) != provider or (
+    changed = not _json_equal(providers.get(provider_id), provider) or (
         desired_default is not None and config.get('model') != desired_default)
 
     saved = None
@@ -430,7 +455,7 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
         config['providers'] = providers
         if desired_default is not None:
             config['model'] = desired_default
-        text = json.dumps(config, ensure_ascii=False, indent=2) + '\n'
+        text = json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
         if backup_config and snapshot is not None:
             saved = backup(path, snapshot=snapshot)
         # Even with atomic replacement, external writers do not participate in
@@ -440,23 +465,41 @@ def sync(*, config_path=None, host=DEFAULT_HOST, port=DEFAULT_PORT, provider_id=
     return SyncResult(path, provider_id, info['model_id'], info['context'], changed, saved, key_ref)
 
 
+def _json_equal(left, right):
+    # JSON различает true/false и числа; Python считает True == 1.
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    if type(left) in (int, float) and type(right) in (int, float):
+        return left == right
+    return type(left) is type(right) and left == right
+
+
+
 def verify(*, config_path=None, provider_id=DEFAULT_PROVIDER_ID, strict_context=True,
-           chat=False, timeout=20.0):
+           chat=False, timeout=20.0, expected_port=None):
     path = Path(config_path).expanduser() if config_path else default_config_path()
     config, _ = read_config(path)
     providers = config.get('providers')
     provider = providers.get(provider_id) if isinstance(providers, dict) else None
     if not isinstance(provider, dict):
         raise SyncError(f'{path}: provider {provider_id!r} is not registered')
-    settings = provider.get('settings') or {}
+    settings = provider.get('settings')
+    if not isinstance(settings, dict):
+        raise SyncError(f'provider {provider_id}: settings must be an object')
     base_url = settings.get('baseURL')
     if not base_url:
         raise SyncError(f'provider {provider_id}: settings.baseURL is missing')
     parts, port = _local_url(base_url, provider=True)
+    if expected_port is not None and port != expected_port:
+        raise SyncError(f'provider {provider_id} port {port} does not match the managed server ({expected_port}); run sync')
     key = resolve_secret(settings.get('apiKey', ''))
     info = probe_server(parts.hostname, port, key, timeout=timeout)
 
-    models = provider.get('models') or {}
+    models = provider.get('models')
+    if not isinstance(models, dict):
+        raise SyncError(f'provider {provider_id}: models must be an object')
     expected_input = ['text', 'image'] if info.get('vision') else ['text']
     for model_key in MODEL_KEYS:
         model = models.get(model_key)
@@ -471,8 +514,10 @@ def verify(*, config_path=None, provider_id=DEFAULT_PROVIDER_ID, strict_context=
     if mapped_ids != {info['model_id']}:
         raise SyncError(f'provider {provider_id} maps {sorted(x for x in mapped_ids if x)} '
                         f'but the server serves {info["model_id"]!r}')
-    configured_ctx = {((entry.get('limit') or {}).get('context')) for entry in models.values()
-                      if isinstance(entry, dict)}
+    limits = [entry.get('limit') for entry in models.values() if isinstance(entry, dict)]
+    if any(not isinstance(limit, dict) or type(limit.get('context')) is not int or limit['context'] <= 0 for limit in limits):
+        raise SyncError(f'provider {provider_id}: model limits must contain a positive integer context')
+    configured_ctx = {limit['context'] for limit in limits}
     if strict_context and configured_ctx != {info['context']}:
         raise SyncError(f'provider {provider_id} context {sorted(x for x in configured_ctx if x)} '
                         f'does not match the live server context {info["context"]} '
@@ -484,7 +529,7 @@ def verify(*, config_path=None, provider_id=DEFAULT_PROVIDER_ID, strict_context=
         for label, actual, wanted in [(provider_id, provider, expected)] + [
                 (k, models[k], expected['models'][k]) for k in MODEL_KEYS]:
             body = actual.get('body')
-            if not isinstance(body, dict) or any(body.get(k) != v for k, v in wanted['body'].items()):
+            if not isinstance(body, dict) or any(k not in body or not _json_equal(body[k], v) for k, v in wanted['body'].items()):
                 raise SyncError(f'{label}: LoRA sampling preset mismatch; run sync_opencode.py')
     elif _has_lora_preset(provider):
         raise SyncError('LoRA presets configured but active adapter not confirmed; check server before sync_opencode.py')
@@ -501,8 +546,10 @@ def verify(*, config_path=None, provider_id=DEFAULT_PROVIDER_ID, strict_context=
         choices = raw.get('choices') if isinstance(raw, dict) else None
         if not isinstance(choices, list) or len(choices)!=1 or not isinstance(choices[0],dict):
             raise SyncError('chat completion returned invalid choices')
-        choice=choices[0]; message=choice.get('message') or {}; answer=message.get('content')
-        if raw.get('model')!=info['model_id'] or choice.get('finish_reason')!='stop' or answer!='OK' or message.get('tool_calls'):
+        choice=choices[0]; message=choice.get('message')
+        if not isinstance(message, dict): raise SyncError('chat completion returned an invalid message')
+        answer=message.get('content')
+        if raw.get('model')!=info['model_id'] or choice.get('finish_reason')!='stop' or message.get('role')!='assistant' or answer!='OK' or message.get('tool_calls'):
             raise SyncError('chat smoke did not return exact OK with stop and expected model')
 
     return {'path': path, 'provider_id': provider_id, 'base_url': base_url,

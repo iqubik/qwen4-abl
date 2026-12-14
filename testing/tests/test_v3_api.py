@@ -12,6 +12,28 @@ class ApiTest(unittest.TestCase):
         r=self.stream(); r['timings']['cache_n']=3; self.assertFalse(counters(r,10,8,cold=True)['valid'])
         r=self.stream(); r['usage']['prompt_tokens']=11; self.assertFalse(counters(r,10,8)['valid'])
         r=self.stream(); r['timings'].pop('prompt_n'); self.assertFalse(counters(r,10,8)['valid'])
+    def test_counters_reject_coercion_and_invalid_client_clock(self):
+        for section,key,bad in (('usage','prompt_tokens_details',[]), ('usage','total_tokens',11.0),
+                                ('client','ttft_seconds',-0.1), ('client','first_content_seconds',0.1)):
+            with self.subTest(section=section,key=key):
+                result=self.stream(); result[section][key]=bad
+                self.assertFalse(counters(result,10,8,cold=True)['valid'])
+        result=self.stream(); result['usage']['prompt_tokens_details']['cached_tokens']=False
+        self.assertFalse(counters(result,10,8,cold=True)['valid'])
+    def test_sse_rejects_bad_roles_tool_objects_and_clock(self):
+        for delta,elapsed in (({'role':'user'},1), ({'content':'ok'},-0.1),
+                              ({'tool_calls':[{'index':0,'function':'bad'}]},1),
+                              ({'tool_calls':[{'index':0,'id':42}]},1)):
+            with self.subTest(delta=delta,elapsed=elapsed), self.assertRaises(ProtocolError):
+                SSE().feed(json.dumps({'choices':[{'delta':delta}]}),elapsed)
+    def test_sse_rejects_duplicate_tool_identifiers(self):
+        s=SSE()
+        calls=[{'index':i,'id':'same','function':{'name':'one','arguments':'{}'}} for i in range(2)]
+        s.feed(json.dumps({'choices':[{'delta':{'tool_calls':calls},'finish_reason':'tool_calls'}],
+                           'usage':{},'timings':{}}),1)
+        s.feed('[DONE]',2)
+        with self.assertRaisesRegex(ProtocolError,'duplicate'):
+            s.result(2)
     def test_missing_done(self):
         s=SSE(); s.feed(json.dumps({'choices':[{'finish_reason':'stop'}]}),1)
         with self.assertRaises(ProtocolError):s.result(2)

@@ -17,6 +17,7 @@ def main(argv=None):
     parser.add_argument('--config', type=Path)
     parser.add_argument('--provider-id', default=DEFAULT_PROVIDER_ID)
     parser.add_argument('--allow-context-mismatch', action='store_true')
+    parser.add_argument('--expected-port', type=int, help='require this managed loopback port before contacting the provider')
     parser.add_argument('--chat', action='store_true', help='also run one tiny completion')
     parser.add_argument('--timeout', type=float, default=20.0)
     args = parser.parse_args(argv)
@@ -24,7 +25,7 @@ def main(argv=None):
     try:
         result = verify(config_path=args.config, provider_id=args.provider_id,
                         strict_context=not args.allow_context_mismatch,
-                        chat=args.chat, timeout=args.timeout)
+                        chat=args.chat, timeout=args.timeout, expected_port=args.expected_port)
     except SyncError as exc:
         print_console(f'FAIL: {exc}', file=sys.stderr)
         return 1

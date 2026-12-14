@@ -162,7 +162,7 @@ function Get-QwenSlotBusy {
         if ($items.Count -eq 0) { return $null }
         $unknown = $false
         foreach ($item in $items) {
-            if ($null -eq $item -or $item.is_processing -isnot [bool]) { $unknown = $true }
+            if ($null -eq $item -or -not $item.PSObject.Properties['is_processing'] -or $item.is_processing -isnot [bool]) { $unknown = $true }
             elseif ($item.is_processing) { return $true }
         }
         if (-not $unknown) { return $false }
@@ -197,7 +197,15 @@ function Test-MatrixFallbackAllowed {
 
 function Assert-MatrixRestartSafe {
     if ($script:FatalStop) { throw $script:FatalReason }
+    try { $actualTicket = Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port) }
+    catch { $actualTicket = $null }
+    if (-not $actualTicket -or $actualTicket -cne $script:MatrixExpectedTicket) {
+        $script:FatalStop = $true
+        $script:FatalReason = 'Matrix restart withheld: active server instance changed or cannot be verified.'
+        throw $script:FatalReason
+    }
     $managed = Get-QwenManagedServer
+    if ($managed) { Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $managed.PID }
     $portListening = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
         Where-Object { $_.Port -eq [int]$config.Port }).Count -gt 0
     if (($managed -and (Get-QwenSlotBusy) -ne $false) -or (-not $managed -and $portListening)) {
@@ -405,8 +413,19 @@ function Add-CaseTelemetry {
     return $row
 }
 
+function Test-MatrixMemorySample {
+    param($Sample)
+    return ($null -ne $Sample -and $null -ne $Sample.FreeRAM_GB -and $null -ne $Sample.GPU_Free_MiB -and
+            [double]$Sample.FreeRAM_GB -ge 3.0 -and [double]$Sample.GPU_Free_MiB -ge 350)
+}
+
 function Get-CaseTelemetryStats {
     $rows = $script:TelemetryRows.ToArray()
+    $required = @($rows | Where-Object { $_.Stage -in @('before-inference','inference','after-inference') })
+    $complete = @($required | Where-Object { -not (Test-MatrixMemorySample $_) }).Count -eq 0
+    foreach ($stage in @('before-inference','inference','after-inference')) {
+        if (-not @($required | Where-Object { $_.Stage -eq $stage }).Count) { $complete = $false }
+    }
     $ram = @($rows | Where-Object { $_.FreeRAM_GB -match '^\d' } | ForEach-Object { [double]$_.FreeRAM_GB })
     $gpuFree = @($rows | Where-Object { $_.GPU_Free_MiB -match '^\d' } | ForEach-Object { [double]$_.GPU_Free_MiB })
     $ws = @($rows | Where-Object { $_.ServerWorkingSet_GB -match '^\d' } | ForEach-Object { [double]$_.ServerWorkingSet_GB })
@@ -416,6 +435,7 @@ function Get-CaseTelemetryStats {
     $pages = @($rows | Where-Object { $_.PagesPerSec -match '^\d' } | ForEach-Object { [double]$_.PagesPerSec })
     [pscustomobject]@{
         Samples = $rows.Count
+        RequiredSamplesComplete = $complete
         MinFreeRAM_GB = if ($ram.Count) { ($ram | Measure-Object -Minimum).Minimum } else { $null }
         MinGPUFree_MiB = if ($gpuFree.Count) { ($gpuFree | Measure-Object -Minimum).Minimum } else { $null }
         PeakWorkingSet_GB = if ($ws.Count) { ($ws | Measure-Object -Maximum).Maximum } else { $null }
@@ -442,12 +462,20 @@ function Copy-QwenServerLogs {
 
 function Measure-MatrixReply {
     param($Response, [string]$ExpectedModel, [int]$OutputLimit, [bool]$ExactBudget)
-    $choices = @($Response.choices)
-    if ($Response.model -cne $ExpectedModel -or $choices.Count -ne 1 -or
-        $choices[0].finish_reason -notin @('stop','length') -or
-        $choices[0].message.content -isnot [string] -or
-        [string]::IsNullOrWhiteSpace($choices[0].message.content) -or $choices[0].message.tool_calls) {
+    if ($null -eq $Response -or -not $Response.PSObject.Properties['model'] -or
+        $Response.model -isnot [string] -or $Response.model -cne $ExpectedModel -or
+        -not $Response.PSObject.Properties['choices'] -or $Response.choices -isnot [array] -or $Response.choices.Count -ne 1) {
         throw 'Expected a single completed text choice from the configured model.'
+    }
+    $choice = $Response.choices[0]
+    $message = $choice.message
+    $role = $message.PSObject.Properties['role']
+    $tools = $message.PSObject.Properties['tool_calls']
+    if ($choice.finish_reason -isnot [string] -or $choice.finish_reason -cnotin @('stop','length') -or
+        $message.content -isnot [string] -or [string]::IsNullOrWhiteSpace($message.content) -or
+        ($role -and ($role.Value -isnot [string] -or $role.Value -cne 'assistant')) -or
+        ($tools -and $null -ne $tools.Value -and ($tools.Value -isnot [array] -or $tools.Value.Count -ne 0))) {
+        throw 'Expected a completed assistant text reply without tool calls.'
     }
     $usage = $Response.usage
     foreach ($field in @('prompt_tokens','completion_tokens')) {
@@ -456,7 +484,8 @@ function Measure-MatrixReply {
             throw "Missing or invalid request token count: $field."
         }
     }
-    if ($usage.completion_tokens -gt $OutputLimit -or ($ExactBudget -and $usage.completion_tokens -ne $OutputLimit)) {
+    if ($usage.completion_tokens -gt $OutputLimit -or ($ExactBudget -and $usage.completion_tokens -ne $OutputLimit) -or
+        $usage.prompt_tokens -lt 100000 -or $usage.prompt_tokens -gt 125000 -or $usage.prompt_tokens -gt (131072 - $usage.completion_tokens)) {
         throw 'Measured output token count does not meet the case budget.'
     }
     $timings = $Response.timings
@@ -467,10 +496,21 @@ function Measure-MatrixReply {
             throw "Missing or invalid request-scoped timing: $field."
         }
     }
-    if (($timings.PSObject.Properties['cache_n'] -and $timings.cache_n -ne 0) -or
-        ($usage.prompt_tokens_details -and $usage.prompt_tokens_details.cached_tokens -gt 0) -or
-        ($timings.PSObject.Properties['predicted_n'] -and $timings.predicted_n -ne $usage.completion_tokens)) {
-        throw 'Reply counters contradict an uncached request with the observed output budget.'
+    # При наличии счётчиков они должны описывать тот же холодный запрос.
+    $details = $usage.PSObject.Properties['prompt_tokens_details']
+    $cached = if ($details -and $null -ne $details.Value) { $details.Value.PSObject.Properties['cached_tokens'] }
+    foreach ($counter in @(
+        @{Field=$timings.PSObject.Properties['cache_n']; Expected=0},
+        @{Field=$cached; Expected=0},
+        @{Field=$timings.PSObject.Properties['prompt_n']; Expected=$usage.prompt_tokens},
+        @{Field=$timings.PSObject.Properties['predicted_n']; Expected=$usage.completion_tokens}
+    )) {
+        if ($counter.Field) {
+            $count = $counter.Field.Value
+            if (($count -isnot [int] -and $count -isnot [long]) -or $count -ne $counter.Expected) {
+                throw 'Reply counters contradict an uncached request with the observed token budget.'
+            }
+        }
     }
     [pscustomobject]@{
         PromptTokens = [int]$usage.prompt_tokens; CompletionTokens = [int]$usage.completion_tokens
@@ -486,7 +526,7 @@ function Test-MatrixNeedles {
     $lines = @(([string]$Response.choices[0].message.content).Trim() -split '\r?\n')
     if ($lines.Count -ne $Expected.Count) { return 'FAIL_LINE_COUNT' }
     foreach ($item in $Expected) {
-        $field = if ($item.Field) { [string]$item.Field } else { 'AUDIT_KEY' }
+        $field = if ($item.PSObject.Properties['Field'] -and $item.Field) { [string]$item.Field } else { 'AUDIT_KEY' }
         $pattern = '^Module[ \t]+' + [regex]::Escape([string]$item.Module) + '[ \t]*:[ \t]*' +
             [regex]::Escape($field) + '[ \t]*=[ \t]*' + [regex]::Escape([string]$item.Value) + '[ \t]*$'
         if (@($lines | Where-Object { $_ -cmatch $pattern }).Count -ne 1) { return 'FAIL_NEEDLE_' + $item.Module }
@@ -545,11 +585,13 @@ function Start-QwenMatrixProfile {
     $stdout = Join-Path $script:CurrentCaseDir 'server-start.stdout.log'
     $stderr = Join-Path $script:CurrentCaseDir 'server-start.stderr.log'
     $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $startScript,
-        '-Restart', '-ContextSize', [string]$Case.ContextSize,
+        '-ContextSize', [string]$Case.ContextSize, '-Port', [string]$config.Port,
+        '-MenuStartTicket', $script:MatrixExpectedTicket, '-RequireIdleForRestart', '-EmitLaunchIdentity',
         '-CacheTypeK', [string]$Case.K, '-CacheTypeV', [string]$Case.V,
         '-BatchSize', [string]$Case.Batch, '-UBatchSize', [string]$Case.UBatch, '-Threads', [string]$Case.Threads,
         '-FitTarget', [string]$Case.FitTarget, '-FlashAttention', [string]$Case.FlashAttention,
         '-StopOnStartupFailure')
+    if ($script:MatrixExpectedTicket -ne 'stopped') { $childArgs += '-Restart' }
     if ([int]$Case.ThreadsBatch -gt 0) { $childArgs += @('-ThreadsBatch', [string]$Case.ThreadsBatch) }
     if ($Case.MTP) { $childArgs += @('-EnableMtp', '-MtpDraftNMax', [string]$Case.MtpN) }
     $argLine = ($childArgs | ForEach-Object { Quote-QwenArgument ([string]$_) }) -join ' '
@@ -586,7 +628,8 @@ function Start-QwenMatrixProfile {
     } catch {
         if (-not $exitKnown) {
             $script:FatalStop = $true
-            $script:FatalReason = "Launcher PID $($launcher.Id) outcome is unknown. No further launch: $($_.Exception.Message)"
+            $launcherLabel = if ($launcher) { "PID $($launcher.Id)" } else { "PID not confirmed" }
+            $script:FatalReason = "Launcher $launcherLabel outcome is unknown. No further launch: $($_.Exception.Message)"
         }
         throw
     } finally {
@@ -594,14 +637,24 @@ function Start-QwenMatrixProfile {
     }
     Remove-Item -LiteralPath $marker -ErrorAction Stop
     if ($exitCode -ne 0) {
+        try {
+            $unchangedOrStopped = Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port)
+            if ($unchangedOrStopped -eq 'stopped') { $script:MatrixExpectedTicket = 'stopped' }
+            elseif ($unchangedOrStopped -cne $script:MatrixExpectedTicket) { throw 'unexpected running server' }
+        } catch { $script:FatalStop = $true; $script:FatalReason = 'Failed launch left unverified server state; no fallback.' }
         $tail = @()
         if (Test-Path -LiteralPath $stderr) { $tail += Get-Content -LiteralPath $stderr -Tail 50 }
         if (Test-Path -LiteralPath $stdout) { $tail += Get-Content -LiteralPath $stdout -Tail 50 }
         throw "Start script failed for $($Case.Id) (exit $exitCode): $($tail -join ' | ')"
     }
+    try {
+        $ticket = Get-QwenLaunchReceipt -LogPath $stdout -Paths $paths -Port ([int]$config.Port)
+        $serverPid = [int]($ticket.Split(':')[0])
+        Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $serverPid
+    } catch { $script:FatalStop = $true; $script:FatalReason = 'Could not verify the launched server instance; no fallback.'; throw }
+    $script:MatrixExpectedTicket = $ticket
     $health = Invoke-QwenApi -Uri "$baseUri/health" -ApiKey $apiKey -TimeoutSec 10
     if ($health.status -ne 'ok') { throw "Server health failed after starting $($Case.Id)." }
-    $serverPid = Get-QwenPidFromFile
     $info = Get-QwenProcessById -ProcessId $serverPid
     if (-not (Test-QwenManagedProcess -ProcessInfo $info -ServerPath $paths.Server -Shard1Path $paths.Shard1)) {
         throw "PID $serverPid is not the expected managed llama-server for $($Case.Id)."
@@ -639,7 +692,7 @@ function Invoke-QwenMatrixRequest {
         $headers = @{}
         if (-not [string]::IsNullOrWhiteSpace([string]$Key)) { $headers['Authorization'] = "Bearer $Key" }
         try {
-            $response = Invoke-RestMethod -Uri $Uri -Method Post -Headers $headers -ContentType 'application/json' -Body $JsonBody -TimeoutSec $Timeout
+            $response = Invoke-RestMethod -Uri $Uri -Method Post -Headers $headers -ContentType 'application/json' -Body $JsonBody -TimeoutSec $Timeout -MaximumRedirection 0
             [pscustomobject]@{ Success = $true; ResponseJson = ($response | ConvertTo-Json -Depth 50 -Compress); Error = $null }
         } catch {
             $responseText = $null
@@ -671,10 +724,10 @@ function Invoke-QwenMatrixRequest {
         if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
         $clock.Stop()
     }
-    if (-not $jobResult) { throw 'Background API request returned no structured result.' }
+    if (-not $jobResult) { $script:RequestTimedOut = $true; throw 'Background API request returned no structured result.' }
     if (-not $jobResult.Success) {
         $detail = [string]$jobResult.Error
-        if ($detail -match '(?i)timed out|timeout') { $script:RequestTimedOut = $true }
+        $script:RequestTimedOut = $true
         if ($jobResult.ResponseJson) { $detail += ' Response: ' + [string]$jobResult.ResponseJson }
         throw "API request failed: $detail"
     }
@@ -762,7 +815,7 @@ function New-ResultRow {
         $q4Score = [math]::Round([math]::Sqrt(($PrefillTps / [double]$script:Q4Baseline.PrefillTokensPerSec) * ($DecodeTps / [double]$script:Q4Baseline.DecodeTokensPerSec)), 4)
     }
     $memorySafe = $false
-    if ($Stats -and $null -ne $Stats.MinFreeRAM_GB -and $null -ne $Stats.MinGPUFree_MiB) {
+    if ($Stats -and $Stats.RequiredSamplesComplete -and $null -ne $Stats.MinFreeRAM_GB -and $null -ne $Stats.MinGPUFree_MiB) {
         $memorySafe = ([double]$Stats.MinFreeRAM_GB -ge 3.0 -and [double]$Stats.MinGPUFree_MiB -ge 350)
     }
     [pscustomobject]@{
@@ -835,7 +888,8 @@ function Invoke-OneMatrixCase {
             $errorText = ($unsafeReasons -join '; ')
             Write-MatrixLog "Skipping inference for $($Case.Id): $errorText. The managed server will be replaced by the next profile." 'WARN'
         } else {
-            Add-CaseTelemetry -Stage 'before-inference' | Out-Null
+            $beforeSample = Add-CaseTelemetry -Stage 'before-inference'
+            if (-not (Test-MatrixMemorySample $beforeSample)) { throw 'Memory limits not proven immediately before inference.' }
             Write-MatrixLog "Inference started: $($Case.Id); prompt chars=$($Prompt.Length); max_tokens=$MaxTokens."
             $requestSent = $true
             $request = Invoke-QwenMatrixRequest -Prompt $Prompt -MaxTokens $MaxTokens
@@ -949,11 +1003,11 @@ function Write-MatrixFinalReport {
     })
     $ranked = @($perf | Where-Object {
         -not $_.MTP -and $_.MemorySafe -and $null -ne $_.BalancedScoreVsQ8
-    } | Sort-Object { [double]$_.BalancedScoreVsQ8 } -Descending)
-    $mtpRow = @($script:Results | Where-Object { $_.TestType -eq 'performance' -and $_.MTP } | Select-Object -Last 1)[0]
+    } | Sort-Object @{Expression={ [double]$_.BalancedScoreVsQ8 }; Descending=$true}, CaseId)
+    $mtpRow = $script:Results | Where-Object { $_.TestType -eq 'performance' -and $_.MTP } | Select-Object -Last 1
     $qualityRows = @($script:Results | Where-Object { $_.TestType -eq 'quality' })
-    $q8Quality = @($qualityRows | Where-Object { $_.CacheK -eq 'q8_0' -and $_.CacheV -eq 'q8_0' } | Select-Object -Last 1)[0]
-    $candidateQuality = @($qualityRows | Where-Object { $_.CacheK -ne 'q8_0' -or $_.CacheV -ne 'q8_0' } | Select-Object -Last 1)[0]
+    $q8Quality = $qualityRows | Where-Object { $_.CacheK -eq 'q8_0' -and $_.CacheV -eq 'q8_0' } | Select-Object -Last 1
+    $candidateQuality = $qualityRows | Where-Object { $_.CacheK -ne 'q8_0' -or $_.CacheV -ne 'q8_0' } | Select-Object -Last 1
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add('# Qwen4 — 128K optimization matrix')
     $lines.Add('')
@@ -986,9 +1040,9 @@ function Write-MatrixFinalReport {
     $lines.Add('')
     $lines.Add('- The retrieval prompt contains five hidden keys distributed near the beginning, quarter, middle, three-quarter and end positions of the 128K context.')
     $lines.Add('- It also includes a two-hop lookup: Module 1420 points to Module 2870, where the chain value is stored.')
-    $lines.Add("- Q8_0/Q8_0 control: $(if ($q8Quality) { $q8Quality.QualityStatus } else { 'NOT_RUN' })")
+    $lines.Add("- Q8_0/Q8_0 control: $(if ($q8Quality) { Get-MatrixQualityGateStatus $q8Quality } else { 'NOT_RUN' })")
     $lines.Add("- Selected non-baseline candidate: $(if ($candidateQuality) { $candidateQuality.CaseId } else { 'NOT_RUN' })")
-    $lines.Add("- Candidate retrieval result: $(if ($candidateQuality) { $candidateQuality.QualityStatus } else { 'NOT_RUN' })")
+    $lines.Add("- Candidate retrieval result: $(if ($candidateQuality) { Get-MatrixQualityGateStatus $candidateQuality } else { 'NOT_RUN' })")
     $lines.Add('- A quality result is valid only when the actual prompt size is between 100,000 and 125,000 tokens and all seven expected values are returned.')
     $lines.Add('')
     $lines.Add('## MTP experiment')
@@ -1058,8 +1112,13 @@ try {
     foreach ($requiredModelFile in @($paths.Shard1, $paths.Shard2)) {
         if (-not (Test-Path -LiteralPath $requiredModelFile -PathType Leaf)) { throw "Required GGUF shard not found: $requiredModelFile" }
     }
-    $backendVersionText = (& $paths.Server --version 2>&1 | Out-String)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the current llama-server version; refusing to compare against a potentially different backend.' }
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = Get-QwenBackendProcessPath -Config $config -Paths $paths
+        $backendVersion = Invoke-QwenNativeProcess -Executable $paths.Server -Arguments @('--version')
+    } finally { $env:PATH = $oldPath }
+    $backendVersionText = $backendVersion.StdOut + [Environment]::NewLine + $backendVersion.StdErr
+    if ($backendVersion.ExitCode -ne 0) { throw 'Could not read the current llama-server version; refusing to compare against a potentially different backend.' }
     $matrixInputs = @(Get-MatrixInputStamp)
     $matrixInputStampJson = $matrixInputs | ConvertTo-Json -Compress
     $matrixBackend = [pscustomobject]@{
@@ -1079,6 +1138,7 @@ try {
     Save-MatrixProgress
     Enable-QwenSystemAwake
     Wait-ForCurrentExperiment
+    $script:MatrixExpectedTicket = Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port)
 
     $performancePrompt = New-QwenPrompt -Lines 3600
     $performancePromptHash = Get-QwenSha256 -Text $performancePrompt
@@ -1166,7 +1226,7 @@ try {
             $_.PromptComparable -and $_.MemorySafe -and -not $_.MTP -and
             ($_.CacheK -ne 'q8_0' -or $_.CacheV -ne 'q8_0') -and
             $null -ne $_.BalancedScoreVsQ8
-        } | Sort-Object { [double]$_.BalancedScoreVsQ8 } -Descending)
+        } | Sort-Object @{Expression={ [double]$_.BalancedScoreVsQ8 }; Descending=$true}, CaseId)
         if ($candidateRows.Count -gt 0) { $bestNonBaseline = $candidateRows[0] }
     }
 
@@ -1233,7 +1293,11 @@ try {
         $startStatus = 'PASS'
         try {
             Start-QwenMatrixProfile -Case $finalCase | Out-Null
-            try { Add-CaseTelemetry -Stage 'final-server-ready' | Out-Null } catch { Write-MatrixLog 'Final startup telemetry unavailable.' 'WARN' }
+            if (-not (Test-MatrixMemorySample (Add-CaseTelemetry -Stage 'final-server-ready'))) {
+                $script:FatalStop = $true
+                $script:FatalReason = 'Final memory limits could not be confirmed; no fallback restart.'
+                throw $script:FatalReason
+            }
             Write-MatrixLog "Final temporary server is ready: $($finalCase.Id). config/qwen4.psd1 remains unchanged." 'PASS'
         } catch {
             $startStatus = 'FAILED: ' + $_.Exception.Message
@@ -1250,7 +1314,9 @@ try {
                 New-Item -ItemType Directory -Force -Path $script:CurrentCaseDir | Out-Null
                 try {
                     Start-QwenMatrixProfile -Case $fallback | Out-Null
-                    try { Add-CaseTelemetry -Stage 'final-fallback-ready' | Out-Null } catch { Write-MatrixLog 'Final fallback telemetry unavailable.' 'WARN' }
+                    if (-not (Test-MatrixMemorySample (Add-CaseTelemetry -Stage 'final-fallback-ready'))) {
+                        throw 'Fallback memory limits could not be confirmed.'
+                    }
                     $finalCase = $fallback
                     $finalReason += ' Candidate final launch failed; restored Q8 baseline.'
                     $startStatus = 'FALLBACK_Q8_STARTED'
@@ -1272,7 +1338,9 @@ try {
         @($script:Results | Where-Object { $_.TestType -eq 'performance' -and -not $_.MTP -and $_.FlashAttention -ne 'off' -and
             ($_.Status -ne 'PASS' -or -not $_.PromptComparable -or -not $_.MemorySafe) }).Count -gt 0 -or
         (-not $SkipQualityGate -and ($q8QualityStatus -ne 'PASS' -or ($bestNonBaseline -and $candidateQualityStatus -ne 'PASS'))))
-    $finalReport = Write-MatrixFinalReport
+    $null = Write-MatrixFinalReport
+    # До упаковки фиксируем последний статус. После неё файлы прогона не дописываем.
+    Write-MatrixLog "Matrix finished. Cases=$($script:Results.Count); fatalStop=$($script:FatalStop); output=$runDir" $(if ($script:FatalStop -or $script:MatrixIncomplete) { 'WARN' } else { 'PASS' })
     $resultsBundle = Join-Path $benchRoot "$runId-results.zip"
     try {
         $bundleScript = Join-Path $paths.ProjectRoot 'tools\project_transfer\package_evidence.py'
@@ -1281,19 +1349,12 @@ try {
         if (-not (Test-Path -LiteralPath $embeddedPython -PathType Leaf)) { throw 'Embedded Python is missing; refusing unchecked results bundle.' }
         $bundleOutput = & $embeddedPython -I -B $bundleScript --source $runDir --output $resultsBundle --project-root $paths.ProjectRoot 2>&1
         $bundleExit = $LASTEXITCODE
-        $bundleOutput | ForEach-Object { Write-MatrixLog ([string]$_) $(if ($bundleExit -eq 0) { 'INFO' } else { 'ERROR' }) }
+        $bundleOutput | ForEach-Object { Write-Host ([string]$_) }
         if ($bundleExit -ne 0) { throw "Evidence ZIP packager returned exit code $bundleExit." }
-        Add-Content -LiteralPath (Join-Path $runDir 'report.md') -Value "`r`n- Results bundle: $resultsBundle" -Encoding UTF8
-        if ($finalReport) {
-            $finalReport | Add-Member -NotePropertyName ResultsBundlePath -NotePropertyValue $resultsBundle -Force
-            Save-MatrixJson -Path (Join-Path $runDir 'final.json') -Value $finalReport
-        }
-        Write-MatrixLog "Created complete results bundle: $resultsBundle" 'PASS'
     } catch {
-        Write-MatrixLog "Could not create results bundle: $($_.Exception.Message). Individual result files remain in $runDir." 'WARN'
+        Write-QwenConsoleLine "Could not create results bundle: $($_.Exception.Message). Individual result files remain in $runDir." -ForegroundColor Yellow
         $resultsBundle = $null
     }
-    Write-MatrixLog "Matrix finished. Cases=$($script:Results.Count); fatalStop=$($script:FatalStop); output=$runDir" $(if ($script:FatalStop -or $script:MatrixIncomplete) { 'WARN' } else { 'PASS' })
     Write-Host ''
     Write-QwenConsoleLine "Matrix output: $runDir"
     Write-Host "Results CSV:   $resultsCsv"

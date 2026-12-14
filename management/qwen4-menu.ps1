@@ -211,9 +211,8 @@ function Read-YesNo {
 
     while ($true) {
         $answer = Read-MenuLine -Prompt ($Prompt + ' (' + $choiceText + ')') -Candidates @('Y', 'yes', 'N', 'no') -Default $defaultText -HideDefault
-        # Enter returns the configured default from Read-MenuLine. Escape returns
-        # no value and always cancels, even when Yes is the default.
-        if ([string]::IsNullOrWhiteSpace($answer)) { return $false }
+        # Отмена не равна N: отрицательная ветка может запустить другое действие.
+        if ($null -eq $answer) { throw [System.OperationCanceledException]::new('Ввод отменён.') }
         switch ($answer.Trim().ToLowerInvariant()) {
             'y'   { return $true }
             'yes' { return $true }
@@ -738,7 +737,7 @@ function Invoke-PowerShellEntry {
             $phrase = Read-MenuLine -Prompt 'Для запуска ниже 128K введите ALLOW-LOWER-CONTEXTS' -Candidates @('ALLOW-LOWER-CONTEXTS')
             if ($phrase -ne 'ALLOW-LOWER-CONTEXTS') { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
         }
-        $parameters['Contexts'] = [int[]]$parsedContexts
+        $parameters['ContextsCsv'] = $parsedContexts -join ','
     }
 
     $startPlan = $null
@@ -997,16 +996,12 @@ function Invoke-PythonCapture {
     $all = @($python.Prefix) + @($Path) + @($Arguments)
     $logDirectory = Join-Path $script:Root 'data\dev1\launch-logs'
     New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
-    $logStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $logStamp = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
     $outputLog = Join-Path $logDirectory ($logStamp + '.stdout.log')
-    "COMMAND: $(Format-NativeCommand -Executable $python.Exe -Arguments $all)`r`nSTARTED: $((Get-Date).ToString('o'))" |
-        Set-Content -LiteralPath $outputLog -Encoding UTF8
-    $output = @(& $python.Exe @all 2>&1)
-    $code = $LASTEXITCODE
-    if ($output.Count -gt 0) { Add-Content -LiteralPath $outputLog -Value $output -Encoding UTF8 }
-    Add-Content -LiteralPath $outputLog -Value "`r`nEXIT_CODE: $code" -Encoding UTF8
+    # Предупреждения остаются в логе, а JSON разбирается только из stdout.
+    $captured = Invoke-LoggedNativeCommand -Executable $python.Exe -Arguments $all -LogPath $outputLog -Capture
     if (-not $Quiet) { Write-Host ('  stdout/stderr: ' + $outputLog) -ForegroundColor DarkGray }
-    return [pscustomobject]@{ Output=$output; ExitCode=$code; LogPath=$outputLog }
+    return [pscustomobject]@{ Output=$captured.StdOut; ExitCode=$captured.ExitCode; LogPath=$outputLog }
 }
 
 function Read-OutputPath {
@@ -1038,11 +1033,18 @@ function Invoke-V4PreparationWizard {
     Write-Host '  API-ключей и других секретов в host.json нет. Новый файл строится из config\qwen4.psd1.' -ForegroundColor DarkGray
 
     $needCreateHost = $false
+    $originalHost = $null
     if (Test-Path -LiteralPath $hostPath -PathType Leaf) {
+        $originalHost = [IO.File]::ReadAllBytes($hostPath)
         try { $hostData = Get-Content -LiteralPath $hostPath -Raw -Encoding UTF8 | ConvertFrom-Json }
         catch { $hostData = $null }
-        if ($null -eq $hostData) {
-            Write-Host ('  Существующий host.json не читается как JSON: ' + $hostPath) -ForegroundColor Yellow
+        $required = @('server','shard1','shard2','vendor','v2_root')
+        $validHost = $hostData -is [pscustomobject] -and -not @($required | Where-Object {
+            $field = $hostData.PSObject.Properties[$_]
+            -not $field -or $field.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($field.Value)
+        }).Count
+        if (-not $validHost) {
+            Write-Host ('  Существующий host.json не читается или не содержит обязательных путей: ' + $hostPath) -ForegroundColor Yellow
             if (-not (Read-YesNo -Prompt 'Сохранить его backup и создать новый из config?' -Default $false)) { return }
             $needCreateHost = $true
         } else {
@@ -1052,7 +1054,11 @@ function Invoke-V4PreparationWizard {
             Write-Host ('    Shard 2: ' + $hostData.shard2) -ForegroundColor DarkGray
             Write-Host ('    CUDA vendor: ' + $hostData.vendor) -ForegroundColor DarkGray
             Write-Host ('    Project root: ' + $hostData.v2_root) -ForegroundColor DarkGray
-            Write-Host ('    Lab port / protected port: {0} / {1}; GPU index: {2}' -f $hostData.port,$hostData.guard_port,$hostData.gpu_index) -ForegroundColor DarkGray
+            $settings = @(foreach ($name in 'port','guard_port','gpu_index') {
+                $field = $hostData.PSObject.Properties[$name]
+                if ($field -and $null -ne $field.Value) { $field.Value } else { 'по умолчанию' }
+            })
+            Write-Host ('    Lab port / protected port: {0} / {1}; GPU index: {2}' -f $settings) -ForegroundColor DarkGray
             if (-not (Read-YesNo -Prompt 'Использовать существующий host.json? Выбирайте N, если меняли backend или каталог модели.' -Default $true)) {
                 $needCreateHost = $true
             }
@@ -1062,26 +1068,37 @@ function Invoke-V4PreparationWizard {
     }
 
     if ($needCreateHost) {
-        if (Test-Path -LiteralPath $hostPath -PathType Leaf) {
-            $backup = $hostPath + '.backup-' + $stamp
-            Move-Item -LiteralPath $hostPath -Destination $backup
-            Write-Host ('  Старый host.json сохранён: ' + $backup) -ForegroundColor Yellow
-        }
-        Write-Host '  Создаю host.json из текущего config/qwen4.psd1...' -ForegroundColor Cyan
-        $pythonExit = Invoke-PythonScript -Path $ScriptPath -Arguments @('make-host','--out',$hostPath)
-        if ($pythonExit -ne 0 -or -not (Test-Path -LiteralPath $hostPath -PathType Leaf)) {
-            throw 'Не удалось создать host.json. Старый файл, если был, сохранён в backup.'
-        }
-        $hostData = Get-Content -LiteralPath $hostPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        Write-Host '  Новый host.json создан. Проверьте показанные пути:' -ForegroundColor Green
-        Write-Host ('    Backend: ' + $hostData.server) -ForegroundColor DarkGray
-        Write-Host ('    Shard 1: ' + $hostData.shard1) -ForegroundColor DarkGray
-        Write-Host ('    Shard 2: ' + $hostData.shard2) -ForegroundColor DarkGray
-        Write-Host ('    CUDA vendor: ' + $hostData.vendor) -ForegroundColor DarkGray
-        if (-not (Read-YesNo -Prompt 'Пути соответствуют вашей установленной LM Studio и модели?' -Default $true)) {
-            Write-Host 'Остановлено. Исправьте config/qwen4.psd1 или host.json и запустите мастер снова.' -ForegroundColor Yellow
-            return
-        }
+        # Старый host.json остаётся на месте до успешной проверки нового.
+        $candidateHost = "$hostPath.$([Guid]::NewGuid().ToString('N')).tmp"
+        try {
+            Write-Host '  Создаю черновик host.json из текущего config/qwen4.psd1...' -ForegroundColor Cyan
+            $pythonExit = Invoke-PythonScript -Path $ScriptPath -Arguments @('make-host','--out',$candidateHost)
+            if ($pythonExit -ne 0 -or -not (Test-Path -LiteralPath $candidateHost -PathType Leaf)) {
+                throw 'Не удалось создать host.json. Старый файл не изменён.'
+            }
+            $hostData = Get-Content -LiteralPath $candidateHost -Raw -Encoding UTF8 | ConvertFrom-Json
+            $required = @('server','shard1','shard2','vendor','v2_root')
+            if (-not $hostData -or @($required | Where-Object {
+                -not $hostData.PSObject.Properties[$_] -or [string]::IsNullOrWhiteSpace([string]$hostData.$_)
+            }).Count) { throw 'Новый host.json неполный. Старый файл не изменён.' }
+            Write-Host '  Черновик host.json. Проверьте показанные пути:' -ForegroundColor Green
+            Write-Host ('    Backend: ' + $hostData.server) -ForegroundColor DarkGray
+            Write-Host ('    Shard 1: ' + $hostData.shard1) -ForegroundColor DarkGray
+            Write-Host ('    Shard 2: ' + $hostData.shard2) -ForegroundColor DarkGray
+            Write-Host ('    CUDA vendor: ' + $hostData.vendor) -ForegroundColor DarkGray
+            if (-not (Read-YesNo -Prompt 'Пути соответствуют вашей установленной LM Studio и модели?' -Default $true)) {
+                Write-Host 'Остановлено. Старый host.json не изменён.' -ForegroundColor Yellow
+                return
+            }
+            if ($null -ne $originalHost) {
+                if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($hostPath)) -cne [Convert]::ToBase64String($originalHost)) {
+                    throw 'host.json изменился во время работы мастера; перезапись отменена.'
+                }
+                $backup = $hostPath + '.backup-' + [Guid]::NewGuid().ToString('N')
+                [IO.File]::Replace($candidateHost, $hostPath, $backup)
+                Write-Host ('  Старый host.json сохранён: ' + $backup) -ForegroundColor Yellow
+            } else { [IO.File]::Move($candidateHost, $hostPath) }
+        } finally { [IO.File]::Delete($candidateHost) }
     }
 
     $hostProjectRoot = [string]$hostData.v2_root
@@ -1379,8 +1396,10 @@ function Invoke-V3LabMenu {
             $runName = Read-RequiredText -Prompt 'Имя запуска' -Default ('menu-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
             $timeout = Read-RequiredText -Prompt 'Таймаут одного запроса, секунд' -Default '3600' -Candidates @('1800','3600','5400')
             $cliArgs += @($plan,'--host',$hostConfigPath,'--run-name',$runName,'--timeout',$timeout)
-            if (Read-YesNo -Prompt 'Возобновить существующий запуск?' -Default $false) { $cliArgs += '--resume' }
-            if (Read-YesNo -Prompt 'Повторить FAILED cases? Только после разбора причин.' -Default $false) { $cliArgs += '--retry-failed' }
+            if (Read-YesNo -Prompt 'Возобновить существующий запуск?' -Default $false) {
+                $cliArgs += '--resume'
+                if (Read-YesNo -Prompt 'Повторить FAILED cases? Только после разбора причин.' -Default $false) { $cliArgs += '--retry-failed' }
+            }
             if (Read-YesNo -Prompt 'Выполнить LIVE inference? По умолчанию только DRY RUN.' -Default $false) {
                 $snapshot = Get-ProcessSnapshot
                 if (-not $snapshot.ProcessScanAvailable -or $snapshot.AnyServer -or $snapshot.Exclusive.Count -gt 0) {
@@ -1415,6 +1434,7 @@ function Invoke-V3LabMenu {
     }
     $live = $cliArgs -contains '--execute'
     if (-not (Read-YesNo -Prompt 'Выполнить эту команду?' -Default (-not $live))) { return }
+    if ($live -and -not (Test-EntryAllowedImmediatelyBeforeLaunch -Entry @{Risk='LiveV3'})) { return }
     if ($command -eq 'final-run' -and $live) {
         $python = Get-PythonCommand
         $all = @($python.Prefix) + @($scriptPath) + @($cliArgs)
@@ -1546,12 +1566,19 @@ function Invoke-OpenCodeSyncMenu {
     }
     if (-not $command) { Write-Host 'Неизвестное действие.' -ForegroundColor Yellow; return }
     $commandArguments = @($command.Args)
-    if ($command.Id -in @('sync','check')) { $commandArguments += @(Get-OpenCodeSyncEndpointArguments) }
+    $endpointArgs = @(Get-OpenCodeSyncEndpointArguments)
+    if ($command.Id -in @('sync','check')) { $commandArguments += $endpointArgs }
+    else { $commandArguments += @('--expected-port', $endpointArgs[3]) }
     Write-Host ''
     Write-Host ('  Каталог: ' + $script:Root) -ForegroundColor DarkGray
     Write-Host ('  ' + (Format-PythonCommand -Path $command.File -Arguments $commandArguments)) -ForegroundColor DarkGray
     $defaultYes = ($command.Id -notin @('sync','verify-chat'))
     if (-not (Read-YesNo -Prompt $command.Confirm -Default $defaultYes)) { Write-Host 'Отменено.' -ForegroundColor Yellow; return }
+    # Проверяем ещё раз после подтверждения: сохранённый provider может
+    # указывать на старый, теперь занятый другим приложением порт.
+    if ((@(Get-OpenCodeSyncEndpointArguments) -join [char]0) -cne ($endpointArgs -join [char]0)) {
+        throw 'Endpoint или режим авторизации изменился после подтверждения. Откройте OpenCode Sync заново.'
+    }
     if ($command.Id -eq 'verify-chat') {
         $blocked = Test-EntryBlocked -Entry ([pscustomobject]@{Risk='Inference'}) -Snapshot (Get-ProcessSnapshot)
         if ($blocked) { Write-Host ('  ЗАБЛОКИРОВАНО: ' + $blocked) -ForegroundColor Yellow; return }
@@ -1806,6 +1833,17 @@ function Invoke-HFDownloadMenu {
         return
     }
 
+    if ($selected.Id -eq 'download-current' -and $status.PSObject.Properties['model'] -and $status.model.PSObject.Properties['publication_pending']) {
+        $pending = $status.model.publication_pending
+        if ($pending -eq 'fetching') { throw 'Есть прерванная загрузка GGUF. Проверьте, что процесс HF завершён; автоматическая замена не запущена.' }
+        if ($pending -eq 'publication') {
+            if (-not (Read-YesNo -Prompt 'Закончить восстановление предыдущей публикации GGUF без сети?' -Default $false)) { return }
+            if ((Invoke-PythonScript -Path $scriptPath -Arguments @('recover-current')) -ne 0) { throw 'Не удалось восстановить публикацию GGUF.' }
+            [void](Read-MenuLine -Prompt 'Нажмите Enter и заново откройте пункт загрузки для свежего плана')
+            return
+        }
+    }
+
     if ($status.project_venv.state -eq 'repair_pending') { throw 'Сначала завершите восстановление HF через R в главном меню.' }
     if ($status.project_venv.state -in @('invalid_directory','unsafe_symlink','invalid_runtime')) {
         throw ('Каталог .venv\hf не прошёл проверку безопасности: ' + $status.project_venv.state + '. Автоматическое удаление запрещено; используйте диагностику.')
@@ -1832,7 +1870,10 @@ function Invoke-HFDownloadMenu {
         if ($verifiedResult.ExitCode -notin @(0,3)) { throw ('Проверка SHA-256 не завершилась. Лог: ' + $verifiedResult.LogPath) }
         $status = ((@($verifiedResult.Output) | Out-String).Trim() | ConvertFrom-Json)
         if ($status.model.state -eq 'config_error') { throw $status.model.error }
-        $hfArgs += @('--planned-target', [string]$status.model.target)
+        if ([string]$status.model.plan_fingerprint -cnotmatch '^[a-f0-9]{64}$') {
+            throw 'Не удалось зафиксировать проверенный план загрузки; начните заново.'
+        }
+        $hfArgs += @('--planned-target', [string]$status.model.target, '--planned-fingerprint', [string]$status.model.plan_fingerprint)
         Write-Host ('  Целевой каталог: ' + $status.model.target) -ForegroundColor DarkGray
         $plannedFiles = @($status.model.files | Where-Object { -not $_.valid })
         if ($plannedFiles.Count -eq 0) {

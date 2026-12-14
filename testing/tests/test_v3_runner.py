@@ -114,6 +114,18 @@ class RunnerTest(unittest.TestCase):
         from lab import bundle_run
         with contextlib.redirect_stdout(io.StringIO()): bundle_run(d,self.d/'results.zip')
         with zipfile.ZipFile(self.d/'results.zip') as z: self.assertIsNone(z.testzip()); self.assertIn('run/state.json',z.namelist())
+        state_bytes=(d/'state.json').read_bytes()
+        last_result=attempts(d,p['cases'][-1])[-1]/'result.json'
+        archived=last_result.with_suffix('.hold')
+        last_result.rename(archived)
+        try:
+            with patch('v3_runner.execute_case') as execute:
+                with self.assertRaisesRegex(ValueError,'completed result missing'):
+                    self.run_quiet(p,d,resume=True,retry_failed=True)
+                execute.assert_not_called()
+            self.assertEqual((d/'state.json').read_bytes(),state_bytes)
+        finally:
+            archived.rename(last_result)
         # Alter a raw artifact: no silent reuse.
         f=attempts(d,p['cases'][0])[0]/'warm-0'/'request.json'; f.write_text('{}')
         with self.assertRaises(ValueError):read_run(d)

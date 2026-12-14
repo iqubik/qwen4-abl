@@ -29,13 +29,21 @@ from transfer_common import (
 )
 
 
+# Применимый патч не должен зависеть от цвета и префиксов Git пользователя.
+PATCH_FORMAT = ["--no-color", "--no-textconv", "--no-ext-diff",
+                "--src-prefix=a/", "--dst-prefix=b/"]
+
+
 class DiffCaptureError(RuntimeError):
     pass
 
 
 def run_git(root: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "-c", "core.quotepath=false", *args]
-    result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    env = {k: v for k, v in os.environ.items() if k.upper() not in {
+        'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'
+    }}
+    result = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if check and result.returncode != 0:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise DiffCaptureError(f"Git command failed ({result.returncode}): {' '.join(command)}\n{detail}")
@@ -150,7 +158,7 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
     status_raw = run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).stdout
     rows = parse_status_z(status_raw)
     paths = tracked_review_paths(root, head)
-    patch_args = ["diff", "--binary", "--full-index", "--find-renames", "--no-ext-diff", "--no-textconv", head]
+    patch_args = ["diff", *PATCH_FORMAT, "--binary", "--full-index", "--find-renames", head]
     tracked = review_git_diff(root, patch_args, paths)
     patch_parts = [tracked]
     tracked_patch_digest = hashlib.sha256(tracked).hexdigest()
@@ -180,7 +188,7 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
         untracked_paths.append(relative)
         untracked_digests[relative] = sha256_file(path)
         result = run_git(root, [
-            "diff", "--no-index", "--binary", "--full-index", "--no-ext-diff", "--", "/dev/null", relative
+            "diff", "--no-index", *PATCH_FORMAT, "--binary", "--full-index", "--", "/dev/null", relative
         ], check=False)
         if result.returncode not in (0, 1):
             detail = result.stderr.decode("utf-8", errors="replace").strip()
@@ -190,19 +198,19 @@ def capture_diff(root: Path, output: Path, *, max_untracked_mib: int = 8) -> dic
             patch_parts.append(result.stdout)
 
     patch = b"".join(patch_parts)
-    stat_text = review_git_diff(root, ["diff", "--stat", "--find-renames", head], paths).decode("utf-8", errors="replace")
+    stat_text = review_git_diff(root, ["diff", *PATCH_FORMAT, "--stat", "--find-renames", head], paths).decode("utf-8", errors="replace")
     if untracked_paths:
         stat_text += "\nUntracked files:\n" + "\n".join(
             f"  {p} ({(root / Path(*PurePosixPath(p).parts)).stat().st_size} bytes)" for p in untracked_paths
         ) + "\n"
     check_text = review_git_diff(root, [
         "-c", "core.whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol",
-        "diff", "--check", head,
+        "diff", *PATCH_FORMAT, "--check", head,
     ], paths, check=False).decode("utf-8", errors="replace")
     if not check_text:
         check_text = "git diff --check: no change.\n"
     for relative in untracked_paths:
-        untracked_check = run_git(root, ["diff", "--no-index", "--check", "--", "/dev/null", relative], check=False)
+        untracked_check = run_git(root, ["diff", "--no-index", *PATCH_FORMAT, "--check", "--", "/dev/null", relative], check=False)
         details = untracked_check.stdout.decode("utf-8", errors="replace") + untracked_check.stderr.decode("utf-8", errors="replace")
         if details.strip():
             check_text += f"\n# Untracked: {relative}\n" + details

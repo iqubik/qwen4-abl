@@ -120,8 +120,9 @@ def _candidate_profiles(capabilities: dict) -> list[tuple[str, Profile]]:
 
     for threads in (4, 8, 12):
         out.append((f"threads-{threads}", base.change(threads=threads)))
-    for threads_batch in (6, 12):
-        out.append((f"threads-batch-{threads_batch}", base.change(threads_batch=threads_batch)))
+    if capabilities['flags'].get('--threads-batch') is True:
+        for threads_batch in (6, 12):
+            out.append((f"threads-batch-{threads_batch}", base.change(threads_batch=threads_batch)))
     return out
 
 

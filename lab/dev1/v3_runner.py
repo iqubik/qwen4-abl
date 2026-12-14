@@ -5,7 +5,7 @@ import contextlib, dataclasses, json, os, re, time, traceback
 from pathlib import Path, PurePosixPath
 from v3_core import *
 from v3_host import *
-from v3_workloads import Workloads
+from v3_workloads import Workloads, validate_frozen_identity
 
 TERMINAL={'PASS','QUALITY_FAIL','SKIPPED_UNSUPPORTED','SKIPPED_UNSAFE_MEMORY'}
 
@@ -105,11 +105,36 @@ def read_run(run_dir,*,verify_artifacts=True):
                 corpus_workload='warm' if c['workload']=='final-warm' else c['workload']
                 corpus=read_json(d/'corpora'/f'{corpus_workload}-{c["seed"]}-{c["target"]}.json')
                 if corpus.get('corpus_sha256')!=digest({k:v for k,v in corpus.items() if k!='corpus_sha256'}) or corpus['corpus_sha256']!=payload['corpus_sha256']: raise ValueError('frozen corpus integrity mismatch')
+                validate_frozen_identity(corpus,corpus_workload,c['seed'],c['target'])
                 first={'warm':'warm-0','final-warm':'warm-0','quality':'near-capacity','tools':'tool-0'}[c['workload']]
                 request=read_json(a[-1]/first/'request.json')
                 if request['messages']!=corpus['messages'] or request.get('tools')!=corpus.get('tools'): raise ValueError('saved request does not match frozen corpus')
             results.append(r)
     return p,meta,prov,results
+
+
+def verify_resume_checkpoint(plan, state, results):
+    # Потеря подтверждённой попытки не равна пропуску до первого запуска.
+    if not isinstance(state,dict) or state.get('status') not in ('RUNNING','STOPPED','FINISHED'):
+        raise ValueError('resume refused: invalid or missing checkpoint')
+    expected={c['id'] for c in plan['cases']}
+    current={r['case']['id']:r['status'] for r in results}
+    recorded=state.get('completed')
+    if not isinstance(recorded,list):
+        raise ValueError('resume refused: invalid completed list')
+    seen=set()
+    for entry in recorded:
+        if not isinstance(entry,dict) or not isinstance(entry.get('id'),str) or entry['id'] not in expected or entry['id'] in seen:
+            raise ValueError('resume refused: invalid completed case in checkpoint')
+        cid=entry['id']
+        seen.add(cid)
+        status=entry.get('status')
+        if not isinstance(status,str) or status not in TERMINAL|{'FAILED'}:
+            raise ValueError('resume refused: invalid checkpoint result status')
+        if status in TERMINAL and current.get(cid)!=status:
+            raise ValueError(f'resume refused: completed result missing or changed: {cid}')
+    if state['status']=='FINISHED' and (set(current)!=expected or any(v not in TERMINAL for v in current.values())):
+        raise ValueError('resume refused: finished run has incomplete evidence')
 
 
 def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow_non_windows=False):
@@ -134,8 +159,9 @@ def run_plan(p,host,run_dir,*,resume=False,retry_failed=False,timeout=3600,allow
         host.assert_exclusive()
         if run_dir.exists():
             if not resume: raise FileExistsError('run already exists; use --resume after inspecting state')
-            oldp,meta,oldprov,_=read_run(run_dir,verify_artifacts=True)
+            oldp,meta,oldprov,prior_results=read_run(run_dir,verify_artifacts=True)
             if oldp!=p or oldprov!=prov: raise ValueError('resume refused: plan/backend/model/code/driver provenance changed')
+            verify_resume_checkpoint(p,read_json(run_dir/'state.json'),prior_results)
         else:
             if resume: raise FileNotFoundError('run to resume does not exist')
             run_dir.mkdir(parents=True,exist_ok=False)

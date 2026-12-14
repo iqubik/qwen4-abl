@@ -67,11 +67,27 @@ def verify_frozen(corpus,client,offset):
     return tok
 
 
+def validate_frozen_identity(corpus, workload, seed, target):
+    """Файл с верным SHA ещё может принадлежать иному заданию ABBA."""
+    manifest=corpus.get('manifest')
+    if not isinstance(manifest,dict) or manifest.get('seed')!=seed or corpus.get('target')!=target:
+        raise ProtocolError('frozen corpus seed or context target mismatch')
+    count=corpus.get('expected_prompt_tokens')
+    if type(count) is not int or abs(count-target)>128 or manifest.get('records')!=corpus.get('records'):
+        raise ProtocolError('frozen corpus calibration does not match the case')
+    if (workload=='tools' and (not corpus.get('tools') or not manifest.get('fixture_version'))
+        or workload=='warm' and (corpus.get('tools') or not manifest.get('first_keys'))
+        or workload=='quality' and (corpus.get('tools') or manifest.get('first_keys') or not manifest.get('expected'))
+        or workload not in ('tools','warm','quality')):
+        raise ProtocolError('frozen corpus workload mismatch')
+
+
 def frozen_corpus(folder, workload, seed, target, client, offset):
     path=Path(folder)/f'{workload}-{seed}-{target}.json'
     if path.exists():
         obj=read_json(path)
         if obj.get('corpus_sha256')!=digest({k:v for k,v in obj.items() if k!='corpus_sha256'}): raise ProtocolError('frozen corpus integrity mismatch')
+        validate_frozen_identity(obj,workload,seed,target)
         verify_frozen(obj,client,offset); return obj
     make={'tools':tool_builder,'quality':quality_builder,'warm':warm_builder}[workload](seed)
     obj=calibrate(make,client.tokenize,target,offset)

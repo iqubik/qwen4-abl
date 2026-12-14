@@ -60,6 +60,29 @@ def bundle_run(run_dir,out):
     print(out); return out
 
 
+def load_project_host(path):
+    host=Host(**read_json(path))
+    configured=Path(host.v2_root)
+    # Иначе runner создаёт lock в старом checkout и не защищает рабочий сервер.
+    if not configured.is_absolute() or configured.resolve()!=PROJECT_ROOT:
+        raise ValueError('host.json belongs to another checkout; regenerate it with make-host')
+    return host
+
+
+def report_paths(run_dir, output):
+    # Отчёт не должен менять инвентарь файлов ни одной попытки прогона.
+    markdown_path=output.with_suffix('.md')
+    run_root=run_dir.resolve()
+    for path in (output,markdown_path):
+        resolved=path.resolve()
+        if resolved.is_relative_to(run_root):
+            child=resolved.relative_to(run_root).parts
+            if len(child)!=1:
+                raise ValueError('report output must be outside immutable run subdirectories')
+        if path.exists() or path.is_symlink(): raise ValueError('report output already exists')
+    if output.suffix.lower()!='.json': raise ValueError('choose .json output and matching .md path')
+    return markdown_path
+
 def cli(argv=None):
     p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='cmd',required=True)
     h=sub.add_parser('make-host',help='write local path template; no backend/network access'); h.add_argument('--out',type=Path,default=ROOT/'host.json')
@@ -101,7 +124,7 @@ def cli(argv=None):
         save(a.out,validate_stage(candidate))
     elif a.cmd=='plan-mtp': save(a.out,mtp_plan(profile_arg(a.profile)))
     elif a.cmd=='v4-probe':
-        host=Host(**read_json(a.host)); obj=probe_capabilities(host); save(a.out,obj)
+        host=load_project_host(a.host); obj=probe_capabilities(host); save(a.out,obj)
         print('Backend capabilities inspected; no inference was started.')
     elif a.cmd=='v4-plan':
         obj=build_screen_plan(read_json(a.capabilities),a.budget); save(a.out,obj)
@@ -116,8 +139,7 @@ def cli(argv=None):
         plan_obj,_,provenance,results=read_run(a.run_dir)
         if plan_obj.get('stage') not in ('v4-screen','v4-combination-screen'): raise ValueError('v4-report requires a v4-screen or v4-combination-screen run')
         obj=build_screen_report(plan_obj,results,run_provenance_sha256=provenance['provenance_sha256'])
-        md=a.out.with_suffix('.md')
-        if a.out.exists() or md.exists() or a.out.suffix.lower()!='.json': raise ValueError('choose unused .json output and matching .md path')
+        md=report_paths(a.run_dir,a.out)
         save(a.out,obj)
         md.write_text(v4_report_markdown(obj),encoding='utf-8')
         print(md.resolve())
@@ -137,7 +159,7 @@ def cli(argv=None):
             for c in obj['cases']: print(c['id'],c['profile'],flush=True)
             print('Then one matched long-tool pair only if a candidate passes; run directory:',folder,flush=True)
             if not a.execute: print_console('DRY RUN ONLY. No backend or API started.'); return 0
-            host=Host(**read_json(a.host)) if a.host else Host.default()
+            host=load_project_host(a.host) if a.host else Host.default()
             result=run_final(obj,host,folder,resume=a.resume,retry_failed=a.retry_failed,timeout=a.timeout)
             print_console('Decision:',result['status'],'report:',folder/'final-report.md',flush=True)
             out=ROOT/'exports'/(a.run_name+'.zip')
@@ -153,7 +175,7 @@ def cli(argv=None):
         obj=validate_plan(read_json(a.plan))
         if not a.execute:
             print_console('DRY RUN ONLY. No host configuration read, no model/API/process started.'); print_console('Cases:',len(obj['cases']),'stage:',obj['stage']); return 0
-        host=Host(**read_json(a.host)); name=a.run_name or f'{obj["stage"]}-{obj["plan_sha256"][:12]}'
+        host=load_project_host(a.host); name=a.run_name or f'{obj["stage"]}-{obj["plan_sha256"][:12]}'
         if not valid_id(name): raise ValueError('invalid run name')
         folder=ROOT/'runs'/name; print_console('Run directory:',folder,flush=True)
         state=run_plan(obj,host,folder,resume=a.resume,retry_failed=a.retry_failed,timeout=a.timeout)
@@ -162,8 +184,7 @@ def cli(argv=None):
         state=read_json(a.run_dir/'state.json'); state['runner_pid_alive']=pid_alive(state.get('pid')); print(json.dumps(state,ensure_ascii=False,indent=2))
     elif a.cmd=='bundle': bundle_run(a.run_dir,a.out)
     elif a.cmd=='report':
-        md=a.out.with_suffix('.md')
-        if md.exists() or a.out.exists() or a.out.suffix.lower()!='.json': raise ValueError('choose unused .json output and matching .md path')
+        md=report_paths(a.run_dir,a.out)
         obj,_,prov,results=read_run(a.run_dir); is_v4=obj.get('stage') in ('v4-screen','v4-combination-screen')
         r=build_screen_report(obj,results,run_provenance_sha256=prov['provenance_sha256']) if is_v4 else report(obj,results); save(a.out,r)
         md.write_text(v4_report_markdown(r) if is_v4 else markdown(r),encoding='utf-8'); print(md.resolve())

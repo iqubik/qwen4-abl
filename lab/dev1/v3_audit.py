@@ -121,9 +121,11 @@ def replay_case(stage,r):
 def audit_final(folder,historical=None):
     folder=Path(folder).resolve(); original=read_json(folder/'final-report.json'); plan=validate_plan(read_json(folder/'final-plan.json'))
     p,_,a,x=read_run(folder/'screen'); require(p==plan,'screen plan')
+    require({r['case']['id'] for r in x}=={c['id'] for c in p['cases']},'incomplete screen evidence')
     screen=final_screen_report(p,x); y=None; same=False; replays=[replay_case(folder/'screen',r) for r in x]
     if screen['next_candidate']:
         cp,_,b,y=read_run(folder/'confirm'); require(cp==confirm_plan(p,screen),'confirmation plan')
+        require({r['case']['id'] for r in y}=={c['id'] for c in cp['cases']},'incomplete confirmation evidence')
         same=a['provenance_sha256']==b['provenance_sha256']; replays.extend(replay_case(folder/'confirm',r) for r in y)
     decision=final_decision(screen,y,provenance_equal=same)
     for key in ('status','gate_passed','selected_role','recommended_profile'):
@@ -142,7 +144,10 @@ def audit_final(folder,historical=None):
         for k in ('repair_passed','final_answer_format','final_answer_semantic_exact'): c[k]=q.get(k)
     for row in decision['screen']['rows']:
         if not row['eligible'] and row.get('warm_details'):
-            q=byid[row['role']+'-near-warm']['quality']
+            replay=byid[row['role']+'-near-warm']
+            q=replay['quality']
+            # Пропуск сохраняет причину, а не превращается в результаты инференса.
+            if not replay['replayed'] or not isinstance(q,list): continue
             row['warm_details']['quality_turns']=[{'strict_passed':x['passed'],'strict_correct':x['correct'],'total':x['total'],'diagnostic':x['diagnostic'],'finish_reason':x['finish_reason']} for x in q]
     # Strip full trace from report to keep output small, but preserve quality detail.
     for r in replays:

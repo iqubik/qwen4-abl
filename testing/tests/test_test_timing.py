@@ -26,6 +26,22 @@ ROOT = Path(__file__).resolve().parents[2]
 class TimingInstrumentationTests(unittest.TestCase):
     TEST_CATEGORY = "unit"
 
+    def test_subtest_skip_and_cleanup_cannot_hide_a_failure(self):
+        class Fixture(unittest.TestCase):
+            TEST_CATEGORY = "unit"
+            def test_reports_subtest_skip(self):
+                with self.subTest(case="unsupported"):
+                    self.skipTest("fixture")
+            def test_preserves_failure(self):
+                self.addCleanup(self.skipTest, "cleanup")
+                self.fail("main failure")
+        result = TimedTextTestRunner(stream=io.StringIO()).run(unittest.defaultTestLoader.loadTestsFromTestCase(Fixture))
+        self.assertFalse(result.wasSuccessful())
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(len(result.errors), 0)
+        by_name = {r["test"].rsplit(".", 1)[-1]: r["status"] for r in result.records}
+        self.assertEqual(by_name, {"test_reports_subtest_skip": "SKIP", "test_preserves_failure": "FAIL"})
+
     def test_class_fixture_errors_are_reported_but_not_counted_as_executed_tests(self):
         class FixtureFails(unittest.TestCase):
             PARALLEL_TESTS = True

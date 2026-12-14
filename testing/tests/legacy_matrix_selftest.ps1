@@ -5,7 +5,7 @@ $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root 'testing\acceptance\matrix\run-qwen4-matrix.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors) { throw ($errors -join '; ') }
-foreach ($name in @('Measure-MatrixReply','Confirm-MatrixLaunchProfile','Get-QwenSlotBusy','Test-MatrixNeedles','Test-MatrixFallbackAllowed','Open-MatrixReservation','Get-MatrixQualityGateStatus')) {
+foreach ($name in @('Measure-MatrixReply','Confirm-MatrixLaunchProfile','Get-QwenSlotBusy','Test-MatrixNeedles','Test-MatrixFallbackAllowed','Open-MatrixReservation','Get-MatrixQualityGateStatus','Test-MatrixMemorySample')) {
     $def = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $def) { throw "Missing $name" }
     . ([scriptblock]::Create($def.Extent.Text))
@@ -26,10 +26,14 @@ $reply = [pscustomobject]@{
     usage=[pscustomobject]@{prompt_tokens=109421;completion_tokens=192}
     timings=[pscustomobject]@{prompt_ms=800000;predicted_ms=12000;prompt_per_second=136.776;predicted_per_second=16;cache_n=0;predicted_n=192}
 }
-if ((Measure-MatrixReply $reply 'local' 192 $true).Decode -ne 16) { throw 'request timing was not used' }
+$strict = & { Set-StrictMode -Version Latest; Measure-MatrixReply $reply 'local' 192 $true }
+if ($strict.Decode -ne 16) { throw 'request timing was not used' }
 Assert-Throws { Measure-MatrixReply ([pscustomobject]@{model='local'}) 'local' 192 $true } 'single completed'
 Assert-Throws { Measure-MatrixReply $reply 'other' 192 $true } 'single completed'
 Assert-Throws { Measure-MatrixReply $reply 'local' 256 $true } 'budget'
+$reply.usage.prompt_tokens=135000
+Assert-Throws { Measure-MatrixReply $reply 'local' 192 $true } 'budget'
+$reply.usage.prompt_tokens=109421
 $reply.timings.predicted_per_second=[double]::NaN
 Assert-Throws { Measure-MatrixReply $reply 'local' 192 $true } 'request-scoped timing'
 $reply.timings.predicted_per_second=16
@@ -66,7 +70,7 @@ $final = $ast.Find({ param($n)
 if (-not $final) { throw 'Missing real final launch branch' }
 $runDir = Join-Path $root ('tmp\tests\matrix-' + [guid]::NewGuid().ToString('N'))
 function Write-MatrixLog {}
-function Add-CaseTelemetry {}
+function Add-CaseTelemetry { [pscustomobject]@{FreeRAM_GB=4;GPU_Free_MiB=700} }
 function Start-QwenMatrixProfile($Case) {
     $script:starts++
     if ($script:starts -eq 1) {

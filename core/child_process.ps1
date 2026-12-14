@@ -28,7 +28,8 @@ function Invoke-LoggedNativeCommand {
         [string[]]$Arguments = @(),
         [Parameter(Mandatory)][string]$LogPath,
         [string]$CommandLabel = '',
-        [scriptblock]$DisplayLine
+        [scriptblock]$DisplayLine,
+        [switch]$Capture
     )
 
     $parent = Split-Path -Parent $LogPath
@@ -57,21 +58,27 @@ function Invoke-LoggedNativeCommand {
         $writer = New-Object System.IO.StreamWriter($LogPath, $true, $utf8)
         $writer.AutoFlush = $true
 
+        $capturedOut = [System.Collections.Generic.List[string]]::new()
+        $capturedErr = [System.Collections.Generic.List[string]]::new()
         $stdoutTask = $process.StandardOutput.ReadLineAsync()
         $stderrTask = $process.StandardError.ReadLineAsync()
         $stdoutDone = $false
         $stderrDone = $false
         $nextHeartbeat = (Get-Date).AddSeconds(15)
-        $processExitDrainDeadline = $null
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $exitedAt = $null
+        $lastDrainProgress = 0
         while (-not ($process.HasExited -and $stdoutDone -and $stderrDone)) {
             if (-not $stdoutDone -and $stdoutTask.IsCompleted) {
                 $line = $stdoutTask.GetAwaiter().GetResult()
                 if ($null -eq $line) { $stdoutDone = $true }
                 else {
                     $writer.WriteLine($line)
-                    if ($DisplayLine) { & $DisplayLine $line | Out-Null }
+                    if ($Capture) { $capturedOut.Add($line) }
+                    elseif ($DisplayLine) { & $DisplayLine $line | Out-Null }
                     else { [Console]::WriteLine($line) }
                     $stdoutTask = $process.StandardOutput.ReadLineAsync()
+                    $lastDrainProgress = $clock.ElapsedMilliseconds
                 }
             }
             if (-not $stderrDone -and $stderrTask.IsCompleted) {
@@ -79,9 +86,11 @@ function Invoke-LoggedNativeCommand {
                 if ($null -eq $line) { $stderrDone = $true }
                 else {
                     $writer.WriteLine($line)
-                    if ($DisplayLine) { & $DisplayLine $line | Out-Null }
+                    if ($Capture) { $capturedErr.Add($line) }
+                    elseif ($DisplayLine) { & $DisplayLine $line | Out-Null }
                     else { [Console]::WriteLine($line) }
                     $stderrTask = $process.StandardError.ReadLineAsync()
+                    $lastDrainProgress = $clock.ElapsedMilliseconds
                 }
             }
             $pendingTasks = @()
@@ -92,15 +101,21 @@ function Invoke-LoggedNativeCommand {
             } elseif (-not $process.HasExited) {
                 $null = $process.WaitForExit(1000)
             }
-            if ($process.HasExited) {
-                if ($null -eq $processExitDrainDeadline) {
-                    $processExitDrainDeadline = (Get-Date).AddSeconds(2)
-                } elseif ((Get-Date) -ge $processExitDrainDeadline) {
-                    $writer.WriteLine('INFO: Child exited; a detached descendant retained redirected output, so draining ended after 2 seconds.')
+            if ($process.HasExited -and (-not $stdoutDone -or -not $stderrDone)) {
+                $now = $clock.ElapsedMilliseconds
+                if ($null -eq $exitedAt) { $exitedAt = $now }
+                # Выход процесса и EOF каналов не одно и то же: сначала
+                # дописываем хвост, а затем ограничиваем зависший или бесконечный канал.
+                if ($now - [Math]::Max($exitedAt, $lastDrainProgress) -ge 2000) {
+                    $writer.WriteLine('INFO: Child exited; a detached descendant retained redirected output or the pipe did not close. No output progress for 2 seconds.')
+                    break
+                }
+                if ($now - $exitedAt -ge 120000) {
+                    $writer.WriteLine('WARNING: Child exited; redirected output reached the 120 second drain limit and may be incomplete.')
                     break
                 }
             }
-            if ((Get-Date) -ge $nextHeartbeat) {
+            if (-not $process.HasExited -and (Get-Date) -ge $nextHeartbeat) {
                 Write-Host ("Дочерний процесс ещё работает (PID {0}); ожидание его завершения..." -f $process.Id) -ForegroundColor DarkGray
                 $nextHeartbeat = (Get-Date).AddSeconds(15)
             }
@@ -108,6 +123,10 @@ function Invoke-LoggedNativeCommand {
         $process.WaitForExit()
         $exitCode = [int]$process.ExitCode
         $writer.WriteLine("EXIT_CODE: $exitCode")
+        if ($Capture) {
+            if (-not ($stdoutDone -and $stderrDone)) { throw 'Child capture is incomplete. See the combined log.' }
+            return [pscustomobject]@{ ExitCode=$exitCode; StdOut=$capturedOut.ToArray(); StdErr=$capturedErr.ToArray() }
+        }
         return $exitCode
     } finally {
         if ($writer) { $writer.Dispose() }

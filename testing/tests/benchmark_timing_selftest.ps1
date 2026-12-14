@@ -226,7 +226,7 @@ try {
     . (Join-Path $root 'core\backend_preflight.ps1')
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'optimization\benchmark-qwen4.ps1'),[ref]$null,[ref]$null)
     foreach ($fn in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $n.Name -in @('Start-QwenForContext','Quote-QwenArgument','Get-QwenPowerShellExe','Save-QwenRunMetadata')},$false)) {
+        $n.Name -in @('Start-QwenForContext','Quote-QwenArgument','Get-QwenPowerShellExe','Save-QwenRunMetadata','Get-QwenBenchmarkMeasurement')},$false)) {
         . ([scriptblock]::Create($fn.Extent.Text))
     }
     $runDir = $testRoot
@@ -262,6 +262,18 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         Assert-Equal $result.SlotContext 4096 'launcher returned before descendant exit'
     } finally { $descendant.Kill(); $descendant.WaitForExit(5000) | Out-Null; $descendant.Dispose() }
 
+    & {
+        Set-StrictMode -Version Latest
+        $good = '{"model":"fixture","usage":{"prompt_tokens":70,"completion_tokens":7},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}],"timings":{"prompt_ms":50,"prompt_per_second":1400,"predicted_ms":500,"predicted_per_second":14}}' | ConvertFrom-Json
+        $invalid = '{"model":["fixture"],"usage":{"prompt_tokens":70,"completion_tokens":7},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}],"timings":{"prompt_ms":50,"prompt_per_second":1400,"predicted_ms":500,"predicted_per_second":14}}' | ConvertFrom-Json
+        $typed = Get-QwenBenchmarkMeasurement -Response $invalid -Model 'fixture' -OutputLimit 32 -RequestedContext 4096 -ActualContext 4096
+        if ($null -ne $typed) { throw 'Array model accepted as a scalar.' }
+        $measurement = Get-QwenBenchmarkMeasurement $good 'fixture' 192 4096 4096
+        Assert-Equal $measurement.Decode 14 'valid response without optional tool_calls in StrictMode'
+        $good.usage.prompt_tokens = 1.5
+        Assert-Equal ($null -eq (Get-QwenBenchmarkMeasurement $good 'fixture' 192 4096 4096)) $true 'no fractional token counts'
+    }
+
     # Exercise the actual Matrix loop with two complete, unrelated log pairs.
     & {
         $loop = $ast.Find({param($n) $n -is [Management.Automation.Language.ForEachStatementAst] -and
@@ -273,7 +285,7 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         $PromptUtilization = 0.5
         $TokensPerLine = 100
         $RequestTimeoutSeconds = 1
-        function Start-QwenForContext { [pscustomobject]@{ PID=$PID; SlotContext=4096; ServerLog=$log } }
+        function Start-QwenForContext { [pscustomobject]@{ PID=$PID; SlotContext=4096; ServerLog=$log; Ticket='42:100:18082' } }
         function Add-QwenTelemetry {}
         function Get-QwenPeakTelemetry { @{} }
         function Copy-QwenServerLogs {}
@@ -286,13 +298,15 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
             }
             @{Response=$reply; WallSeconds=1}
         }
-        foreach ($kind in 'missing','partial','wrong-model','missing-choice','complete') {
+        foreach ($kind in 'missing','partial','wrong-model','missing-choice','fractional','tool','complete') {
             [IO.File]::WriteAllText($log,'')
             $abortRemaining = $false
             $script:matrixRow = $null
-            $reply = '{"model":"fixture","usage":{"prompt_tokens":70,"completion_tokens":7},"choices":[{"finish_reason":"stop","message":{"content":"fixture"}}]}' | ConvertFrom-Json
+            $reply = '{"model":"fixture","usage":{"prompt_tokens":70,"completion_tokens":7},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fixture"}}]}' | ConvertFrom-Json
             if ($kind -eq 'wrong-model') { $reply.model = 'other' }
             if ($kind -eq 'missing-choice') { $reply.choices = @() }
+            if ($kind -eq 'fractional') { $reply.usage.prompt_tokens = 1.5 }
+            if ($kind -eq 'tool') { $reply.choices[0].message | Add-Member -NotePropertyName tool_calls -NotePropertyValue @('fixture') }
             if ($kind -ne 'missing') {
                 $values = @{prompt_ms=50;prompt_per_second=1400;predicted_ms=500;predicted_per_second=14}
                 if ($kind -eq 'partial') { $values.Remove('predicted_ms') }
@@ -397,9 +411,29 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
     & {
         Set-StrictMode -Version Latest
         $opt = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'optimization\optimize-qwen4.ps1'),[ref]$null,[ref]$null)
-        $fn = $opt.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-            $n.Name -eq 'Measure-QwenOptimizationReply'}, $false)
-        . ([scriptblock]::Create($fn.Extent.Text))
+        . (Join-Path $root 'core\server_profile.ps1')
+        foreach ($fn in $opt.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $n.Name -in @('Measure-QwenOptimizationReply','Get-QwenOptimizationCandidateProfile')}, $false)) {
+            . ([scriptblock]::Create($fn.Extent.Text))
+        }
+        $requestedProfile = [ordered]@{
+            Alias='fixture'; Port=18082; Context=131072; CacheK='q4_0'; CacheV='q4_0'
+            Batch=1024; UBatch=512; Threads=6; MTP=$false; LoraEnabled=$false
+        }
+        $matchingLine = 'server.exe --alias fixture --port 18082 --ctx-size 131072 --cache-type-k q4_0 --cache-type-v q4_0 --batch-size 1024 --ubatch-size 512 --threads 6'
+        $check = Get-QwenOptimizationCandidateProfile -CommandLine $matchingLine -Requested $requestedProfile
+        Assert-Equal $check.Mismatches.Count 0 'matching resume profile accepted'
+        Assert-Equal $check.Observed.MTP $false 'observation covers disabled MTP'
+        $mismatchingLine = ($matchingLine -replace '--batch-size 1024', '--batch-size 256' -replace '--ubatch-size 512', '--ubatch-size 128' -replace '--threads 6', '--threads 3') + ' --spec-type draft-mtp --spec-draft-n-max 1'
+        $check = Get-QwenOptimizationCandidateProfile -CommandLine $mismatchingLine -Requested $requestedProfile
+        Assert-Equal ($check.Mismatches -join ',') 'Batch,UBatch,Threads,MTP' 'resume compares actual launch knobs'
+        Assert-Equal $check.Observed.Batch 256 'report retains actual batch, not requested'
+        Assert-Equal $check.Observed.MTP $true 'report retains actual MTP, not requested'
+        $lora = Get-QwenOptimizationCandidateProfile -CommandLine ($matchingLine+' --lora "C:\private\adapter.gguf"') -Requested $requestedProfile
+        Assert-Equal $lora.Observed.LoraEnabled $true 'LoRA enabled is a Boolean observation'
+        Assert-Equal (($lora.Observed | ConvertTo-Json -Compress) -match 'private') $false 'no adapter path leaked into observed profile'
+        $missing = Get-QwenOptimizationCandidateProfile -CommandLine ($matchingLine -replace ' --threads 6','') -Requested $requestedProfile
+        Assert-Equal ($null -eq $missing.Observed.Threads) $true 'missing launch numeric value stays unknown'
         $block = $opt.Find({param($n) $n -is [Management.Automation.Language.TryStatementAst] -and
             $n.Extent.Text.Contains('Candidate completed: prompt=') -and $n.Extent.Text.Contains('Sending one 128K optimization request')}, $false)
         $runDir=$testRoot; $script:ResumeCandidate=$false; $CacheTypeK='q4_0'; $CacheTypeV='q4_0'
@@ -409,17 +443,46 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         Set-Content -LiteralPath $foreign -Value @(
             (Get-TestLine 0 42 'prompt eval time' 109421),
             (Get-TestLine 0 42 'eval time' 192)) -Encoding ascii
-        function Start-QwenProfile { [pscustomobject]@{PID=-1; SlotContext=131072; Ticket="1:2:18082"} }
+        $fixtureLine = $matchingLine
+        $metadata=[pscustomobject]@{ObservedProfile=$null; ProfileMismatches=@()}
+        function Start-QwenProfile { [pscustomobject]@{PID=-1; SlotContext=131072; Ticket="1:2:18082"; CommandLine=$fixtureLine} }
         function Copy-QwenServerLogs { $foreign }
         function Write-RunLog {}
         function Add-QwenTelemetry {}
         function Save-QwenJson {}
         function Get-QwenLatestLogPath { $foreign }
         function Invoke-QwenOptimizationRequest { [pscustomobject]@{Response=$reply;WallSeconds=1} }
+        $fixtureLine = $mismatchingLine
+        $script:requestCount = 0
+        function Invoke-QwenOptimizationRequest {
+            $script:requestCount++
+            [pscustomobject]@{Response=$reply;WallSeconds=1}
+        }
+        $runStatus='FAIL'; $script:CandidateLogCopy=$null
+        . ([scriptblock]::Create($block.Extent.Text))
+        Assert-Equal $script:requestCount 0 'profile mismatch never reaches inference'
+        Assert-Equal $metadata.ObservedProfile.Batch 256 'mismatch recorded in metadata'
+        Assert-Equal $runStatus 'FAIL' 'profile mismatch never qualifies as measurement'
+        $script:ResumeCandidate = $true
+        $script:CandidateTicket = $null
+        $initialTicket = '1:2:18082'
+        $config = @{Port=18082}; $paths = [pscustomobject]@{Server='fixture';Shard1='fixture'}
+        function Get-QwenManagedStartTicket { $initialTicket }
+        function Get-QwenProcessById { [pscustomobject]@{CommandLine=$mismatchingLine} }
+        function Test-QwenManagedProcess { $true }
+        function Assert-QwenListenerOwner {}
+        function Test-QwenSlotBusy { $false }
+        function Get-QwenSlotContext { 131072 }
+        . ([scriptblock]::Create($block.Extent.Text))
+        Assert-Equal $script:requestCount 0 'resumed MTP and batch mismatch never reaches inference'
+        Assert-Equal ($null -eq $script:CandidateTicket) $true 'mismatching resumed process cannot be rolled back'
+        Assert-Equal ($metadata.ProfileMismatches -join ',') 'Batch,UBatch,Threads,MTP' 'resume mismatch names retained'
+        $script:ResumeCandidate = $false
+        $fixtureLine = $matchingLine
         foreach ($kind in 'missing','partial','short','wrong-model','zero','tool','complete') {
             $runStatus='FAIL'; $script:ErrorText=''; $script:CandidateLogCopy=$null
             $script:PromptMs=$null; $script:DecodeMs=$null; $script:PrefillTps=$null
-            $reply = '{"model":"fixture","choices":[{"finish_reason":"length","message":{"content":"sample"}}],"usage":{"prompt_tokens":70,"completion_tokens":192},"timings":{"prompt_ms":50,"prompt_per_second":1400,"predicted_ms":500,"predicted_per_second":14}}' | ConvertFrom-Json
+            $reply = '{"model":"fixture","choices":[{"finish_reason":"length","message":{"content":"sample"}}],"usage":{"prompt_tokens":109421,"completion_tokens":192},"timings":{"prompt_ms":50,"prompt_per_second":1400,"predicted_ms":500,"predicted_per_second":14}}' | ConvertFrom-Json
             switch ($kind) {
                 'missing' { $reply.PSObject.Properties.Remove('timings') }
                 'partial' { $reply.timings.PSObject.Properties.Remove('predicted_ms') }
@@ -446,7 +509,7 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         $fn = $startup.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
             $n.Name -eq 'Confirm-QwenStartupSmoke'}, $false)
         . ([scriptblock]::Create($fn.Extent.Text))
-        $good = '{"model":"fixture","choices":[{"finish_reason":"stop","message":{"content":"QWEN4-STARTUP-OK"}}]}' | ConvertFrom-Json
+        $good = '{"model":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"QWEN4-STARTUP-OK"}}]}' | ConvertFrom-Json
         $results = @(Confirm-QwenStartupSmoke -Response $good -ExpectedModel 'fixture' -ElapsedSeconds 6.27 3>&1)
         Assert-Equal @($results | Where-Object { $_ -is [Management.Automation.WarningRecord] }).Count 1 'slow valid reply warns'
         Assert-Equal @($results | Where-Object { $_ -is [string] }).Count 1 'slow valid reply passes readiness'
@@ -455,6 +518,19 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'fixture.pid') -Value $child.I
         try { $null = Confirm-QwenStartupSmoke -Response $good -ExpectedModel 'fixture' -ElapsedSeconds 0.1 }
         catch { $rejected=$true }
         Assert-Equal $rejected $true 'fast invalid reply still fails readiness'
+        foreach ($raw in @(
+            '{"model":[],"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"QWEN4-STARTUP-OK"}}]}',
+            '{"model":"fixture","choices":[{"finish_reason":[],"message":{"role":"assistant","content":"QWEN4-STARTUP-OK"}}]}',
+            '{"model":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":["QWEN4-STARTUP-OK"]}}]}',
+            '{"model":"fixture","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"QWEN4-STARTUP-OK","tool_calls":[null]}}]}',
+            '{"model":"fixture","choices":[{"finish_reason":"stop","message":[{"role":"assistant","content":"QWEN4-STARTUP-OK"}]}]}',
+            '{"model":"fixture","choices":[{"finish_reason":"stop","message":{"role":"user","content":"QWEN4-STARTUP-OK"}}]}'
+        )) {
+            $rejected=$false
+            try { $null = Confirm-QwenStartupSmoke -Response ($raw | ConvertFrom-Json) -ExpectedModel 'fixture' -ElapsedSeconds 0.1 }
+            catch { $rejected=$true }
+            Assert-Equal $rejected $true 'malformed startup reply fails readiness'
+        }
         Write-Host 'Startup smoke readiness checks PASS.'
     }
 

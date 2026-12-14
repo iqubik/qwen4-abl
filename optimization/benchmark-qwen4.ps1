@@ -4,6 +4,7 @@ param(
     [string]$Mode = 'Matrix',
 
     [int[]]$Contexts = @(16384, 32768, 65536, 131072),
+    [string]$ContextsCsv = '',
 
     [ValidateRange(0.50, 0.95)]
     [double]$PromptUtilization = 0.82,
@@ -27,6 +28,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('ContextsCsv')) {
+    if ($Mode -ne 'Matrix' -or $PSBoundParameters.ContainsKey('Contexts') -or $ContextsCsv -notmatch '^\d{1,7}(,\d{1,7})*$') {
+        throw 'ContextsCsv requires Matrix mode and a comma-separated list; do not combine with Contexts.'
+    }
+    $Contexts = [int[]]($ContextsCsv.Split(','))
+}
 . (Join-Path $PSScriptRoot '..\core\common.ps1')
 . (Join-Path $PSScriptRoot '..\core\lifecycle.ps1')
 . (Join-Path $PSScriptRoot '..\core\backend_preflight.ps1')
@@ -199,6 +206,58 @@ function Add-QwenTelemetry {
     return $row
 }
 
+function Get-QwenBenchmarkMeasurement {
+    param($Response, [string]$Model, [int]$OutputLimit, [int]$RequestedContext, [int]$ActualContext)
+    function Get-ResponseField($Object, [string]$Name) {
+        if ($null -eq $Object) { return }
+        $prop = $Object.PSObject.Properties[$Name]
+        if ($prop) { return ,$prop.Value }
+    }
+    # Отсутствие необязательных полей допустимо. Невалидный ответ не должен
+    # ронять StrictMode или выдавать чужой/недостоверный замер за успешный.
+    $returnedModel = Get-ResponseField $Response 'model'
+    if ($returnedModel -isnot [string] -or $returnedModel -cne $Model -or $RequestedContext -ne $ActualContext) { return }
+    $choices = Get-ResponseField $Response 'choices'
+    if ($choices -isnot [array] -or $choices.Count -ne 1 -or $choices[0] -is [array]) { return }
+    $finish = Get-ResponseField $choices[0] 'finish_reason'
+    if ($finish -isnot [string] -or $finish -cnotin @('stop','length')) { return }
+    $message = Get-ResponseField $choices[0] 'message'
+    if ($message -is [array]) { return }
+    $role = Get-ResponseField $message 'role'
+    $content = Get-ResponseField $message 'content'
+    $calls = Get-ResponseField $message 'tool_calls'
+    if ($role -isnot [string] -or $role -cne 'assistant' -or
+            $content -isnot [string] -or [string]::IsNullOrWhiteSpace($content) -or
+            ($null -ne $calls -and ($calls -isnot [array] -or $calls.Count -ne 0))) { return }
+    $usage = Get-ResponseField $Response 'usage'
+    $prompt = Get-ResponseField $usage 'prompt_tokens'
+    $completion = Get-ResponseField $usage 'completion_tokens'
+    if (($prompt -isnot [int] -and $prompt -isnot [long]) -or
+            ($completion -isnot [int] -and $completion -isnot [long]) -or $prompt -le 0 -or
+            $completion -le 0 -or $completion -gt $OutputLimit -or $prompt -gt ($ActualContext - $completion)) { return }
+    $details = Get-ResponseField $usage 'prompt_tokens_details'
+    if ($null -ne $details -and $details.PSObject.Properties['cached_tokens']) {
+        $cached = Get-ResponseField $details 'cached_tokens'
+        if (($cached -isnot [int] -and $cached -isnot [long]) -or $cached -ne 0) { return }
+    }
+    $timings = Get-ResponseField $Response 'timings'
+    foreach ($field in 'prompt_ms','prompt_per_second','predicted_ms','predicted_per_second') {
+        $value = Get-ResponseField $timings $field
+        if (($value -isnot [double] -and $value -isnot [int] -and $value -isnot [long] -and $value -isnot [decimal]) -or
+            -not ([double]$value -gt 0) -or [double]::IsInfinity($value)) { return }
+    }
+    foreach ($counter in @(@{Name='predicted_n'; Value=$completion}, @{Name='cache_n'; Value=0}, @{Name='prompt_n'; Value=$prompt})) {
+        if ($timings.PSObject.Properties[$counter.Name]) {
+            $count = Get-ResponseField $timings $counter.Name
+            if (($count -isnot [int] -and $count -isnot [long]) -or $count -ne $counter.Value) { return }
+        }
+    }
+    return [pscustomobject]@{
+        PromptTokens=$prompt; CompletionTokens=$completion; PromptMs=$timings.prompt_ms; Prefill=$timings.prompt_per_second
+        DecodeMs=$timings.predicted_ms; Decode=$timings.predicted_per_second
+    }
+}
+
 function Add-QwenSummary {
     param($Row)
     $null = $script:SummaryRows.Add($Row)
@@ -355,6 +414,7 @@ function Invoke-QwenBenchmarkRequest {
         temperature = 0
         max_tokens = $MaxTokens
         stream = $false
+        cache_prompt = $false
         chat_template_kwargs = @{
             enable_thinking = $false
             reasoning_effort = 'off'
@@ -372,7 +432,7 @@ function Invoke-QwenBenchmarkRequest {
         }
         try {
             $response = Invoke-RestMethod -Uri $Uri -Method Post -Headers $headers `
-                -ContentType 'application/json' -Body $JsonBody -TimeoutSec $Timeout
+                -ContentType 'application/json' -Body $JsonBody -TimeoutSec $Timeout -MaximumRedirection 0
             [pscustomobject]@{
                 Success = $true
                 ResponseJson = ($response | ConvertTo-Json -Depth 50 -Compress)
@@ -661,10 +721,8 @@ if ($portBusy -and -not $existingManaged) {
     throw "Port $($config.Port) is occupied by a process that is not verified as this Qwen4 package. Refusing to touch it."
 }
 if ($existingManaged -and $TakeOverRunningServer) {
-    $slots = @(Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 10)
-    if ($slots.Count -lt 1 -or @($slots | Where-Object { $_.is_processing -isnot [bool] -or $_.is_processing }).Count -gt 0) {
-        throw 'Cannot prove all server slots idle; takeover refused.'
-    }
+    Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $existingManaged.PID
+    Assert-QwenSlotsIdle -BaseUri $baseUri -ApiKey $apiKey
     Write-RunLog "Explicit takeover accepted for managed PID $($existingManaged.PID). The next start will restart it." 'WARN'
 }
 
@@ -729,37 +787,16 @@ foreach ($contextSize in $validContexts) {
         $responseObject = $requestResult.Response
         $wallSeconds = $requestResult.WallSeconds
 
-        if ($responseObject -and ($responseObject.PSObject.Properties.Name -contains 'usage') -and $responseObject.usage) {
-            $promptTokens = $responseObject.usage.prompt_tokens
-            $completionTokens = $responseObject.usage.completion_tokens
-        }
-        # Slot/task IDs pair log lines, but this response has no matching task ID.
-        # Even one post-request pair can belong to another client.
-        $timings = $null
-        if ($responseObject -and $responseObject.PSObject.Properties['timings']) {
-            $timings = $responseObject.timings
-        }
-        $choices = @($responseObject.choices)
-        $message = if ($choices.Count -eq 1) { $choices[0].message }
-        $verified = ($null -ne $timings -and $responseObject.model -ceq $alias -and
-            $promptTokens -gt 0 -and $completionTokens -gt 0 -and $completionTokens -le $MaxTokens -and
-            $slotContext -eq $contextSize -and ($promptTokens + $completionTokens) -le $slotContext -and
-            $choices.Count -eq 1 -and $choices[0].finish_reason -in @('stop','length') -and
-            -not [string]::IsNullOrWhiteSpace([string]$message.content) -and -not $message.tool_calls)
-        foreach ($field in 'prompt_ms','prompt_per_second','predicted_ms','predicted_per_second') {
-            if (-not $verified -or -not $timings.PSObject.Properties[$field]) { $verified = $false; break }
-            $value = $timings.$field
-            if ($value -isnot [ValueType] -or $value -is [bool] -or
-                -not ([double]$value -gt 0) -or [double]::IsInfinity($value)) {
-                $verified = $false
-                break
-            }
-        }
+        # Тайминги из серверного лога не привязываются к этому запросу.
+        $measurement = Get-QwenBenchmarkMeasurement -Response $responseObject -Model $alias -OutputLimit $MaxTokens -RequestedContext $contextSize -ActualContext $slotContext
+        $verified = $null -ne $measurement
         if ($verified) {
-            $promptMs = $timings.prompt_ms
-            $prefillTps = $timings.prompt_per_second
-            $decodeMs = $timings.predicted_ms
-            $decodeTps = $timings.predicted_per_second
+            $promptTokens = $measurement.PromptTokens
+            $completionTokens = $measurement.CompletionTokens
+            $promptMs = $measurement.PromptMs
+            $prefillTps = $measurement.Prefill
+            $decodeMs = $measurement.DecodeMs
+            $decodeTps = $measurement.Decode
         }
 
         Add-QwenTelemetry -ContextSize $contextSize -Stage 'after-inference' -PromptLines $promptLines | Out-Null

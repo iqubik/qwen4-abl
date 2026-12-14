@@ -34,7 +34,7 @@ def _isolated_test_environment(source: dict[str, str]) -> dict[str, str]:
 
 def _source_snapshot(root: Path, env: dict[str, str]) -> dict:
     """Fingerprint HEAD, staged entries and raw tracked/nonignored worktree bytes."""
-    if not (root / ".git").exists():
+    if not os.path.lexists(root / ".git"):
         return {"status": "NOT_AVAILABLE", "reason": "not a Git checkout"}
 
     def git(*args):
@@ -101,6 +101,13 @@ def _source_verdict(before, after):
     if statuses != {"CAPTURED"}:
         return "UNVERIFIED"
     return "UNCHANGED" if before == after else "CHANGED"
+
+
+def _both_source_snapshots_are_archive(before, after):
+    # Для распакованного ZIP Git не нужен. Если Git был виден хотя бы на одном
+    # конце (или не смог прочитать дерево), успешный прогон не выдаём.
+    missing = {"status": "NOT_AVAILABLE", "reason": "not a Git checkout"}
+    return before == after == missing
 
 
 _SGR = re.compile(r"\x1b\[[0-9;:]*m")
@@ -202,8 +209,8 @@ def _run_step(label: str, command: list[str], env: dict[str, str],
     print(flush=True)
     _say(f"===== {label} =====", ansi)
     child_env = dict(env, NO_COLOR="1", PYTHON_COLORS="0")
-    with step_log.open("w", encoding="utf-8", newline="\n") as own, \
-         combined_log.open("a", encoding="utf-8", newline="\n") as combined:
+    with step_log.open("w", encoding="utf-8", newline="\n", buffering=1) as own, \
+         combined_log.open("a", encoding="utf-8", newline="\n", buffering=1) as combined:
         own.write(f"COMMAND: {command!r}\nCWD: {ROOT}\n\n")
         combined.write(f"\n===== {label} =====\nCOMMAND: {command!r}\n")
         try:
@@ -329,6 +336,9 @@ def main() -> int:
     status = 0 if applicable_passed else py_rc or ps_rc or 1
     if source_verdict == "CHANGED":
         _say("[FAIL] TEST GATE: source changed during validation; rerun against a stable checkout.", ansi)
+        status = status or 4
+    elif source_verdict == "UNVERIFIED" and not _both_source_snapshots_are_archive(before, after):
+        _say("[FAIL] TEST GATE: could not certify Git checkout identity.", ansi)
         status = status or 4
     elif status:
         _say("[FAIL] TEST GATE: one or more checks failed.", ansi)

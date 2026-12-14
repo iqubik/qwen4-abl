@@ -5,7 +5,7 @@ from v3_core import Profile, CONTEXT, validate_plan, read_json
 from v3_final import final_plan, final_screen_report, confirm_plan, final_decision, warm_ok, TARGET, run_final, bundle_final
 from v3_host import Host, Unsupported, command
 from v3_workloads import mtp_log_counts
-from v3_audit import _memory, replay_case
+from v3_audit import _memory, audit_final, replay_case
 
 
 def history():
@@ -43,6 +43,30 @@ class FinalTests(unittest.TestCase):
     def fixtures(self):
         p=final_plan(history()); results=[result(c,70 if c['id'].startswith('champion-') else 100) for c in p['cases']]
         return p,results
+    def test_screen_decision_is_independent_of_json_object_order(self):
+        plan, rows = self.fixtures()
+        reloaded = validate_plan(json.loads(json.dumps(plan, sort_keys=True)))
+        expected = final_screen_report(plan, rows)
+        self.assertEqual(expected["next_candidate"]["role"], "champion")
+        self.assertEqual(final_screen_report(reloaded, rows), expected)
+
+    def test_full_offline_audit_keeps_startup_skips_without_inventing_turns(self):
+        plan, rows = self.fixtures()
+        reasons = ("SKIPPED_UNSUPPORTED", "SKIPPED_UNSAFE_MEMORY")
+        for i, row in enumerate(rows):
+            row.update(status=reasons[i % len(reasons)], workload_result=None, reason_code="fixture")
+        original = final_decision(final_screen_report(plan, rows))
+        with patch("v3_audit.read_json", side_effect=[original, plan]), \
+             patch("v3_audit.read_run", return_value=(plan, {}, {}, rows)), \
+             patch("v3_audit.file_sha", return_value="fixture"):
+            result = audit_final(Path("unused"))
+        self.assertEqual(result["requests_replayed"], 0)
+        self.assertEqual(result["smoke_requests_replayed"], 0)
+        self.assertEqual({row["status"] for row in result["cases"]}, set(reasons))
+        self.assertTrue(all(not row["replayed"] for row in result["cases"]))
+        for row in result["decision"]["screen"]["rows"]:
+            self.assertNotIn("quality_turns", row["warm_details"])
+
     def test_exact_candidates_no_old_cold(self):
         p=final_plan(history(),3); validate_plan(p); self.assertEqual(len(p['cases']),10)
         self.assertEqual(set(c['workload'] for c in p['cases']),{'probe','final-warm'})

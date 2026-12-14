@@ -77,6 +77,20 @@ class TelemetryAuditTest(unittest.TestCase):
         self.assertTrue(rows[3]['temperature_warning']); self.assertTrue(rows[4]['temperature_warning'])
         self.assertIsNone(self.telemetry.hard_error)
 
+    def test_fractional_thermal_limit_is_not_rounded_away(self):
+        with self.sequence(self.gpu|{'temperature.gpu':90.5},self.gpu|{'temperature.gpu':90.5}):
+            self.telemetry.sample()
+            self.telemetry.sample()
+        self.assertEqual(self.telemetry.stop_code, 'THERMAL_LIMIT')
+
+    def test_missing_gpu_sample_does_not_reset_valid_low_vram_streak(self):
+        with self.sequence(self.gpu|{'memory.free':27},RuntimeError('sensor'),self.gpu|{'memory.free':27}):
+            self.telemetry.sample()
+            gap=self.telemetry.sample()
+            self.telemetry.sample()
+        self.assertEqual(gap['low_vram_samples'], 1)
+        self.assertEqual(self.telemetry.stop_code, 'MEMORY_GUARD')
+
     def test_single_90_sample_then_cooling_does_not_stop(self):
         with self.sequence(self.gpu|{'temperature.gpu':90},self.gpu|{'temperature.gpu':89}):
             self.telemetry.sample(); self.telemetry.sample()

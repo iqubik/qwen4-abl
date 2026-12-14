@@ -60,11 +60,12 @@ function Get-QwenLifecycleTarget {
     }
     return [pscustomobject]@{ Process=$null; ProcessId=0; Port=$Port }
 }
-function Get-QwenProcessById { param([int]$ProcessId) return [pscustomobject]@{ CommandLine='llama-server.exe --port 18082 --ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --batch-size 1024 --ubatch-size 512 --threads 6 --fit-target 1024 --flash-attn on --spec-type draft-mtp --spec-draft-n-max 1' } }
+function Get-QwenProcessById { param([int]$ProcessId) return [pscustomobject]@{ CommandLine='llama-server.exe --port 18082 --ctx-size 131072 --cache-type-k q8_0 --cache-type-v q8_0 --batch-size 1024 --ubatch-size 512 --threads 6 --fit-target 1024 --flash-attn on ' + $(if (-not (Has-SwitchFailure 'no-mtp')) { '--spec-type draft-mtp --spec-draft-n-max 1' }) } }
 function Invoke-QwenSwitchPreflight {
     param([string]$TargetBackend,[bool]$EnableMtp)
     $script:SwitchState.PreflightCalls++
     if (Has-SwitchFailure 'preflight') { throw 'injected preflight failure' }
+    if (Has-SwitchFailure 'exit-during-preflight') { $script:SwitchState.Running=$false }
 }
 function Test-QwenPortListening { param([int]$Port) return $script:SwitchState.PortBusy }
 function Get-QwenListenerOwner { param([int]$Port) return $script:SwitchState.Process.Id }
@@ -156,9 +157,16 @@ try {
         if (-not $successful.Contains($key)) { throw "Switch did not carry live launch setting '$key'." }
     }
 
+    Reset-SwitchState -Failures @('no-mtp')
+    Invoke-QwenBackendSwitch -TargetBackendId upstream -ConfirmRunningRestart
+    Assert-SwitchTest ($script:SwitchState.Running -and -not $script:SwitchState.StartCalls[0].Parameters.ContainsKey('EnableMtp')) 'A live MTP-off profile must switch without reading a missing key.'
+
     # Preflight refuses without stopping the current server or touching config.
     $null=Invoke-SwitchExpectFailure 'injected preflight failure' @('preflight')
     Assert-SwitchTest ($script:SwitchState.Active -eq 'lmstudio' -and $script:SwitchState.Running -and $script:SwitchState.StopCalls -eq 0) 'Preflight failure changed the original server/config.'
+
+    $null=Invoke-SwitchExpectFailure 'changed after menu confirmation' @('exit-during-preflight')
+    Assert-SwitchTest ($script:SwitchState.StopCalls -eq 0 -and $script:SwitchState.ConfigSetCalls -eq 0 -and $script:SwitchState.StartCalls.Count -eq 0) 'A rejected switch restarted a vanished process.'
 
     # Failed config write after old-server stop restores the original server.
     $null=Invoke-SwitchExpectFailure 'injected config write failure' @('config-before-write')

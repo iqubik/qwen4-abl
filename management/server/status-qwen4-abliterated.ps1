@@ -4,21 +4,21 @@ param()
 $ErrorActionPreference = "Continue"
 . (Join-Path $PSScriptRoot "..\..\core\common.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\server_profile.ps1")
+. (Join-Path $PSScriptRoot "..\..\core\lifecycle.ps1")
 . (Join-Path $PSScriptRoot "..\..\core\backend_preflight.ps1")
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
-$apiKey = Get-QwenApiKey -Config $config -Paths $paths
 
 $serverPid = 0
 if (Test-Path -LiteralPath $paths.PidFile) {
-    [void][int]::TryParse((Get-Content -LiteralPath $paths.PidFile -Raw).Trim(), [ref]$serverPid)
+    [void][int]::TryParse(([string](Get-Content -LiteralPath $paths.PidFile -Raw)).Trim(), [ref]$serverPid)
 }
 $processInfo = Get-QwenProcessById -ProcessId $serverPid
 $runningConfig = $null; $runningPaths = $null; $runningBackend = $null
 foreach ($backendId in @('lmstudio','upstream')) {
     $candidateConfig = Get-QwenConfig -BackendId $backendId
     $candidatePaths = Get-QwenPaths -Config $candidateConfig
-    if (Test-QwenManagedProcess -ProcessInfo $processInfo -ServerPath $candidatePaths.Server -Shard1Path $candidatePaths.Shard1) {
+    if (Test-QwenManagedProcess -ProcessInfo $processInfo -ServerPath $candidatePaths.Server -Shard1Path $candidatePaths.Shard1 -ExpectedKeyFile $candidatePaths.KeyFile) {
         $runningConfig = $candidateConfig; $runningPaths = $candidatePaths; $runningBackend = $backendId; break
     }
 }
@@ -48,9 +48,18 @@ if ($managed -and [int]::TryParse($profile.Port, [ref]$launchPort) -and $launchP
 }
 $baseUri = "http://${apiHost}:$apiPort"
 $endpoint = "$baseUri/v1"
-try { $health = Invoke-QwenApi -Uri "$baseUri/health" -ApiKey $apiKey -TimeoutSec 4 } catch {}
-try { $models = (Invoke-QwenApi -Uri "$endpoint/models" -ApiKey $apiKey -TimeoutSec 4).data } catch {}
-try { $slots = Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 4 } catch {}
+if ($managed -and $endpointSource -eq 'process launch arguments') {
+    try {
+        Assert-QwenListenerOwner -Port $apiPort -ExpectedId $serverPid
+        $endpointSource += ' / owner verified'
+        $apiKey = Get-QwenApiKey -Config $runningConfig -Paths $runningPaths
+        $health = Invoke-QwenApi -Uri "$baseUri/health" -ApiKey $apiKey -TimeoutSec 4
+        Assert-QwenListenerOwner -Port $apiPort -ExpectedId $serverPid
+        $models = (Invoke-QwenApi -Uri "$endpoint/models" -ApiKey $apiKey -TimeoutSec 4).data
+        Assert-QwenListenerOwner -Port $apiPort -ExpectedId $serverPid
+        $slots = Invoke-QwenApi -Uri "$baseUri/slots" -ApiKey $apiKey -TimeoutSec 4
+    } catch { $endpointSource += ' / API unavailable or owner not verified' }
+}
 
 $freeRam = $null; $totalRam = $null; $commit = $null; $commitLimit = $null; $pagesPerSec = $null
 try {

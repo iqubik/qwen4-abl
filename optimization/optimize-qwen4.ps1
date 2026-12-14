@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '..\core\common.ps1')
 . (Join-Path $PSScriptRoot '..\core\lifecycle.ps1')
 . (Join-Path $PSScriptRoot '..\core\backend_preflight.ps1')
+. (Join-Path $PSScriptRoot '..\core\server_profile.ps1')
 
 $config = Get-QwenConfig
 $paths = Get-QwenPaths -Config $config
@@ -70,6 +71,8 @@ $script:RequestStarted = $false
 $script:RequestCompleted = $false
 $script:CandidateTicket = $null
 $script:ResumeCandidate = $false
+$script:ObservedProfile = $null
+$script:ProfileMismatches = @()
 $script:RollbackStatus = 'NOT_ATTEMPTED'
 $script:CandidateLogCopy = $null
 $script:RollbackLogCopy = $null
@@ -424,6 +427,7 @@ function Invoke-QwenOptimizationRequest {
         messages = @(@{ role = 'user'; content = $Prompt })
         temperature = 0
         max_tokens = $MaxTokens
+        cache_prompt = $false
         stream = $false
         chat_template_kwargs = @{ enable_thinking = $false; reasoning_effort = 'off' }
     }
@@ -435,7 +439,7 @@ function Invoke-QwenOptimizationRequest {
         if (-not [string]::IsNullOrWhiteSpace([string]$Key)) { $headers['Authorization'] = "Bearer $Key" }
         try {
             $response = Invoke-RestMethod -Uri $Uri -Method Post -Headers $headers `
-                -ContentType 'application/json' -Body $JsonBody -TimeoutSec $Timeout
+                -ContentType 'application/json' -Body $JsonBody -TimeoutSec $Timeout -MaximumRedirection 0
             [pscustomobject]@{ Success = $true; ResponseJson = ($response | ConvertTo-Json -Depth 50 -Compress); Error = $null }
         } catch {
             $responseText = $null
@@ -468,7 +472,6 @@ function Invoke-QwenOptimizationRequest {
         }
         $received = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
         $jobResult = $received | Where-Object { $_ -and ($_.PSObject.Properties.Name -contains 'Success') } | Select-Object -Last 1
-        $script:RequestCompleted = $true
     } finally {
         if ($job -and $job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
         if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
@@ -478,13 +481,16 @@ function Invoke-QwenOptimizationRequest {
     if (-not $jobResult) { throw 'Background API request returned no structured result.' }
     if (-not $jobResult.Success) {
         $detail = [string]$jobResult.Error
-        if ($detail -match '(?i)timed out|timeout') { $script:RequestTimedOut = $true }
         if ($jobResult.ResponseJson) { $detail += ' Response: ' + [string]$jobResult.ResponseJson }
         throw "API request failed: $detail"
     }
 
+    $parsedResponse = $jobResult.ResponseJson | ConvertFrom-Json
+    if (-not $parsedResponse) { throw 'Background API request returned an empty response.' }
+    # Без завершившегося HTTP-ответа сервер может ещё обрабатывать запрос.
+    $script:RequestCompleted = $true
     return [pscustomobject]@{
-        Response = ($jobResult.ResponseJson | ConvertFrom-Json)
+        Response = $parsedResponse
         WallSeconds = [math]::Round($clock.Elapsed.TotalSeconds, 2)
     }
 }
@@ -492,20 +498,27 @@ function Invoke-QwenOptimizationRequest {
 function Measure-QwenOptimizationReply {
     param($Response, [string]$ExpectedModel, [int]$ExpectedOutputTokens)
     # The server log may contain unrelated tasks; only this HTTP response can prove the measurement.
-    if (-not $Response -or -not $Response.PSObject.Properties['model'] -or
-        $Response.model -cne $ExpectedModel -or -not $Response.PSObject.Properties['choices']) {
+    if ($null -eq $Response -or $Response -is [array] -or -not $Response.PSObject.Properties['model'] -or
+        $Response.model -isnot [string] -or $Response.model -cne $ExpectedModel -or
+        -not $Response.PSObject.Properties['choices'] -or $Response.choices -isnot [array] -or $Response.choices.Count -ne 1) {
         throw 'Unexpected model or missing choices.'
     }
-    $choices = @($Response.choices)
-    if ($choices.Count -ne 1 -or -not $choices[0] -or
-        -not $choices[0].PSObject.Properties['finish_reason'] -or
-        $choices[0].finish_reason -notin @('stop','length')) {
+    $choice = $Response.choices[0]
+    if ($null -eq $choice -or $choice -is [array] -or -not $choice.PSObject.Properties['finish_reason'] -or
+        $choice.finish_reason -isnot [string] -or $choice.finish_reason -cnotin @('stop','length')) {
         throw 'Expected a single completed text choice.'
     }
-    $message = $choices[0].PSObject.Properties['message']
-    if (-not $message -or -not $message.Value -or -not $message.Value.PSObject.Properties['content'] -or
-        $message.Value.content -isnot [string] -or [string]::IsNullOrWhiteSpace($message.Value.content) -or
-        ($message.Value.PSObject.Properties['tool_calls'] -and $message.Value.tool_calls)) {
+    $property = $choice.PSObject.Properties['message']
+    if (-not $property -or $null -eq $property.Value -or $property.Value -is [array]) {
+        throw 'Missing assistant message.'
+    }
+    $message = $property.Value
+    $role = $message.PSObject.Properties['role']
+    $tools = $message.PSObject.Properties['tool_calls']
+    if (-not $message.PSObject.Properties['content'] -or
+        $message.content -isnot [string] -or [string]::IsNullOrWhiteSpace($message.content) -or
+        ($role -and ($role.Value -isnot [string] -or $role.Value -cne 'assistant')) -or
+        ($tools -and $null -ne $tools.Value -and ($tools.Value -isnot [array] -or $tools.Value.Count -ne 0))) {
         throw 'Expected a non-empty text completion without tool calls.'
     }
     if (-not $Response.PSObject.Properties['usage'] -or -not $Response.usage) {
@@ -519,6 +532,8 @@ function Measure-QwenOptimizationReply {
             throw "Invalid request token count: $field."
         }
     }
+    if ($usage.prompt_tokens -lt 100000 -or $usage.prompt_tokens -gt 125000 -or
+        $usage.prompt_tokens -gt (131072 - $usage.completion_tokens)) { throw 'Prompt outside the expected 128K budget.' }
     if ($usage.completion_tokens -ne $ExpectedOutputTokens) {
         throw "Output budget not met: $($usage.completion_tokens) of $ExpectedOutputTokens tokens."
     }
@@ -526,6 +541,21 @@ function Measure-QwenOptimizationReply {
         throw 'Response has no request-scoped timings.'
     }
     $timings = $Response.timings
+    $details = $usage.PSObject.Properties['prompt_tokens_details']
+    $cached = if ($details -and $null -ne $details.Value) { $details.Value.PSObject.Properties['cached_tokens'] }
+    foreach ($counter in @(
+        @{Field=$timings.PSObject.Properties['cache_n']; Expected=0},
+        @{Field=$cached; Expected=0},
+        @{Field=$timings.PSObject.Properties['prompt_n']; Expected=$usage.prompt_tokens},
+        @{Field=$timings.PSObject.Properties['predicted_n']; Expected=$usage.completion_tokens}
+    )) {
+        if ($counter.Field) {
+            $count = $counter.Field.Value
+            if (($count -isnot [int] -and $count -isnot [long]) -or $count -ne $counter.Expected) {
+                throw 'Response counters do not match an uncached request.'
+            }
+        }
+    }
     foreach ($field in @('prompt_ms','prompt_per_second','predicted_ms','predicted_per_second')) {
         $p = $timings.PSObject.Properties[$field]
         if (-not $p -or $p.Value -isnot [ValueType] -or $p.Value -is [bool] -or
@@ -548,11 +578,50 @@ function Save-QwenJson {
     $Value | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
+function Get-QwenOptimizationCandidateProfile {
+    param([string]$CommandLine, [System.Collections.IDictionary]$Requested)
+    $launch = Get-QwenLaunchProfile -CommandLine $CommandLine
+    $observed = [ordered]@{}
+    $mismatches = @(
+        foreach ($field in $Requested.Keys) {
+            $value = $null
+            if ($launch.CommandLineAvailable) {
+                if ($field -eq 'MTP') {
+                    if ($launch.SpecType -eq 'draft-mtp') { $value = $true }
+                    elseif ($launch.SpecType -in @('not set','none') -and $launch.MtpDraftMax -eq 'not set') { $value = $false }
+                } else {
+                    $raw = $launch.PSObject.Properties[$field].Value
+                    if ($Requested[$field] -is [int]) {
+                        $number = 0
+                        if ([int]::TryParse([string]$raw, [ref]$number)) { $value = $number }
+                    } elseif ($raw -is [bool] -or $raw -ne 'unknown') { $value = $raw }
+                }
+            }
+            $observed[$field] = $value
+            if ($null -eq $value -or $value -cne $Requested[$field]) { [string]$field }
+        }
+    )
+    return [pscustomobject]@{ Observed = [pscustomobject]$observed; Mismatches = $mismatches }
+}
+
+# Ожидаемые аргументы описывают тот же профиль, который запускает Start-QwenProfile.
+# Их нельзя подставлять в отчёт вместо аргументов реально работающего процесса.
+$requestedProfile = [ordered]@{
+    Alias = $alias; HostAddress = [string]$config.Host; Port = [int]$config.Port
+    Context = $ContextSize; CacheK = $CacheTypeK; CacheV = $CacheTypeV
+    Batch = [int]$config.BatchSize; UBatch = [int]$config.UBatchSize; Threads = [int]$config.Threads
+    ThreadsBatch = 'not set'; Parallel = 1; Flash = 'on'
+    Fit = [string]$config.FitMode; FitTarget = (Get-QwenEffectiveFitTarget)
+    LoadMode = [string]$config.LoadMode; LazyMode = [string]$config.LazyMode
+    MTP = $false; LoraEnabled = ($config.BackendId -eq 'upstream' -and [bool]$config['UpstreamLora'])
+}
+
 $script:StartedAt = (Get-Date).ToString('o')
 Write-RunLog "Optimization experiment: KV K=$CacheTypeK, V=$CacheTypeV, context=$ContextSize; no previous contexts will be repeated."
 Write-RunLog "Baseline: Q8_0/Q8_0, prompt=$($baseline.prompt_tokens) tokens, prefill=$($baseline.prefill_tokens_per_sec) tok/s, decode=$($baseline.decode_tokens_per_sec) tok/s."
 
 # Safety gate: never interrupt an active request, and require explicit takeover of an idle managed server.
+try {
 $initialTicket = Get-QwenManagedStartTicket -Paths $paths -Port ([int]$config.Port)
 $existingManaged = Get-QwenManagedServer
 if (($initialTicket -eq "stopped") -ne (-not $existingManaged) -or
@@ -561,13 +630,15 @@ if (($initialTicket -eq "stopped") -ne (-not $existingManaged) -or
 }
 $portBusy = Test-QwenPortListeningLocal -Port ([int]$config.Port)
 if ($existingManaged) {
+    Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $existingManaged.PID
     $busy = Test-QwenSlotBusy
     if ($ResumeCurrentCandidate) {
         $existingCommandLine = [string]$existingManaged.ProcessInfo.CommandLine
-        if ($existingCommandLine -notmatch '(?i)--cache-type-k\s+\"?q4_0' -or
-            $existingCommandLine -notmatch '(?i)--cache-type-v\s+\"?q4_0' -or
-            $existingCommandLine -notmatch '(?i)--ctx-size\s+\"?131072') {
-            throw 'Resume refused: the running managed server command line does not prove Q4_0/Q4_0 at context 131072.'
+        $assessment = Get-QwenOptimizationCandidateProfile -CommandLine $existingCommandLine -Requested $requestedProfile
+        $script:ObservedProfile = $assessment.Observed
+        $script:ProfileMismatches = @($assessment.Mismatches)
+        if ($script:ProfileMismatches.Count) {
+            throw ('Resume refused: running profile differs in: ' + ($script:ProfileMismatches -join ', '))
         }
         if ($busy -isnot [bool] -or $busy) {
             throw 'Resume refused: could not prove the existing Q4_0 server is idle.'
@@ -593,6 +664,14 @@ if ($existingManaged) {
     throw "Port $($config.Port) is occupied by a process that is not verified as this Qwen4 package. Refusing to touch it."
 } elseif ($ResumeCurrentCandidate) {
     throw 'Resume refused: no managed Qwen4 server is running to resume.'
+}
+
+} catch {
+    Save-QwenJson -Path (Join-Path $runDir 'completion.json') -Value @{
+        Status='NOT_STARTED'; Error=$_.Exception.Message; RequestedProfile=$requestedProfile
+        ObservedProfile=$script:ObservedProfile; ProfileMismatches=$script:ProfileMismatches
+    }
+    throw
 }
 
 # Reproduce the exact 3,600-line prompt used for the Q8_0 128K baseline.
@@ -634,13 +713,9 @@ $metadata = [pscustomobject]@{
     MaxTokens = $MaxTokens
     Temperature = 0
     Thinking = $false
-    BatchSize = [int]$config.BatchSize
-    UBatchSize = [int]$config.UBatchSize
-    Threads = [int]$config.Threads
-    FitMode = [string]$config.FitMode
-    LoadMode = [string]$config.LoadMode
-    LazyMode = [string]$config.LazyMode
-    MTP = $false
+    RequestedProfile = $requestedProfile
+    ObservedProfile = $script:ObservedProfile
+    ProfileMismatches = $script:ProfileMismatches
     SampleIntervalSeconds = $SampleIntervalSeconds
     RequestTimeoutSeconds = $RequestTimeoutSeconds
     ConfigFileModified = $false
@@ -661,19 +736,14 @@ try {
             throw "Resume refused: PID $resumePid is no longer verified as the managed Qwen4 server."
         }
         $resumeCommandLine = [string]$resumeInfo.CommandLine
-        if ($resumeCommandLine -notmatch '(?i)--cache-type-k\s+\"?q4_0' -or
-            $resumeCommandLine -notmatch '(?i)--cache-type-v\s+\"?q4_0') {
-            throw 'Resume refused: Q4_0 command-line verification failed immediately before inference.'
-        }
+        Assert-QwenListenerOwner -Port ([int]$config.Port) -ExpectedId $resumePid
+        $resumeBusy = Test-QwenSlotBusy
+        if ($resumeBusy -isnot [bool] -or $resumeBusy) { throw 'Resume refused: idle state changed before inference.' }
         $resumeContext = Get-QwenSlotContext -CommandLine $resumeCommandLine
         if ($resumeContext -ne $ContextSize) {
             throw "Resume refused: verified process command line does not expose the expected context $ContextSize."
         }
         $candidate = [pscustomobject]@{ PID = $resumePid; Ticket = $initialTicket; SlotContext = $resumeContext; CommandLine = $resumeCommandLine; ServerLog = Get-QwenLatestLogPath }
-        $script:CandidateTicket = $candidate.Ticket
-        $script:ServerPid = $candidate.PID
-        $script:SlotContext = $candidate.SlotContext
-        Write-RunLog "Reusing existing Q4_0 candidate PID=$($candidate.PID); no model reload." 'PASS'
     } else {
         $candidate = Start-QwenProfile -Label 'candidate' -ProfileCacheK $CacheTypeK -ProfileCacheV $CacheTypeV
         $script:CandidateTicket = $candidate.Ticket
@@ -681,6 +751,22 @@ try {
         $script:SlotContext = $candidate.SlotContext
         try { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-startup' }
         catch { Write-RunLog "Could not copy startup log; original log remains in the package logs directory. $($_.Exception.Message)" 'WARN' }
+    }
+    $assessment = Get-QwenOptimizationCandidateProfile -CommandLine $candidate.CommandLine -Requested $requestedProfile
+    $script:ObservedProfile = $assessment.Observed
+    $script:ProfileMismatches = @($assessment.Mismatches)
+    $metadata.ObservedProfile = $script:ObservedProfile
+    $metadata.ProfileMismatches = $script:ProfileMismatches
+    Save-QwenJson -Path (Join-Path $runDir 'run-metadata.json') -Value $metadata
+    if ($script:ProfileMismatches.Count) {
+        throw ('Candidate profile does not match the requested experiment: ' + ($script:ProfileMismatches -join ', '))
+    }
+    if ($script:ResumeCandidate) {
+        # Только совпавший экспериментальный профиль разрешает автоматический откат.
+        $script:CandidateTicket = $candidate.Ticket
+        $script:ServerPid = $candidate.PID
+        $script:SlotContext = $candidate.SlotContext
+        Write-RunLog "Reusing existing Q4_0 candidate PID=$($candidate.PID); no model reload." 'PASS'
     }
     try { if (-not $script:CandidateLogCopy) { $script:CandidateLogCopy = Copy-QwenServerLogs -Label 'candidate-startup' } }
     catch { Write-RunLog "Could not copy startup log; original log remains in the package logs directory. $($_.Exception.Message)" 'WARN' }
@@ -752,7 +838,8 @@ function Invoke-QwenProfileRollback {
     try {
         $rollback = Start-QwenProfile -Label 'rollback-q8_0' -ProfileCacheK 'q8_0' -ProfileCacheV 'q8_0' -ExpectedTicket $script:CandidateTicket
         $script:RollbackStatus = 'RESTORED_Q8_0'
-        $script:RollbackLogCopy = Copy-QwenServerLogs -Label 'rollback-q8_0'
+        try { $script:RollbackLogCopy = Copy-QwenServerLogs -Label 'rollback-q8_0' }
+        catch { Write-RunLog ('Q8 restored; could not copy the log: ' + $_.Exception.Message) 'WARN' }
         Write-RunLog "Restored baseline Q8_0 server at context $ContextSize (PID $($rollback.PID))." 'PASS'
     } catch {
         $script:RollbackStatus = if ($script:LaunchStateUnknown) { 'ROLLBACK_LAUNCH_STATE_UNKNOWN' } else { 'ROLLBACK_FAILED' }
@@ -779,7 +866,9 @@ $summary = [pscustomobject]@{
     ServerPID = $script:ServerPid
     PromptLines = $PromptLines
     BaselineKV = "$($baseline.cache_type_k)/$($baseline.cache_type_v)"
-    CandidateKV = "$CacheTypeK/$CacheTypeV"
+    CandidateKV = if ($script:ObservedProfile -and $script:ObservedProfile.CacheK -and $script:ObservedProfile.CacheV) {
+        "$($script:ObservedProfile.CacheK)/$($script:ObservedProfile.CacheV)"
+    } else { $null }
     BaselinePromptTokens = [int]$baseline.prompt_tokens
     CandidatePromptTokens = $script:PromptTokenCount
     CandidateCompletionTokens = $script:CompletionTokenCount
@@ -804,10 +893,10 @@ $summary = [pscustomobject]@{
     CandidateFinalFreeRAM_GB = if ($finalSample) { $finalSample.FreeRAM_GB } else { $null }
     FinalFreeRAMDelta_GB = $null
     BaselineFinalGPUFree_MiB = [double]$baseline.memory_final_snapshot.gpu_free_mib
-    CandidateFinalGPUFree_MiB = if ($finalSample) { [double]$finalSample.GPU_Free_MiB } else { $null }
+    CandidateFinalGPUFree_MiB = if ($finalSample -and $null -ne $finalSample.GPU_Free_MiB) { [double]$finalSample.GPU_Free_MiB } else { $null }
     FinalGPUFreeDelta_MiB = $null
     BaselineFinalGPUUsed_MiB = [double]$baseline.memory_final_snapshot.gpu_used_mib
-    CandidateFinalGPUUsed_MiB = if ($finalSample) { [double]$finalSample.GPU_Used_MiB } else { $null }
+    CandidateFinalGPUUsed_MiB = if ($finalSample -and $null -ne $finalSample.GPU_Used_MiB) { [double]$finalSample.GPU_Used_MiB } else { $null }
     BaselineFinalServerWorkingSet_GB = [double]$baseline.memory_final_snapshot.server_working_set_gb
     CandidateFinalServerWorkingSet_GB = if ($finalSample) { $finalSample.ServerWorkingSet_GB } else { $null }
     BaselineFinalServerPrivateMemory_GB = [double]$baseline.memory_final_snapshot.server_private_memory_gb
@@ -846,7 +935,8 @@ $report = @"
 
 - Operation: **$operationStatus**
 - Candidate measurement: **$runStatus**
-- Candidate: **$CacheTypeK / $CacheTypeV**, context $ContextSize
+- Requested: **$CacheTypeK / $CacheTypeV**, context $ContextSize
+- Observed KV: $($summary.CandidateKV); launch profile and deviations: run-metadata.json
 - Historical reference: **Q8_0 / Q8_0**, not a matched control for this run
 - Prompt token count: baseline $($baseline.prompt_tokens); candidate $script:PromptTokenCount
 - Prompt SHA256: $($script:PromptHash)
@@ -889,8 +979,8 @@ $finishedMetadata = [pscustomobject]@{
     FinishedAt = (Get-Date).ToString('o')
     Status = $operationStatus
     MeasurementStatus = $runStatus
-    CandidateKV = "$CacheTypeK/$CacheTypeV"
-    ContextSize = $ContextSize
+    CandidateKV = $summary.CandidateKV
+    ContextSize = $script:SlotContext
     PromptSHA256 = $script:PromptHash
     PromptTokens = $script:PromptTokenCount
     RollbackStatus = $script:RollbackStatus

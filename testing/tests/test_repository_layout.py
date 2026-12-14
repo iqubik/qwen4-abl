@@ -38,6 +38,7 @@ class RepositoryLayoutTest(unittest.TestCase):
         actual_files = {
             p.name for p in ROOT.iterdir()
             if p.is_file()
+            and p.name != '.git'
             and p.name not in export_metadata
             and not generated_export.fullmatch(p.name)
         }
@@ -45,6 +46,11 @@ class RepositoryLayoutTest(unittest.TestCase):
         self.assertEqual(actual_files - {'AGENTS.md'}, expected_files)
 
     def test_embedded_python_runtime_is_committed_and_system_python_is_not_resolved(self):
+        from core.runtime_contract import RUNTIME_REQUIRED
+        for name in RUNTIME_REQUIRED:
+            with self.subTest(runtime_file=name):
+                path = ROOT/'core'/'python313'/name
+                self.assertTrue(path.is_file() and path.stat().st_size > 0)
         self.assertTrue((ROOT / 'core' / 'python313' / 'python.exe').is_file())
         self.assertTrue((ROOT / 'core' / 'python313' / 'python313.dll').is_file())
         self.assertTrue((ROOT / 'core' / 'python313' / 'python313.zip').is_file())

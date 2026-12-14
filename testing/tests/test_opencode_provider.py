@@ -57,7 +57,7 @@ class FakeServer:
         elif request.path == '/v1/chat/completions':
             length = int(request.headers.get('Content-Length', 0))
             request.rfile.read(length)
-            payload = {'model': self.alias, 'choices': [{'finish_reason': 'stop', 'message': {'content': 'OK'}}]}
+            payload = {'model': self.alias, 'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'OK'}}]}
         else:
             request.send_error(404)
             return
@@ -99,6 +99,29 @@ class ProviderTest(unittest.TestCase):
         options = dict(config_path=self.config, port=self.server.port, key_file=self.key, timeout=5)
         options.update(kwargs)
         return sync(**options)
+
+    def test_verify_rejects_stale_managed_port_before_api_request(self):
+        self.sync()
+        with mock.patch.object(provider_module, '_request_json') as request:
+            with self.assertRaisesRegex(SyncError, 'does not match the managed server'):
+                verify(config_path=self.config, expected_port=self.server.port + 1, chat=True)
+        request.assert_not_called()
+
+    def test_live_probe_requires_consistent_model_inventory_and_typed_context(self):
+        self.seed()
+        before = self.config.read_bytes()
+        good_props = {'model_alias': ALIAS, 'default_generation_settings': {'n_ctx': 32768}}
+        good_inventory = {'data': [{'id': ALIAS}]}
+        cases = [(good_props, {'data': []}), (good_props, {'data': [{'id': 'other'}]}),
+                 ([], good_inventory), (good_props, []),
+                 *[({'model_alias': ALIAS, 'n_ctx': value}, good_inventory) for value in (True, -16, 123.6)],
+                 (dict(good_props, chat_template_caps=[]), good_inventory)]
+        for props, inventory in cases:
+            with self.subTest(props=props, inventory=inventory):
+                with mock.patch.object(provider_module, '_request_json', side_effect=[props, inventory, []]):
+                    with self.assertRaises(SyncError):
+                        self.sync()
+                self.assertEqual(self.config.read_bytes(), before)
 
     def test_probe_preserves_concurrent_unrelated_provider_and_theme(self):
         self.seed()
@@ -246,6 +269,20 @@ class ProviderTest(unittest.TestCase):
         self.assertTrue(self.sync().changed)
         verify(config_path=self.config)
         self.assertFalse(self.sync().changed)
+
+    def test_lora_rejects_boolean_in_numeric_sampling_and_repairs_it(self):
+        self.seed()
+        self.server.adapters = [{'path':'qwen4-35b-a3b-multilingual-fix.gguf','scale':1.0}]
+        self.sync()
+        data = read_config(self.config)[0]
+        body = data['providers'][DEFAULT_PROVIDER_ID]['models'][MODEL_KEYS[0]]['body']
+        self.assertEqual(body['min_p'], 0.0)
+        body['min_p'] = False
+        self.config.write_text(json.dumps(data), encoding='utf-8')
+        with self.assertRaisesRegex(SyncError, 'sampling preset mismatch'):
+            verify(config_path=self.config)
+        self.assertTrue(self.sync().changed)
+        verify(config_path=self.config)
 
     def test_unknown_lora_preserves_sampling_but_allows_sync(self):
         self.seed()
@@ -416,6 +453,15 @@ class ProviderTest(unittest.TestCase):
         for content in ('{"a":1,"a":2}', '{"a":1/*x*/2}', '{} /*'):
             self.config.write_text(content)
             with self.assertRaises(SyncError): read_config(self.config)
+    def test_nonfinite_json_does_not_replace_foreign_settings(self):
+        for number in ('NaN', 'Infinity', '1e999'):
+            with self.subTest(number=number):
+                original = ('{"unrelated":' + number + '}').encode()
+                self.config.write_bytes(original)
+                with self.assertRaisesRegex(SyncError, 'non-finite'):
+                    self.sync()
+                self.assertEqual(self.config.read_bytes(), original)
+
     def test_resolve_secret(self):
         self.assertEqual(resolve_secret(key_reference(self.key)), KEY)
         self.assertEqual(resolve_secret('literal-key'), 'literal-key')

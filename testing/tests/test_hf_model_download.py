@@ -89,6 +89,27 @@ class HFModelDownloadTests(unittest.TestCase):
         )
         return scripts / "python.exe"
 
+    def test_current_rejects_changed_plan_before_fetch(self):
+        target, files = hf_model.current_files()
+        target.mkdir(parents=True, exist_ok=True)
+        fingerprint = hf_model._model_fingerprint(files)
+        existing = files[0].path
+        existing.write_bytes(b"manual update")
+        for execute in (False, True):
+            with self.subTest(execute=execute), patch.object(hf_model, "_run_hf") as download:
+                with self.assertRaisesRegex(hf_model.DownloadError, "после предпросмотра"):
+                    hf_model.download_current(execute=execute, overwrite=True, planned_fingerprint=fingerprint)
+                download.assert_not_called()
+        self.assertEqual(existing.read_bytes(), b"manual update")
+
+    def test_custom_refuses_managed_target_before_network(self):
+        target = hf_model.model_paths()[0]
+        with patch.object(hf_model, "validate_hf_for_network") as network:
+            for path in (target, target / "subdir", target.parent):
+                with self.subTest(path=path), self.assertRaisesRegex(hf_model.DownloadError, "пересекается"):
+                    hf_model.download_custom("owner/model", ["*.gguf"], path, execute=True, ensure_network=network)
+            network.assert_not_called()
+
     def test_test_runner_normalizes_extended_temp_paths(self):
         import run_tests
         with patch.object(run_tests.os, "name", "nt"):
@@ -445,6 +466,31 @@ class HFModelDownloadTests(unittest.TestCase):
         self.assertEqual((target / shard2).read_bytes(), b"good")
         self.assertFalse((target / ".hf-qwen4-download.lock").exists())
 
+    def test_downloader_refuses_concurrent_replacements_before_publication(self):
+        target, shard1, shard2 = hf_model.model_paths()
+        target.mkdir(parents=True)
+        sizes = {"shard1": 4, "shard2": 4}
+        hashes = {key: hashlib.sha256(b"good").hexdigest() for key in sizes}
+
+        for change in (shard1, shard2):
+            with self.subTest(change=change):
+                (target / shard1).write_bytes(b"good")
+                (target / shard2).write_bytes(b"bad!")
+                def fake(repo, patterns, local_dir, **kwargs):
+                    updated = target / "fixture-new"
+                    updated.write_bytes(b"EDIT")
+                    os.replace(updated, target / change)
+                    for name in patterns:
+                        file = local_dir / name
+                        file.parent.mkdir(parents=True, exist_ok=True)
+                        file.write_bytes(b"good")
+                    return subprocess.CompletedProcess([], 0, stdout="")
+                with patch.object(hf_model, "EXPECTED_SIZES", sizes), patch.object(hf_model, "EXPECTED_SHA256", hashes), \
+                     patch.object(hf_model, "_run_hf", side_effect=fake):
+                    with self.assertRaisesRegex(hf_model.DownloadError, "Файл изменился"):
+                        hf_model.download_current(execute=True, verify_hashes=True, overwrite=True)
+                self.assertEqual((target / change).read_bytes(), b"EDIT")
+
     def test_hf_repair_never_expands_beyond_the_preview(self):
         target, shard1, shard2 = hf_model.model_paths()
         target.mkdir(parents=True)
@@ -684,6 +730,18 @@ h.download_current(execute=True,overwrite=True,verify_hashes=True)
             hf_model.uninstall_venv()
         self.assertTrue(self.venv.exists())
 
+    def test_managed_venv_rejects_commented_marker_and_duplicate_home(self):
+        self.make_managed_venv()
+        cfg = self.venv / "pyvenv.cfg"
+        original = cfg.read_text(encoding="utf-8")
+        for invalid in (original.replace("qwen4-managed"," # qwen4-managed"),
+                        original + f"home = {self.runtime}\n"):
+            with self.subTest(invalid=invalid):
+                cfg.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(hf_model.DownloadError):
+                    hf_model._assert_managed_venv(self.venv)
+                self.assertTrue(self.venv.is_dir())
+
     def test_uninstall_refuses_venv_that_enables_system_site_packages(self):
         self.make_managed_venv()
         cfg = self.venv / "pyvenv.cfg"
@@ -723,10 +781,14 @@ h.download_current(execute=True,overwrite=True,verify_hashes=True)
 
     def test_setup_venv_uses_only_embedded_launcher_and_isolated_no_bytecode_flags(self):
         calls = []
-        def fake_probe(command, runner=subprocess.run, timeout=30):
+        def fake_probe(command, runner=subprocess.run, timeout=30, env=None):
+            self.assertEqual(env["PIP_CONFIG_FILE"], os.devnull)
+            self.assertNotIn("PIP_TARGET", env)
+            self.assertNotIn("PIP_PREFIX", env)
             calls.append(command)
             return subprocess.CompletedProcess(command, 0, stdout="ok")
-        with patch.object(hf_model, "create_embedded_venv",
+        with patch.dict(os.environ, {"PIP_TARGET": "outside", "PIP_PREFIX": "outside"}), \
+             patch.object(hf_model, "create_embedded_venv",
                           side_effect=lambda path, windows: self.make_managed_venv()), \
              patch.object(hf_model, "_validate_venv_runtime", return_value={"isolated": 1}), \
              patch.object(hf_model, "_ensure_pip"), \

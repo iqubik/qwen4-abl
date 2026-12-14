@@ -157,6 +157,8 @@ def is_generated_path(relative: PurePosixPath | str) -> bool:
         return True
     if name.startswith("tester_tmp_") or name.startswith("tester_log_"):
         return True
+    if tuple(part.casefold() for part in rel.parts[:2]) == ("backends", "upstream"):
+        return True
     if rel.parts and rel.parts[0].casefold() == "tmp":
         return True
     # One-off handoff archive created to send core/python313 to an auditor.
@@ -172,7 +174,7 @@ def is_excluded_directory(relative: PurePosixPath | str) -> bool:
     if not parts:
         return False
     # Everything under tmp/ is generated output; never traverse it.
-    if parts[0] == "tmp":
+    if parts[0] == "tmp" or parts[:2] == ["backends", "upstream"]:
         return True
     # Keep the runtime root visible, but never traverse vendor subtrees.
     if is_embedded_python_path(rel) and len(parts) > 2:
@@ -188,6 +190,8 @@ def is_excluded_directory(relative: PurePosixPath | str) -> bool:
 
 def source_skip_reason(relative: PurePosixPath | str, size: int, max_bytes: int) -> str | None:
     rel = PurePosixPath(relative)
+    if rel.name.casefold() == ".git":
+        return "git_metadata"
     if is_runtime_placeholder(rel):
         return None
     if is_secret_path(rel):
@@ -203,6 +207,15 @@ def source_skip_reason(relative: PurePosixPath | str, size: int, max_bytes: int)
     if size > max_bytes:
         return "large"
     return None
+
+
+def publish_new_file(temporary: Path, output: Path) -> None:
+    """Publish a new artifact atomically, without replacing an earlier result."""
+    if os.name == "nt":
+        os.rename(temporary, output)  # Windows rename refuses an existing destination.
+    else:
+        os.link(temporary, output)
+        temporary.unlink()
 
 
 def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -274,14 +287,17 @@ def tree_inventory_lines(
             relative = PurePosixPath(posix_relative(path, root))
             if is_secret_path(relative):
                 continue
-            if relative.as_posix().casefold() == "data/state/latest-log.txt":
+            listed = relative.as_posix()
+            if is_runtime_data_path(relative) and len(relative.parts) > 2 and listed not in included:
+                continue
+            if is_embedded_python_payload(relative) and not entry.is_dir(follow_symlinks=False):
                 continue
             count += 1
             if count > max_entries:
                 raise ValueError(f"Tree inventory exceeds max_entries={max_entries}")
             escaped = json.dumps(relative.as_posix(), ensure_ascii=False)
             try:
-                if entry.is_symlink():
+                if entry.is_symlink() or path.is_junction():
                     yield f"LINK\t{escaped}\n"
                 elif entry.is_dir(follow_symlinks=False):
                     if is_excluded_directory(relative):
@@ -293,7 +309,7 @@ def tree_inventory_lines(
                         yield f"DIR\t{escaped}\n"
                         children.append(path)
                 elif entry.is_file(follow_symlinks=False):
-                    if is_generated_path(relative) or is_runtime_data_path(relative):
+                    if is_generated_path(relative) or (is_runtime_data_path(relative) and listed not in included):
                         continue
                     kind = "FILE+" if relative.as_posix() in included else "FILE-"
                     yield f"{kind}\t{escaped}\n"

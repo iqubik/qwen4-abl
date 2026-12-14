@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from transfer_common import (
+    publish_new_file,
     is_excluded_directory,
     known_secret_values,
     sha256_file,
@@ -50,7 +51,7 @@ def collect_source_files(root: Path, max_file_mib: int = DEFAULT_MAX_FILE_MIB) -
             path = Path(entry.path)
             relative = PurePosixPath(path.relative_to(root).as_posix())
             try:
-                if entry.is_symlink():
+                if entry.is_symlink() or path.is_junction():
                     skipped["symlink"] = skipped.get("symlink", 0) + 1
                     continue
                 if entry.is_dir(follow_symlinks=False):
@@ -147,6 +148,8 @@ def create_source_zip(root: Path, output: Path, *, max_file_mib: int = DEFAULT_M
         with zipfile.ZipFile(temporary, "r") as check:
             stored_manifest = json.loads(check.read(MANIFEST_NAME))
             for item in stored_manifest["files"]:
+                if check.getinfo(item["path"]).file_size != item["size_bytes"]:
+                    raise PackagingError(f"Файл изменил размер во время упаковки: {item['path']}")
                 digest = hashlib.sha256()
                 with check.open(item["path"], "r") as source:
                     while True:
@@ -159,7 +162,7 @@ def create_source_zip(root: Path, output: Path, *, max_file_mib: int = DEFAULT_M
         tree_after = "".join(tree_inventory_lines(root, included, label="Qwen4 source tree", max_entries=max_tree_entries))
         if tree_after != tree_before:
             raise PackagingError("Дерево проекта изменилось во время упаковки; повторите экспорт")
-        os.replace(temporary, output)
+        publish_new_file(temporary, output)
     except Exception:
         temporary.unlink(missing_ok=True)
         raise

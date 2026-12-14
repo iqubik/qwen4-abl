@@ -13,5 +13,5 @@ RUNTIME_REQUIRED = (
     "python313._pth", "python313.zip", "vcruntime140.dll", "vcruntime140_1.dll",
     *RUNTIME_EXTENSIONS, *RUNTIME_LIBRARIES,
 )
-RUNTIME_IMPORT_PROBE = "import _socket, _ssl, _hashlib, _ctypes, _sqlite3, pyexpat, _bz2, _lzma"
+RUNTIME_IMPORT_PROBE = "import " + ", ".join(PathName.removesuffix(".pyd") for PathName in RUNTIME_EXTENSIONS)
 

@@ -40,9 +40,17 @@ function Assert-Pf($Condition, [string]$Id, [string]$Message) {
 }
 $help = @('--ctx-size','--cache-type-k','--cache-type-v','--jinja','--no-webui',
     '--parallel','--batch-size','--ubatch-size','--threads','--load-mode','--lazy-mode',
-    '--fit','--fit-target','--verbose','--spec-type','--spec-draft-n-max',
+    '--fit','--fit-target','--flash-attn','--verbose','--spec-type','--spec-draft-n-max',
     '--mmproj','--no-mmproj-offload','LLAMA_API_KEY') -join "`n"
 try {
+    foreach ($option in @('--fit','--threads','--flash-attn')) {
+        $invalidHelp = ($help -split "\r?\n" | Where-Object { $_ -ne $option }) -join [Environment]::NewLine
+        $invalidHelp += [Environment]::NewLine + '--threads-batch'
+        $rejected = $false
+        try { $null = Assert-QwenBackendPreflightContract -VersionText 'version b13145 commit efa8709c5' -ExpectedCommit efa8709c5 -MinimumBuild 13145 -HelpText $invalidHelp }
+        catch { $rejected = $_.Exception.Message -like "*missing required options*$option*" }
+        if (-not $rejected) { throw "Non-exact backend option accepted: $option" }
+    }
     $modes = @('stdout','stderr','both','warning-stderr')
     for ($i = 0; $i -lt $modes.Count; $i++) {
         $mode = $modes[$i]

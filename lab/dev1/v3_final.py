@@ -77,7 +77,7 @@ def margins(results):
 
 def benefit(a,b):
     """Positive percentage means elapsed time saved, not throughput increase."""
-    saving=100*(1-b['seconds']/a['seconds'])
+    saving=100*(a['seconds']-b['seconds'])/a['seconds']
     ram=b['margin']['ram_gib']-a['margin']['ram_gib']; vr=b['margin']['vram_mib']-a['margin']['vram_mib']
     mem=(ram>=1 and vr>=-128) or (vr>=512 and ram>=-.25)
     return {'saving_pct':saving,'ram_gain_gib':ram,'vram_gain_mib':vr,
@@ -117,7 +117,10 @@ def quality_details(r):
 
 def final_screen_report(p,results):
     byid=_results_by_id(p,results); rows=[]; base_warm=None
-    for role,profile in p['evidence']['profiles'].items():
+    profiles=p['evidence']['profiles']
+    # Контроль проверяем первым: порядок ключей меняется при сохранении JSON.
+    for role in ('reference', *sorted(set(profiles)-{'reference'})):
+        profile=profiles[role]
         w=byid.get(role+'-near-warm'); t=byid.get(role+'-tools-smoke'); reasons=[]
         if not warm_ok(w): reasons.append('near-capacity exact quality/cache/1536 decode/evidence gate')
         if not tools_ok(t): reasons.append('short complete tool/code repair gate')
@@ -176,8 +179,8 @@ def final_decision(screen,confirmation=None, *, provenance_equal=False):
                 ax=x.get('wall_seconds'); by=y.get('wall_seconds')
                 if number(ax) and ax>0 and number(by) and by>0:
                     observed={'reference_seconds':ax,'candidate_seconds':by,
-                              'long_tool_saving_pct':100*(1-by/ax),
-                              'combined_saving_pct':100*(1-(cand['seconds']+by)/(ref['seconds']+ax)),
+                              'long_tool_saving_pct':100*(ax-by)/ax,
+                              'combined_saving_pct':100*((ref['seconds']+ax)-(cand['seconds']+by))/(ref['seconds']+ax),
                               'comparable_for_acceptance':False}
                 if not provenance_equal: blockers.append('backend/model/code/driver provenance differs between stages')
                 if a['case']['profile']!=ref['profile'] or b['case']['profile']!=cand['profile'] or any(r['case']['workload']!='tools' for r in (a,b)):
@@ -201,7 +204,7 @@ def final_decision(screen,confirmation=None, *, provenance_equal=False):
                         else:
                             aa={'seconds':ref['seconds']+x['wall_seconds'],'margin':{'ram_gib':min(ref['margin']['ram_gib'],ma['ram_gib']),'vram_mib':min(ref['margin']['vram_mib'],ma['vram_mib'])}}
                             bb={'seconds':cand['seconds']+y['wall_seconds'],'margin':{'ram_gib':min(cand['margin']['ram_gib'],mb['ram_gib']),'vram_mib':min(cand['margin']['vram_mib'],mb['vram_mib'])}}
-                            pair=benefit(aa,bb)|{'reference_seconds':aa['seconds'],'candidate_seconds':bb['seconds'],'long_tool_reference_seconds':x['wall_seconds'],'long_tool_candidate_seconds':y['wall_seconds'],'long_tool_saving_pct':100*(1-y['wall_seconds']/x['wall_seconds'])}
+                            pair=benefit(aa,bb)|{'reference_seconds':aa['seconds'],'candidate_seconds':bb['seconds'],'long_tool_reference_seconds':x['wall_seconds'],'long_tool_candidate_seconds':y['wall_seconds'],'long_tool_saving_pct':100*(x['wall_seconds']-y['wall_seconds'])/x['wall_seconds']}
                             if observed: observed['comparable_for_acceptance']=True
                             if not (pair['performance_gate'] or pair['memory_gate']): blockers.append('combined scenario benefit below gate')
                             if pair['long_tool_saving_pct'] < -5: blockers.append('long-context tool workload regressed more than 5%')

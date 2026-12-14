@@ -76,6 +76,12 @@ function Invoke-QwenNativeProcess {
     }
 }
 
+function Test-QwenBackendOption {
+    param([string]$HelpText, [string]$Option)
+    # --fit-target не подтверждает наличие --fit, как и --threads-batch не заменяет --threads.
+    return $HelpText -match ('(?<![\w-])' + [regex]::Escape($Option) + '(?![\w-])')
+}
+
 function Assert-QwenBackendPreflightContract {
     param(
         [Parameter(Mandatory)][string]$VersionText,
@@ -108,27 +114,27 @@ function Assert-QwenBackendPreflightContract {
     $requiredOptions = @(
         '--ctx-size', '--cache-type-k', '--cache-type-v', '--jinja',
         '--no-webui', '--parallel', '--batch-size', '--ubatch-size',
-        '--threads', '--load-mode', '--lazy-mode', '--fit', '--fit-target',
+        '--threads', '--load-mode', '--lazy-mode', '--fit', '--fit-target', '--flash-attn',
         '--verbose'
     )
     if ($EnableMtp) { $requiredOptions += @('--spec-type', '--spec-draft-n-max') }
     if ($EnableVision) { $requiredOptions += @('--mmproj', '--no-mmproj-offload') }
     $missing = @($requiredOptions | Where-Object {
-        $HelpText.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -lt 0
+        -not (Test-QwenBackendOption -HelpText $HelpText -Option $_)
     })
     if ($missing.Count -gt 0) {
         throw ('Backend is missing required options: ' + ($missing -join ', '))
     }
-    if ($HelpText.IndexOf('--api-key-file', [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
-        $HelpText.IndexOf('LLAMA_API_KEY', [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    if (-not (Test-QwenBackendOption -HelpText $HelpText -Option '--api-key-file') -and
+        -not (Test-QwenBackendOption -HelpText $HelpText -Option 'LLAMA_API_KEY')) {
         throw 'Backend is missing API authentication support (--api-key-file or LLAMA_API_KEY).'
     }
     return [pscustomobject]@{
         Commit = $commit
         Build = $effectiveBuild
         BuildInfo = "b$effectiveBuild (commit $commit)"
-        ApiKeyFileSupported = $HelpText.IndexOf('--api-key-file', [StringComparison]::OrdinalIgnoreCase) -ge 0
-        ApiKeyEnvSupported = $HelpText.IndexOf('LLAMA_API_KEY', [StringComparison]::OrdinalIgnoreCase) -ge 0
+        ApiKeyFileSupported = (Test-QwenBackendOption -HelpText $HelpText -Option '--api-key-file')
+        ApiKeyEnvSupported = (Test-QwenBackendOption -HelpText $HelpText -Option 'LLAMA_API_KEY')
     }
 }
 

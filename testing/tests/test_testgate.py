@@ -243,6 +243,14 @@ ConvertTo-Json -InputObject @($result) -Compress
         self.assertIn("must be inside repository tmp", result.stdout)
         self.assertFalse(outside.exists(), "rejected external temp path must not be created")
 
+    def test_git_capture_failure_is_not_an_archive(self):
+        from testgate import _both_source_snapshots_are_archive
+        absent = {"status":"NOT_AVAILABLE","reason":"not a Git checkout"}
+        failed = {"status":"NOT_AVAILABLE","reason":"CalledProcessError"}
+        self.assertTrue(_both_source_snapshots_are_archive(absent, absent))
+        self.assertFalse(_both_source_snapshots_are_archive(absent, failed))
+        self.assertFalse(_both_source_snapshots_are_archive(failed, failed))
+
     def test_source_receipt_detects_staging_deletion_and_new_file_edits(self):
         env=_isolated_test_environment(os.environ)
         with tempfile.TemporaryDirectory() as temp:

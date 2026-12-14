@@ -17,7 +17,20 @@ import zipfile
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from transfer_common import is_nested_archive, is_secret_path, known_secret_values, verify_zip
+from transfer_common import is_nested_archive, is_secret_path, known_secret_values, publish_new_file, sha256_file, verify_zip
+
+
+def _raise_walk_error(error):
+    # Непрочитанный каталог — неполный отчёт, а не повод тихо его упаковать.
+    raise error
+
+
+def _evidence_paths(source):
+    for directory, dirs, files in os.walk(source, onerror=_raise_walk_error, followlinks=False):
+        root=Path(directory)
+        dirs[:] = sorted(dirs, key=str.casefold)
+        for name in dirs + sorted(files, key=str.casefold):
+            yield root / name
 
 
 def create_evidence_zip(source: Path, output: Path, project_root: Path) -> dict:
@@ -31,10 +44,11 @@ def create_evidence_zip(source: Path, output: Path, project_root: Path) -> dict:
     if output.exists():
         raise FileExistsError(f"Refusing to overwrite existing evidence ZIP: {output}")
 
-    entries: list[tuple[Path, str]] = []
-    for path in sorted(source.rglob("*"), key=lambda p: p.relative_to(source).as_posix().casefold()):
+    entries: list[tuple[Path, str, int]] = []
+    total = 0
+    for path in _evidence_paths(source):
         relative = PurePosixPath(path.relative_to(source).as_posix())
-        if path.is_symlink():
+        if path.is_symlink() or path.is_junction():
             raise ValueError(f"Symlink in evidence source: {relative.as_posix()}")
         if not path.is_file() or is_secret_path(relative):
             continue
@@ -42,7 +56,11 @@ def create_evidence_zip(source: Path, output: Path, project_root: Path) -> dict:
             prefix = handle.read(512)
         if is_nested_archive(relative, prefix):
             continue
-        entries.append((path, relative.as_posix()))
+        size = path.stat().st_size
+        total += size
+        if size > 128*1024*1024 or total > 1024*1024*1024 or len(entries) >= 49000:
+            raise ValueError(f"Evidence source exceeds export limits: {relative}")
+        entries.append((path, relative.as_posix(), size))
     if not entries:
         raise ValueError("Evidence source contains no safe files")
 
@@ -51,19 +69,18 @@ def create_evidence_zip(source: Path, output: Path, project_root: Path) -> dict:
         "created_local": datetime.now().astimezone().isoformat(timespec="seconds"),
         "source": source.name,
         "files": [
-            {"path": name, "size_bytes": path.stat().st_size,
-             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-            for path, name in entries
+            {"path": name, "size_bytes": size, "sha256": sha256_file(path)}
+            for path, name, size in entries
         ],
     }
     manifest_name = "EVIDENCE_MANIFEST.json"
-    expected = [name for _, name in entries] + [manifest_name]
+    expected = [name for _, name, _ in entries] + [manifest_name]
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.tmp")
     try:
         with zipfile.ZipFile(temporary, "x", compression=zipfile.ZIP_DEFLATED,
                              compresslevel=6, allowZip64=True) as archive:
-            for path, name in entries:
+            for path, name, _ in entries:
                 archive.write(path, arcname=name)
             archive.writestr(manifest_name, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         verify_zip(temporary, expected, allow_run_files=True,
@@ -72,13 +89,16 @@ def create_evidence_zip(source: Path, output: Path, project_root: Path) -> dict:
             if archive.testzip() is not None:
                 raise ValueError("Evidence ZIP CRC verification failed")
             for item in manifest["files"]:
-                if hashlib.sha256(archive.read(item["path"])).hexdigest() != item["sha256"]:
-                    raise ValueError(f"Evidence file changed during packaging: {item['path']}")
-        os.replace(temporary, output)
+                if archive.getinfo(item["path"]).file_size != item["size_bytes"]:
+                    raise ValueError(f"Evidence size changed during packaging: {item['path']}")
+                with archive.open(item["path"]) as handle:
+                    if hashlib.file_digest(handle, "sha256").hexdigest() != item["sha256"]:
+                        raise ValueError(f"Evidence file changed during packaging: {item['path']}")
+        publish_new_file(temporary, output)
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
-    return {"archive": str(output), "files": len(entries), "sha256": hashlib.sha256(output.read_bytes()).hexdigest()}
+    return {"archive": str(output), "files": len(entries), "sha256": sha256_file(output)}
 
 
 def main(argv: list[str] | None = None) -> int:

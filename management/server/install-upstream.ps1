@@ -129,7 +129,9 @@ function Install-QwenUpstreamBackend {
 
         $stagedRoot = Join-Path $stage 'install'
         New-Item -ItemType Directory -Path $stagedRoot | Out-Null
-        Copy-Item -Path (Join-Path $binaryRoot '*') -Destination $stagedRoot -Recurse
+        Get-ChildItem -LiteralPath $binaryRoot -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $stagedRoot -Recurse
+        }
         $stagedVendor = Join-Path $stagedRoot 'cudart'
         New-Item -ItemType Directory -Path $stagedVendor | Out-Null
         $cudaDlls = @(Get-ChildItem -LiteralPath $cudaRoot -Filter '*.dll' -File)

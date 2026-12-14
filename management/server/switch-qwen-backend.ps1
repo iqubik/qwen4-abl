@@ -164,13 +164,18 @@ function Confirm-QwenSwitchServerReady {
         return $false
     }
     try {
+        Assert-QwenListenerOwner -Port $Port -ExpectedId $target.ProcessId
         $key = Get-QwenApiKey -Config $Config -Paths $Paths
         $health = Invoke-QwenApi -Uri "http://$($Config.Host):$Port/health" -ApiKey $key -TimeoutSec 5
+        if ($health.status -isnot [string] -or $health.status -cne 'ok') { return $false }
+        Assert-QwenListenerOwner -Port $Port -ExpectedId $target.ProcessId
         $models = Invoke-QwenApi -Uri "http://$($Config.Host):$Port/v1/models" -ApiKey $key -TimeoutSec 5
-        $slots = @(Invoke-QwenApi -Uri "http://$($Config.Host):$Port/slots" -ApiKey $key -TimeoutSec 5)
+        Assert-QwenListenerOwner -Port $Port -ExpectedId $target.ProcessId
+        $slotResponse = Invoke-QwenApi -Uri "http://$($Config.Host):$Port/slots" -ApiKey $key -TimeoutSec 5
+        $slots = @($slotResponse)
         return ($health.status -eq 'ok' -and (Get-QwenListenerOwner -Port $Port) -eq $target.ProcessId -and
-            @($models.data | Where-Object { $_.id -ceq $Config.ModelAlias }).Count -eq 1 -and
-            $slots.Count -gt 0 -and @($slots | Where-Object { $_.n_ctx -ne $Context }).Count -eq 0)
+            @($models.data | Where-Object { $null -ne $_ -and $_.id -is [string] -and $_.id -ceq $Config.ModelAlias }).Count -eq 1 -and
+            $slots.Count -gt 0 -and @($slots | Where-Object { $null -eq $_ -or ($_.n_ctx -isnot [int] -and $_.n_ctx -isnot [long]) -or $_.n_ctx -ne $Context }).Count -eq 0)
     } catch { return $false }
     finally { $target.Process.Dispose() }
 }
@@ -199,7 +204,8 @@ function Invoke-QwenBackendSwitch {
     $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port ([int]$previous.Port) -RecoverListener
     $wasRunning = $null -ne $oldTarget.Process -and -not $oldTarget.Process.HasExited
     $startParameters = @{}
-    $oldTicket = if ($wasRunning) { Get-QwenStartTargetIdentity -Target $oldTarget -RequestedPort $oldTarget.Port }
+    $mtpEnabled = $false
+    $oldTicket = Get-QwenStartTargetIdentity -Target $oldTarget -RequestedPort $oldTarget.Port
     $oldContext = [int]$previous.ContextSize
     $oldPort = [int]$previous.Port
     if ($wasRunning) {
@@ -207,26 +213,34 @@ function Invoke-QwenBackendSwitch {
         if (-not $oldInfo) { $oldTarget.Process.Dispose(); throw 'Cannot verify the running server command line; switch was not started.' }
         $oldProfile = Get-QwenLaunchProfile -CommandLine ([string]$oldInfo.CommandLine)
         $startParameters = Get-QwenSwitchStartParameters -Profile $oldProfile
+        $mtpEnabled = [bool]$startParameters['EnableMtp']
         if ($startParameters.Contains('ContextSize')) { $oldContext = [int]$startParameters.ContextSize }
-        if ($startParameters.Contains('Port')) { $oldPort = [int]$startParameters.Port }
+        $oldPort = $oldTarget.Port
+        $startParameters['Port'] = $oldPort
         $oldTarget.Process.Dispose()
-        Write-QwenConsoleLine "Текущий сервер будет перезапущен; активный KV-кэш сбросится. История OpenCode сохранится. MTP: $(if($startParameters.EnableMtp){'ON'}else{'OFF'})."
+        Write-QwenConsoleLine "Текущий сервер будет перезапущен; активный KV-кэш сбросится. История OpenCode сохранится. MTP: $(if($mtpEnabled){'ON'}else{'OFF'})."
         if (-not $ConfirmRunningRestart) {
             $answer = Read-Host 'Продолжить переключение? (y/N)'
             if ($answer -notmatch '^(?i:y|yes|д|да)$') { Write-Host 'Переключение отменено.'; return }
         }
     }
 
-    $mtpEnabled = $startParameters.Contains('EnableMtp') -and [bool]$startParameters.EnableMtp
     Invoke-QwenSwitchPreflight -TargetBackend $TargetBackendId -EnableMtp $mtpEnabled
+    $modelJournal = Join-Path (Split-Path -Parent $targetPaths.Shard1) '.hf-qwen4-download\publication.json'
+    if (Test-Path -LiteralPath $modelJournal) {
+        throw 'Model publication is incomplete. Recover it in the Hugging Face model manager before switching backends.'
+    }
 
+
+    # Отказ до начала изменения не является откатом: иначе сервер,
+    # вышедший сам во время preflight, был бы запущен без нового подтверждения.
+    $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort
+    try { Assert-QwenMenuStartTicket -Target $oldTarget -RequestedPort $oldPort -Ticket $oldTicket -Restart $wasRunning }
+    catch { if ($oldTarget.Process) { $oldTarget.Process.Dispose() }; throw }
     $configSnapshot = [IO.File]::ReadAllBytes($previousPaths.ConfigFile)
     $targetLaunchAttempted = $false
     try {
         if ($wasRunning) {
-            $oldTarget = Get-QwenLifecycleTarget -Paths $previousPaths -Port $oldPort
-            try { Assert-QwenMenuStartTicket -Target $oldTarget -RequestedPort $oldPort -Ticket $oldTicket -Restart $true }
-            catch { if ($oldTarget.Process) { $oldTarget.Process.Dispose() }; throw }
             Stop-QwenLifecycleTarget -Target $oldTarget -Paths $previousPaths
             if (Test-QwenPortListening -Port $oldPort) { throw "Old server port $oldPort was not released." }
         }

@@ -254,7 +254,14 @@ def _stdout(result) -> str:
     return str(value or "")
 
 
-def _run_probe(command: list[str], runner=subprocess.run, *, timeout: int = 30):
+def _pip_environment() -> dict[str, str]:
+    # Настройки pip пользователя могут вывести установку за пределы .venv/hf.
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PIP_")}
+    env["PIP_CONFIG_FILE"] = os.devnull
+    return env
+
+
+def _run_probe(command: list[str], runner=subprocess.run, *, timeout: int = 30, env=None):
     # subprocess on Windows places argv[0] in CreateProcess' command line when
     # executable= is omitted. A short ``\\?\`` path is not a valid DOS module
     # token there and can trigger the misleading "16-bit application" dialog.
@@ -264,7 +271,7 @@ def _run_probe(command: list[str], runner=subprocess.run, *, timeout: int = 30):
         command[0] = _strip_windows_extended_prefix(command[0])
     try:
         return runner(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                      text=True, check=False, timeout=timeout)
+                      text=True, check=False, timeout=timeout, **({"env": env} if env is not None else {}))
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(command, 127, stdout=str(exc))
 
@@ -347,6 +354,31 @@ def _sitecustomize_source(runtime_dir: Path) -> str:
     )
 
 
+def _managed_venv_home(venv: Path) -> Path:
+    # Владелец и назначение должны подтверждаться однозначными строками, не подстрокой.
+    cfg = venv / "pyvenv.cfg"
+    config = {}
+    identity_keys = {"qwen4-managed", "home", "include-system-site-packages"}
+    for line in cfg.read_text(encoding="utf-8-sig").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")) or "=" not in stripped:
+            continue
+        name, value = (part.strip() for part in stripped.split("=", 1))
+        key = name.casefold()
+        if key in identity_keys:
+            if key in config:
+                raise DownloadError(f"Отказ: повторяющееся поле {name} в pyvenv.cfg: {venv}")
+            config[key] = value
+    if config.get("qwen4-managed") != "hf-embedded-v1":
+        raise DownloadError(f"Отказ: отсутствует маркер управления HF venv: {venv}")
+    if config.get("include-system-site-packages") != "false":
+        raise DownloadError(f"Отказ: HF venv не изолирован от системных site-packages: {venv}")
+    home = Path(config.get("home", ""))
+    if not home.is_absolute():
+        raise DownloadError(f"Отказ: HF venv не содержит абсолютный путь к runtime: {venv}")
+    return home.resolve()
+
+
 def _assert_managed_venv(venv: Path) -> None:
     if venv.is_symlink() or bool(getattr(venv, "is_junction", lambda: False)()):
         raise DownloadError(f"Отказ: путь HF venv является symlink/junction и не будет удалён: {venv}")
@@ -360,12 +392,7 @@ def _assert_managed_venv(venv: Path) -> None:
         raise DownloadError(f"Отказ: {venv} не распознан как HF embedded venv. Ничего не удалено.")
     if sitecustomize.is_symlink() or sitecustomize.read_text(encoding="utf-8-sig") != _sitecustomize_source(RUNTIME_DIR):
         raise DownloadError(f"Отказ: sitecustomize HF venv изменён или не соответствует embedded runtime: {venv}")
-    config = cfg.read_text(encoding="utf-8-sig")
-    if VENV_MARKER not in config:
-        raise DownloadError(f"Отказ: отсутствует маркер управления HF venv: {venv}")
-    if "include-system-site-packages = false" not in config:
-        raise DownloadError(f"Отказ: HF venv не изолирован от системных site-packages: {venv}")
-    if f"home = {_resolved_local_path(RUNTIME_DIR)}" not in config:
+    if _managed_venv_home(venv) != Path(_resolved_local_path(RUNTIME_DIR)).resolve():
         raise DownloadError(f"Отказ: HF venv использует неизвестный базовый runtime: {venv}")
     resolved = venv.resolve()
     if resolved in (Path(resolved.anchor), Path.home().resolve(), ROOT.resolve()):
@@ -519,7 +546,7 @@ def _ensure_pip(venv: Path, *, runner=subprocess.run) -> None:
     get_pip = bootstrap_dir / "get-pip.py"
     try:
         _download_get_pip(get_pip, runner=runner)
-        result = _run_probe([str(py), "-I", "-B", str(get_pip)], runner, timeout=600)
+        result = _run_probe([str(py), "-I", "-B", str(get_pip)], runner, timeout=600, env=_pip_environment())
         if result.returncode != 0:
             raise DownloadError("Bootstrap pip завершился ошибкой: " + _stdout(result)[-2000:])
     finally:
@@ -572,6 +599,10 @@ def inspect_installation(*, runner=subprocess.run, verify_hashes: bool = False) 
 
     try:
         target, components = current_files()
+        stage = target / ".hf-qwen4-download"
+        pending = ("fetching" if os.path.lexists(stage / "fetching.json") else
+                   "publication" if os.path.lexists(stage / "publication.json") else None)
+        first_plan = _model_fingerprint(components) if verify_hashes else None
         files = [{"key": item.key, "name": item.path.name, "path": str(item.path),
                   "exists": item.path.is_file(), "repo": item.repo,
                   "actual_bytes": item.path.stat().st_size if item.path.is_file() else None,
@@ -579,9 +610,11 @@ def inspect_installation(*, runner=subprocess.run, verify_hashes: bool = False) 
                   "verification": "sha256" if verify_hashes or item.key not in EXPECTED_SIZES else "size",
                   "valid": item.valid(item.path, check_sha256=verify_hashes or item.key not in EXPECTED_SIZES)}
                  for item in components]
+        if first_plan is not None and _model_fingerprint(components) != first_plan:
+            raise DownloadError("Файлы модели изменились во время сверки SHA-256. Повторите проверку.")
         model_state = "installed" if all(f["valid"] for f in files) else (
             "partial_or_invalid" if any(f["exists"] for f in files) else "missing")
-        model = {"target": str(target), "state": model_state, "files": files,
+        model = {"target": str(target), "publication_pending": pending, "plan_fingerprint": first_plan, "state": model_state, "files": files,
                  "total_expected_bytes": sum(item.size for item in components)}
     except (OSError, DownloadError) as exc:
         model = {"target": None, "state": "config_error", "error": str(exc), "files": []}
@@ -627,7 +660,7 @@ def setup_venv(*, runner=subprocess.run, windows: bool | None = None) -> Path:
         py = venv_python(venv)
         result = _run_probe([str(py), "-I", "-B", "-m", "pip", "install",
                              "--disable-pip-version-check", "--upgrade",
-                             "huggingface_hub", "hf_xet"], runner, timeout=1800)
+                             "huggingface_hub", "hf_xet"], runner, timeout=1800, env=_pip_environment())
         if result.returncode != 0:
             raise DownloadError(
                 "Установка huggingface_hub / hf_xet завершилась с ошибкой: "
@@ -739,6 +772,13 @@ def _identity(path: Path):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
+def _model_fingerprint(components, snapshot=None):
+    rows = [(f.key, str(f.path), f.repo, f.remote, f.size, f.sha256,
+             _identity(f.path) if snapshot is None else snapshot[f.key]) for f in components]
+    data = json.dumps([MODEL_REVISION, rows], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def _publication_paths(stage, target, item):
     if item.path.parent != target:
         raise DownloadError(f"Файл не в каталоге публикации: {item.path}")
@@ -819,10 +859,30 @@ def _recover_publication(stage, target, components):
     return phase
 
 
+def recover_current_publication() -> dict:
+    """Finish the interrupted publication before a new download is planned."""
+    target, components = current_files()
+    stage = target / ".hf-qwen4-download"
+    if not target.is_dir():
+        return {"status": "nothing_pending"}
+    with _publication_guard(target):
+        _check_plain(stage, directory=True)
+        if os.path.lexists(stage / "fetching.json"):
+            raise DownloadError("Есть незавершённое скачивание; сначала проверьте, что процесс HF завершён.")
+        recovered = _recover_publication(stage, target, components)
+    return {"status": recovered or "nothing_pending"}
+
+
+def validate_hf_for_network():
+    venv = hf_venv()
+    _assert_managed_venv(venv)
+    _validate_venv_runtime(venv)
+
+
 def download_current(*, execute: bool, overwrite: bool = False, max_workers: int = 2,
                      venv: Path | None = None, verify_hashes: bool = False,
                      replace_all: bool = False, planned_keys: list[str] | None = None,
-                     planned_target: Path | None = None,
+                     planned_target: Path | None = None, planned_fingerprint: str | None = None, ensure_network=None,
                      runner=subprocess.run) -> dict:
     target, components = current_files()
     if planned_target is not None and planned_target.resolve() != target.resolve():
@@ -842,7 +902,12 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         return {"status": "already_present",
                 "existing_shards_verified_by": "sha256" if verify_hashes else "size", **paths}
 
+    def check_plan(snapshot=None):
+        if planned_fingerprint is not None and _model_fingerprint(components, snapshot) != planned_fingerprint:
+            raise DownloadError("Файлы или план загрузки изменились после предпросмотра; повторите сверку SHA-256.")
+
     def fetch(directory):
+        if ensure_network is not None: ensure_network()
         outputs = []
         for repo in dict.fromkeys(f.repo for f in needed):
             patterns = [f.remote for f in needed if f.repo == repo]
@@ -855,6 +920,7 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         return "\n".join(outputs)
 
     if not execute:
+        check_plan()
         # The menu already hashed the complete set when building its plan.
         # Dry-run only previews those patterns; execute revalidates the files
         # and refuses to exceed the confirmed set.
@@ -871,16 +937,25 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
         fetching = stage / "fetching.json"
         if os.path.lexists(fetching):
             raise DownloadError(f"Предыдущий процесс мог оставить работающий hf download: {fetching}. Проверьте, что процесс завершён, прежде чем убирать маркер.")
+        if planned_fingerprint is not None and os.path.lexists(stage / "publication.json"):
+            raise DownloadError("Сначала восстановите незавершённую публикацию и создайте новый план.")
         recovered = _recover_publication(stage, target, components)
         if recovered == "committed":
             # The previous invocation committed but was interrupted during cleanup.
             shutil.rmtree(stage, ignore_errors=True)
-            if not needed_files():
-                return {**already_present(), "publication_recovered": "committed"}
+        # За время загрузки уже установленный файл мог заменить другой процесс.
+        # Принимать новый файл за прежний нельзя: это потеря чужого изменения.
+        original = {f.key: _identity(f.path) for f in components}
+        check_plan(original)
+        def verify_original():
+            for f in components:
+                if _identity(f.path) != original[f.key]:
+                    raise DownloadError(f"Файл изменился после проверки скачивания: {f.path}")
         needed = needed_files()
+        verify_original()
         if not needed:
             return {**already_present(), **({"publication_recovered": recovered} if recovered else {})}
-        if not overwrite and any(os.path.lexists(f.path) for f in needed):
+        if not overwrite and any(original[f.key] is not None for f in needed):
             raise DownloadError("Неверный файл GGUF уже существует. Проверьте файлы; для замены используйте --overwrite.")
         stage.mkdir(exist_ok=True)
         _save_publication(fetching, {"pid": os.getpid()})
@@ -890,6 +965,7 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
             # subprocess.run has returned or reaped its direct child on a
             # normal exception; an abrupt process death leaves this marker.
             fetching.unlink()
+        verify_original()
         backup_dir = stage / "previous"
         backup_dir.mkdir(exist_ok=True)
         entries = {}
@@ -898,15 +974,14 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
             new = _identity(source)
             if new is None or not item.valid(source) or new != _identity(source):
                 raise DownloadError(f"Проверка размера или SHA-256 не пройдена: {item.remote}")
-            old = _identity(dst)
-            if old is not None and not overwrite:
-                raise DownloadError(f"Файл появился во время загрузки: {dst}")
+            old = original[item.key]
             if _identity(saved) is not None:
                 raise DownloadError(f"Резервная копия уже существует: {saved}")
             entries[dst.name] = {"old": old, "new": new}
 
         journal = stage / "publication.json"
         state = {"schema": 1, "phase": "publishing", "entries": entries}
+        verify_original()
         _save_publication(journal, state)
         try:
             for item in needed:
@@ -922,7 +997,7 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
             for item in components:
                 actual = _identity(item.path)
                 entry = entries.get(item.path.name)
-                if actual is None or actual[2] != item.size or (entry and actual != entry["new"]):
+                if actual is None or actual[2] != item.size or actual != (entry["new"] if entry else original[item.key]):
                     raise DownloadError(f"Установленный {item.key} изменился после перемещения")
             _save_publication(journal, {**state, "phase": "committed"})
         except BaseException:
@@ -935,9 +1010,14 @@ def download_current(*, execute: bool, overwrite: bool = False, max_workers: int
 
 
 def download_custom(repo_id: str, patterns: list[str], target: Path, *, execute: bool,
-                    max_workers: int = 2, venv: Path | None = None,
+                    max_workers: int = 2, venv: Path | None = None, ensure_network=None,
                     runner=subprocess.run) -> dict:
     target = target.expanduser().resolve()
+    if ensure_network is not None:
+        managed = model_paths()[0].resolve()
+        if target.is_relative_to(managed) or managed.is_relative_to(target):
+            raise DownloadError("Целевой каталог пересекается с управляемым комплектом GGUF; выберите отдельную папку.")
+        ensure_network()
     if not execute:
         result = _run_hf(repo_id, patterns, local_dir=None, dry_run=True,
                          max_workers=max_workers, venv=venv, runner=runner)
@@ -980,6 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
     reinstall.add_argument("--yes", action="store_true", help="подтвердить замену project HF venv")
     uninstall = sub.add_parser("uninstall", help="удалить только .venv/hf")
     uninstall.add_argument("--yes", action="store_true", help="подтвердить удаление project HF venv")
+    sub.add_parser("recover-current", help="восстановить публикацию GGUF без сети")
     current = sub.add_parser("download-current", help="скачать IQ4_XS и включённые компоненты vision/LoRA")
     mode = current.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
@@ -988,6 +1069,7 @@ def main(argv: list[str] | None = None) -> int:
     current.add_argument("--replace-all", action="store_true", help="скачать и заменить весь комплект")
     current.add_argument("--planned-key", action="append", help=argparse.SUPPRESS)
     current.add_argument("--planned-target", type=Path, help=argparse.SUPPRESS)
+    current.add_argument("--planned-fingerprint", help=argparse.SUPPRESS)
     current.add_argument("--verify-hashes", action="store_true", help="проверить SHA-256 уже установленных шардов перед выбором файлов для загрузки")
     current.add_argument("--max-workers", type=int, default=2)
     custom = sub.add_parser("download-custom", help="скачать выбранные файлы произвольного HF repo")
@@ -1006,6 +1088,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 3 if args.verify_hashes and result["model"]["state"] != "installed" else 0
         with hf_venv_guard(ROOT):
+            if args.command == 'recover-current':
+                result = recover_current_publication()
+                print_console(f"[OK] Восстановление публикации GGUF: {result['status']}")
+                return 0
             if os.path.lexists(pending_venv_repair(ROOT)):
                 raise DownloadError("Сначала завершите восстановление HF через R в главном меню.")
             if args.command in ("install", "setup"):
@@ -1029,7 +1115,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = download_current(execute=args.execute, overwrite=args.overwrite,
                                           max_workers=args.max_workers, verify_hashes=args.verify_hashes,
                                           replace_all=args.replace_all, planned_keys=args.planned_key,
-                                          planned_target=args.planned_target)
+                                          planned_target=args.planned_target, planned_fingerprint=args.planned_fingerprint,
+                                          ensure_network=validate_hf_for_network)
                 print_console(f"[{result['status'].upper()}] Target: {result['target']}")
                 for item in result["shards"] + result["extras"]:
                     print(item)
@@ -1037,7 +1124,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(result["stdout"])
             else:
                 result = download_custom(args.repo_id, args.include, args.target, execute=args.execute,
-                                         max_workers=args.max_workers)
+                                         max_workers=args.max_workers, ensure_network=validate_hf_for_network)
                 print_console(f"[{result['status'].upper()}] Target: {result['target']}")
                 if result.get("stdout"):
                     print(result["stdout"])

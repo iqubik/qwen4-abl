@@ -27,7 +27,7 @@ class StartupCheckTest(unittest.TestCase):
 
     def test_missing_extension_is_visible(self):
         runtime = self.new / "core/python313"
-        runtime.mkdir(parents=True)
+        (runtime / 'Lib/site-packages').mkdir(parents=True)
         for name in startup_check.RUNTIME_REQUIRED:
             if name != "_socket.pyd":
                 (runtime / name).write_bytes(b"fixture")
@@ -85,8 +85,12 @@ class StartupCheckTest(unittest.TestCase):
         site.parent.mkdir(parents=True)
         old_runtime = self.old / "core/python313"
         cfg = venv / "pyvenv.cfg"
-        original = f"home = {old_runtime}\n{startup_check.HF_MARKER}\n"
+        original = f"home = {old_runtime}\ninclude-system-site-packages = false\n{startup_check.HF_MARKER}\n"
         cfg.write_text(original, encoding="utf-8")
+        scripts = venv / "Scripts"
+        scripts.mkdir()
+        for filename in ("python.exe", "python313.dll", "python313._pth"):
+            (scripts / filename).write_bytes(b"fixture")
         site.write_text(hf_model._sitecustomize_source(old_runtime), encoding="utf-8")
         return venv, original
 
@@ -145,6 +149,18 @@ class StartupCheckTest(unittest.TestCase):
         self.assertTrue((saved / "interrupted/partial").is_file())
         self.assertFalse(pending.exists())
         self.assertEqual(startup_check.venv_plan(self.new), venv)
+
+    def test_hf_recovery_keeps_live_venv_if_backup_is_incomplete(self):
+        venv, original = self._moved_venv()
+        pending = startup_check.pending_venv_repair(self.new)
+        damaged = pending / "original"
+        damaged.mkdir(parents=True)
+        (damaged / "partial.txt").write_text("incomplete", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "повреждено"):
+            startup_check.recover_hf(self.new)
+        self.assertEqual((venv / "pyvenv.cfg").read_text(encoding="utf-8"), original)
+        self.assertTrue((damaged / "partial.txt").is_file())
+        self.assertFalse((pending / "interrupted").exists())
 
     def test_hf_recovery_refuses_active_transaction(self):
         from core.hf_venv_guard import HfEnvironmentBusy, hf_venv_guard

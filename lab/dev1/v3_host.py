@@ -291,7 +291,7 @@ class Telemetry:
         self.max_active_gap_seconds=0.; self.max_gap_seconds=3*interval+10; self.last_active_sample=None
         self.last_gpu=initial_gpu; self.last_gpu_at=self.clock() if initial_gpu is not None else None
         self.last_temperature=initial_gpu.get('temperature.gpu') if initial_gpu is not None else None
-        self.temperature_90_streak=1 if self.last_temperature==90 else 0
+        self.temperature_90_streak=1 if self.last_temperature is not None and 90<=self.last_temperature<91 else 0
         self.max_temperature=self.last_temperature; self.latest_row=None; self.telemetry_status='HEALTHY' if initial_gpu is not None else 'WAITING'
     def _fail(self,message,code):
         # Latch only terminal safety failures; short telemetry errors remain recoverable.
@@ -350,10 +350,10 @@ class Telemetry:
                 if self.hard_error is None: self.telemetry_status='HEALTHY'
                 row['gpu']=gpu; row['last_valid_gpu_age_seconds']=0.
                 temp=self.last_temperature
-                row['temperature_attention']=86<=temp<=87; row['temperature_warning']=88<=temp<=89
+                row['temperature_attention']=86<=temp<88; row['temperature_warning']=88<=temp<90
                 if temp>=91:
                     thermal_error='GPU temperature reached 91 C or higher'
-                elif temp==90:
+                elif 90<=temp<91:
                     self.temperature_90_streak+=1
                     if self.temperature_90_streak>=2: thermal_error='GPU temperature was at least 90 C in two consecutive valid samples'
                 else:
@@ -369,9 +369,11 @@ class Telemetry:
         ram=row.get('free_ram_gib'); ram_mib=ram*1024 if number(ram) else None
         vram_mib=gpu.get('memory.free') if gpu is not None else None
         commit=row.get('commit_available_gib'); commit_mib=commit*1024 if number(commit) else None
-        self.low_ram_count=self.low_ram_count+1 if number(ram_mib) and ram_mib<self.host.min_free_ram_mib else 0
-        self.low_vram_count=self.low_vram_count+1 if gpu is not None and number(vram_mib) and vram_mib<self.host.min_free_vram_mib else 0
-        self.exhausted_commit_count=self.exhausted_commit_count+1 if number(commit_mib) and commit_mib<=0 else 0
+        # Пропуск датчика не является ни нормой, ни подтверждением аварии.
+        # Серия считается по валидным замерам каждого ресурса отдельно.
+        if number(ram_mib): self.low_ram_count=self.low_ram_count+1 if ram_mib<self.host.min_free_ram_mib else 0
+        if number(vram_mib): self.low_vram_count=self.low_vram_count+1 if vram_mib<self.host.min_free_vram_mib else 0
+        if number(commit_mib): self.exhausted_commit_count=self.exhausted_commit_count+1 if commit_mib<=0 else 0
         self.memory_error_count=self.memory_error_count+1 if row.get('memory_error') else 0
         pressure=[]; critical=[]
         if number(ram_mib) and ram_mib<self.host.pressure_free_ram_mib: pressure.append('low_available_ram')
@@ -452,7 +454,7 @@ class Telemetry:
             return {'samples':len(self.rows),'active_samples':len(rows),'min_ram_gib':min(ram) if ram else None,'min_vram_mib':min(gpu) if gpu else None,
                     'max_active_gap_seconds':self.max_active_gap_seconds,'max_allowed_gap_seconds':self.max_gap_seconds,
                     'max_temperature_c':self.max_temperature,'last_valid_gpu_age_seconds':age,'telemetry_status':self.telemetry_status,
-                    'memory_safe':bool(rows) and all(r['memory_safe'] for r in rows) and not self.hard_error,'hard_error':self.hard_error,
+                    'memory_safe':bool(ram and gpu) and all(r['memory_safe'] for r in rows) and not self.hard_error,'hard_error':self.hard_error,
                     'stop_code':self.stop_code,'abort_confirmed':self.abort_confirmed,'guard_config':self.host.memory_guard_config(),
                     'scope':'sampled, not proof of no transient spikes'}
 
@@ -530,14 +532,14 @@ class OwnedServer:
                     'commit':m.get('commit_available_gib',1)*1024<=0}
         first=below_minimum(samples[0])
         # Confirm 90 C before starting GPU work, even if memory is healthy.
-        if any(first.values()) or gpu['temperature.gpu'] == 90:
+        if any(first.values()) or 90<=gpu['temperature.gpu']<91:
             time.sleep(GPU_SAMPLE_INTERVAL_SECONDS)
             second_memory=system_memory()
             try: second_gpu=gpu_sample(self.host)
             except Exception as exc: raise TelemetryLost(f'no valid confirming pre-launch GPU sample: {type(exc).__name__}: {exc}') from exc
             samples.append({'memory':second_memory,'gpu':second_gpu})
             second_temp=second_gpu['temperature.gpu']
-            if second_temp>=91 or (gpu['temperature.gpu']==90 and second_temp==90):
+            if second_temp>=91 or (90<=gpu['temperature.gpu']<91 and 90<=second_temp<91):
                 atomic_json(self.folder/'prelaunch.json',{'memory':second_memory,'gpu':second_gpu,'samples':samples,
                             'guard_config':self.host.memory_guard_config(),'stop_code':'THERMAL_LIMIT'})
                 if second_temp>=91: raise ThermalLimit('GPU temperature reached 91 C before backend launch')

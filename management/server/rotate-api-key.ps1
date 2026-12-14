@@ -24,8 +24,9 @@ try {
     [IO.File]::WriteAllText($temp, $key, [Text.Encoding]::ASCII)
     $target = Get-QwenLifecycleTarget -Paths $paths -Port ([int]$config.Port) -RecoverListener
     if ($target.Process -and -not $target.Process.HasExited) {
-        $oldKey = Get-QwenApiKey -Config $config -Paths $paths
         try {
+            Assert-QwenListenerOwner -Port $target.Port -ExpectedId $target.ProcessId
+            $oldKey = Get-QwenApiKey -Config $config -Paths $paths
             $slots = @(Invoke-QwenApi -Uri "http://$($config.Host):$($target.Port)/slots" -ApiKey $oldKey -TimeoutSec 10)
             if ($slots.Count -lt 1 -or @($slots | Where-Object { $_.is_processing -isnot [bool] -or $_.is_processing }).Count -gt 0) {
                 throw 'Cannot prove all slots idle; stop the server explicitly before rotating.'
@@ -41,5 +42,5 @@ try {
 
 Write-QwenConsoleLine "A new API key was generated and stored locally."
 Write-QwenConsoleLine "The previous key must no longer be used."
-Write-Host "Next: open .\qwen4-menu.bat and choose OpenCode sync."
+Write-Host "Next: open .\qwen4-menu.bat start the server and then choose OpenCode sync."
 } finally { if ($lifecycleLease) { $lifecycleLease.Handle.Dispose() } }

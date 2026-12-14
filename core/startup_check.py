@@ -24,7 +24,9 @@ def plain(path: Path) -> bool:
 
 def check_runtime(root: Path) -> list[str]:
     runtime = root / "core/python313"
-    missing = [n for n in RUNTIME_REQUIRED if not (runtime / n).is_file()]
+    missing = [n for n in RUNTIME_REQUIRED if not (runtime / n).is_file() or (runtime / n).stat().st_size == 0]
+    if not (runtime / "Lib/site-packages").is_dir():
+        missing.append("Lib/site-packages")
     if missing:
         return missing
     if tuple(sys.version_info[:3]) != (3, 13, 3) or not sys.flags.isolated or not sys.flags.dont_write_bytecode or "site" in sys.modules:
@@ -69,28 +71,32 @@ def host_plan(root: Path):
     return path, raw, json.dumps(updated, ensure_ascii=False, indent=2) + "\n"
 
 
+def _inspect_moved_hf(path: Path) -> Path:
+    from hf_model import _managed_venv_home, _sitecustomize_source, DownloadError
+
+    site = path / "Lib/site-packages/sitecustomize.py"
+    required = (path / "pyvenv.cfg", path / "Scripts/python.exe",
+                path / "Scripts/python313.dll", path / "Scripts/python313._pth", site)
+    if not plain(path) or not path.is_dir() or any(
+            not plain(file) or not file.is_file() or file.stat().st_size == 0 for file in required):
+        raise ValueError("окружение HF не распознано, повреждено или находится по ссылке")
+    try:
+        runtime = _managed_venv_home(path)
+    except DownloadError as exc:
+        raise ValueError("окружение HF не прошло проверку принадлежности") from exc
+    if tuple(p.casefold() for p in runtime.parts[-2:]) != ("core", "python313"):
+        raise ValueError("базовый Python HF не похож на runtime проекта")
+    if site.read_text(encoding="utf-8-sig") != _sitecustomize_source(runtime):
+        raise ValueError("sitecustomize среды HF не совпадает с проектным шаблоном")
+    return runtime
+
+
 def venv_plan(root: Path):
     path = root / ".venv/hf"
-    cfg = path / "pyvenv.cfg"
-    site = path / "Lib/site-packages/sitecustomize.py"
     if not os.path.lexists(path):
         return None
-    if not plain(path) or not plain(cfg) or not plain(site) or not cfg.is_file() or not site.is_file():
-        raise ValueError("окружение HF не распознано или находится по ссылке")
-    text = cfg.read_text(encoding="utf-8-sig")
-    if HF_MARKER not in text.splitlines():
-        raise ValueError("нет маркера проектного окружения HF")
-    homes = re.findall(r"^home\s*=\s*(.+)$", text, re.M)
-    if len(homes) != 1 or not Path(homes[0].strip()).is_absolute():
-        raise ValueError("в проектном окружении HF нет абсолютного пути к Python")
-    old_runtime = Path(homes[0].strip()).resolve()
-    if old_runtime == root / "core/python313":
+    if _inspect_moved_hf(path) == (root / "core/python313").resolve():
         return None
-    if tuple(p.lower() for p in old_runtime.parts[-2:]) != ("core", "python313"):
-        raise ValueError("базовый Python HF не похож на runtime проекта")
-    from hf_model import _sitecustomize_source
-    if site.read_text(encoding="utf-8-sig") != _sitecustomize_source(old_runtime):
-        raise ValueError("sitecustomize среды HF не совпадает с проектным шаблоном")
     return path
 
 
@@ -229,8 +235,8 @@ def _recover_hf_locked(root: Path, pending: Path, folder: Path):
     if set(p.name for p in pending.iterdir()) - {"original", "interrupted"}:
         raise ValueError("неизвестное содержимое незавершённой операции HF")
     if os.path.lexists(original):
-        if not plain(original) or not original.is_dir():
-            raise ValueError("резервная копия HF не является обычным каталогом")
+        # До первого переименования проверяем весь обязательный набор original.
+        _inspect_moved_hf(original)
         if os.path.lexists(path):
             if not plain(path) or not path.is_dir() or os.path.lexists(interrupted):
                 raise ValueError("конфликт путей восстановления HF; ничего не удалено")

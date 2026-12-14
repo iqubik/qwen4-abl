@@ -92,7 +92,7 @@ function Remove-QwenTrackedPid {
     param([string]$Path, [int]$ExpectedId)
     if ($ExpectedId -gt 0 -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
         $actualId = 0
-        if ([int]::TryParse((Get-Content -LiteralPath $Path -Raw).Trim(), [ref]$actualId) -and $actualId -eq $ExpectedId) {
+        if ([int]::TryParse([IO.File]::ReadAllText($Path).Trim(), [ref]$actualId) -and $actualId -eq $ExpectedId) {
             Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
         }
     }
@@ -132,6 +132,14 @@ function Get-QwenListenerOwner {
     return 0
 }
 
+function Assert-QwenListenerOwner {
+    param([int]$Port, [int]$ExpectedId)
+    # Токен API используется только после проверки владельца сокета.
+    if ($ExpectedId -le 0 -or (Get-QwenListenerOwner -Port $Port) -ne $ExpectedId) {
+        throw "Cannot verify the owner of the expected Qwen4 listener on port $Port."
+    }
+}
+
 function Get-QwenLifecycleTarget {
     param(
         $Paths,
@@ -142,7 +150,7 @@ function Get-QwenLifecycleTarget {
     $hasPidFile = Test-Path -LiteralPath $Paths.PidFile -PathType Leaf
     $serverPid = 0
     if ($hasPidFile) {
-        if (-not [int]::TryParse((Get-Content -LiteralPath $Paths.PidFile -Raw).Trim(), [ref]$serverPid) -or $serverPid -le 0) {
+        if (-not [int]::TryParse([IO.File]::ReadAllText($Paths.PidFile).Trim(), [ref]$serverPid) -or $serverPid -le 0) {
             throw "Invalid PID file: $($Paths.PidFile). Refusing to stop an unknown process."
         }
     } elseif ($RecoverListener -and (Test-QwenPortListening -Port $Port)) {
@@ -167,7 +175,8 @@ function Get-QwenLifecycleTarget {
                 if (-not $proc.HasExited) {
                     $knownPaths = @($Paths) + @($AdditionalPaths | Where-Object { $_ })
                     $matches = @($knownPaths | Where-Object {
-                        Test-QwenManagedProcess -ProcessInfo $info -ServerPath $_.Server -Shard1Path $_.Shard1
+                        $expectedKey = if ($_.PSObject.Properties['KeyFile']) { [string]$_.KeyFile }
+                        Test-QwenManagedProcess -ProcessInfo $info -ServerPath $_.Server -Shard1Path $_.Shard1 -ExpectedKeyFile $expectedKey
                     })
                     if ($matches.Count -ne 1) {
                         if ($matches.Count -gt 1) {

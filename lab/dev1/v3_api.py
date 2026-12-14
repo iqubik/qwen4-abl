@@ -12,9 +12,11 @@ class SSE:
     def __init__(self,expected_model=None):
         self.expected_model=expected_model; self.fingerprint=None
         self.parts=[]; self.reasoning=[]; self.calls={}; self.usage=None; self.timings=None
-        self.finish=None; self.id=None; self.done=False; self.first_token=None; self.first_content=None
+        self.finish=None; self.id=None; self.done=False; self.first_token=None; self.first_content=None; self.last_elapsed=0
     def feed(self,event,elapsed):
         if self.done: raise ProtocolError('event after DONE')
+        if not number(elapsed) or elapsed<self.last_elapsed: raise ProtocolError('invalid SSE event clock')
+        self.last_elapsed=elapsed
         if event=='[DONE]': self.done=True; return
         x=json.loads(event)
         if not isinstance(x,dict) or x.get('error'): raise ProtocolError('SSE error: '+str(x.get('error') if isinstance(x,dict) else x))
@@ -46,6 +48,7 @@ class SSE:
                 raise ProtocolError('multiple or invalid choices unsupported')
             d=c.get('delta',{})
             if not isinstance(d,dict): raise ProtocolError('invalid SSE delta')
+            if d.get('role') not in (None,'assistant'): raise ProtocolError('unexpected SSE role')
             content=d.get('content'); reason=d.get('reasoning_content'); calls=d.get('tool_calls')
             content='' if content is None else content; reason='' if reason is None else reason
             calls=[] if calls is None else calls
@@ -61,17 +64,23 @@ class SSE:
                 if type(i) is not int or not 0<=i<=15: raise ProtocolError('invalid tool index')
                 dst=self.calls.setdefault(i,{'id':'','type':'function','function':{'name':'','arguments':''}})
                 if call.get('type') not in (None,'function'): raise ProtocolError('non-function tool')
-                if call.get('id'):
-                    if dst['id'] and dst['id']!=call['id']: raise ProtocolError('tool ID changed')
-                    dst['id']=call['id']
-                f=call.get('function') or {}
+                identity=call.get('id')
+                if identity is not None:
+                    if not isinstance(identity,str) or not identity: raise ProtocolError('invalid tool ID')
+                    if dst['id'] and dst['id']!=identity: raise ProtocolError('tool ID changed')
+                    dst['id']=identity
+                f=call.get('function')
+                if f is None: f={}
+                if not isinstance(f,dict): raise ProtocolError('invalid tool function shape')
                 for k in ('name','arguments'):
-                    fragment=f.get(k) or ''
+                    fragment=f.get(k)
+                    if fragment is None: fragment=''
                     if not isinstance(fragment,str): raise ProtocolError('non-string tool fragment')
                     dst['function'][k]+=fragment
             if c.get('finish_reason') is not None:
                 self.finish=c['finish_reason']
     def result(self,elapsed):
+        if not number(elapsed) or elapsed<self.last_elapsed: raise ProtocolError('invalid SSE finish clock')
         if not self.done or self.finish not in ('stop','length','tool_calls'): raise ProtocolError('stream missing terminal event/finish')
         if not isinstance(self.usage,dict) or not isinstance(self.timings,dict): raise ProtocolError('missing final usage/timings')
         m={'role':'assistant','content':''.join(self.parts)}
@@ -79,6 +88,7 @@ class SSE:
         if self.calls:
             if sorted(self.calls)!=list(range(len(self.calls))): raise ProtocolError('non-contiguous tool indices')
             m['tool_calls']=[self.calls[i] for i in sorted(self.calls)]
+            if len({c['id'] for c in m['tool_calls']})!=len(m['tool_calls']): raise ProtocolError('duplicate tool IDs')
             if self.finish!='tool_calls' or any(not c['id'] or not c['function']['name'] for c in m['tool_calls']): raise ProtocolError('incomplete tool calls')
         elif self.finish=='tool_calls': raise ProtocolError('tool finish without calls')
         return {'id':self.id,'choices':[{'index':0,'message':m,'finish_reason':self.finish}], 'usage':self.usage,'timings':self.timings,
@@ -199,22 +209,29 @@ def chat_body(messages, max_tokens, *, tools=None, cache=False, seed=137):
 def counters(response, expected, max_tokens, *, cold=False):
     u=response['usage']; t=response['timings']; p=u.get('prompt_tokens'); out=u.get('completion_tokens')
     cache=t.get('cache_n'); processed=t.get('prompt_n'); predicted=t.get('predicted_n')
-    cached_usage=(u.get('prompt_tokens_details') or {}).get('cached_tokens')
+    details=u.get('prompt_tokens_details')
+    cached_usage=details.get('cached_tokens') if isinstance(details,dict) else None
     errors=[]
+    if details is not None and not isinstance(details,dict): errors.append('invalid prompt details')
     if p!=expected: errors.append(f'actual prompt usage {p!r} != tokenized {expected}')
     if not all(integer(x) and x>=0 for x in (p,out,cache,processed,predicted)): errors.append('missing/invalid counters')
     else:
         if cache+processed!=p: errors.append('prompt_n + cache_n != prompt_tokens')
         if predicted!=out: errors.append('predicted_n != completion_tokens')
         if not 1<=out<=max_tokens or p+out>CONTEXT: errors.append('output budget/context overflow')
-    if cached_usage is not None and cached_usage!=cache: errors.append('usage/timing cached tokens differ')
+    if cached_usage is not None and (not integer(cached_usage) or cached_usage<0 or cached_usage!=cache): errors.append('usage/timing cached tokens differ')
     if cold and cache!=0: errors.append('cold request reused tokens')
     if integer(p) and p+max_tokens>CONTEXT: errors.append('requested context overflow')
-    if u.get('total_tokens') is not None and integer(p) and integer(out) and u['total_tokens']!=p+out: errors.append('total_tokens mismatch')
+    if u.get('total_tokens') is not None and integer(p) and integer(out) and (not integer(u['total_tokens']) or u['total_tokens']!=p+out): errors.append('total_tokens mismatch')
     for key in ('prompt_ms','predicted_ms','prompt_per_second','predicted_per_second'):
         if not number(t.get(key)) or t[key]<0: errors.append('invalid '+key)
-    if not number(response['client'].get('wall_seconds')) or response['client']['wall_seconds']<=0: errors.append('invalid wall time')
-    if response['client'].get('ttft_seconds') is None: errors.append('no emitted token')
+    # Тайминги клиента сравнимы только на одной шкале монотонных часов.
+    client=response['client']; wall=client.get('wall_seconds'); ttft=client.get('ttft_seconds')
+    first=client.get('first_content_seconds')
+    if not number(wall) or wall<=0: errors.append('invalid wall time')
+    if not number(ttft) or ttft<0 or (number(wall) and ttft>wall): errors.append('invalid or missing first token time')
+    if first is not None and (not number(first) or first<0 or (number(wall) and first>wall)
+                              or (number(ttft) and first<ttft)): errors.append('invalid first content time')
     return dict(valid=not errors,errors=errors,prompt_tokens=p,output_tokens=out,cache_tokens=cache,processed_tokens=processed,
                 cache_fraction=(cache/p if integer(p) and p>0 and integer(cache) else None),prefill_tps=t.get('prompt_per_second'),decode_tps=t.get('predicted_per_second'),
                 prompt_ms=t.get('prompt_ms'),decode_ms=t.get('predicted_ms'),wall_seconds=response['client']['wall_seconds'],ttft_seconds=response['client'].get('ttft_seconds'),
